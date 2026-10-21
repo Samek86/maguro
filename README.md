@@ -52,6 +52,7 @@ The exe is not code-signed, so Windows SmartScreen may warn the first time: choo
 | Enter / Esc | Apply / cancel the address or filter |
 | Ctrl+H | Show hidden files |
 | Ctrl+S | Save the current session |
+| Ctrl+Shift+N | New folder |
 | F2, Del, F5 | Same as Explorer |
 | Ctrl+C / X / V | Copy, cut, and paste. Paste and move use Explorer's progress dialog |
 
