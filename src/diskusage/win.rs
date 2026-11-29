@@ -1,5 +1,8 @@
 //! Disk-usage tool window. One top-level window, owned by the main Maguro window.
 //!
+//! `Ui.root` is the scan root (percent-of-root and the Up button). The title and the
+//! top-bar path follow the folder at `Ui.view`. Hover uses the `WM_MOUSEMOVE` lParam.
+//!
 //! Double-click a folder to open it in the pane that launched the window (or the active
 //! pane if that one is gone). Double-click a file to open it with the default app.
 //! A single click on a folder drills in after the system double-click time, so the
@@ -239,15 +242,12 @@ pub(crate) unsafe fn close() {
 }
 
 pub(crate) unsafe fn restyle() {
-    let (h, root) = UI.with(|u| {
-        let u = u.borrow();
-        (u.hwnd, u.root.clone())
-    });
+    let h = UI.with(|u| u.borrow().hwnd);
     if h.0.is_null() || !IsWindow(Some(h)).as_bool() {
         return;
     }
     crate::style_dialog_caption(h);
-    set_title(h, &root);
+    apply_title();
     let _ = InvalidateRect(Some(h), None, false);
 }
 
@@ -256,9 +256,39 @@ fn main_owner(owner: HWND) -> HWND {
     if !main.0.is_null() && unsafe { IsWindow(Some(main)).as_bool() } { main } else { owner }
 }
 
+fn title_for(path: &str) -> String {
+    crate::tf(crate::Key::DiskUsageTitle, &[("path", show_path(path))])
+}
+
 fn set_title(h: HWND, path: &str) {
-    let title = crate::tf(crate::Key::DiskUsageTitle, &[("path", show_path(path))]);
+    let title = title_for(path);
     unsafe { let _ = SetWindowTextW(h, &HSTRING::from(title)); }
+}
+
+/// Path of the folder on screen. The scan root stays in `u.root`.
+fn view_path(u: &Ui) -> String {
+    let Some(scan) = u.scan.as_ref() else {
+        return u.root.clone();
+    };
+    let g = scan.live.lock().unwrap_or_else(|e| e.into_inner());
+    g.path_in(u.view, &u.root)
+}
+
+fn apply_title() {
+    let (h, path) = UI.with(|u| {
+        let u = u.borrow();
+        (u.hwnd, view_path(&u))
+    });
+    if h.0.is_null() {
+        return;
+    }
+    set_title(h, &path);
+}
+
+/// A posted mouse move arms leave-tracking. A sent `WM_MOUSEMOVE` must not: the cursor
+/// is elsewhere, and `WM_MOUSELEAVE` would hide the tip that message just showed.
+fn track_leave(from_send: bool) -> bool {
+    !from_send
 }
 
 fn show_path(path: &str) -> &str {
@@ -298,7 +328,7 @@ unsafe fn start_scan(hwnd: HWND, pane: usize, path: &str) {
         u.scan = Some(scan.clone());
         u.gen
     });
-    set_title(hwnd, path);
+    apply_title();
     let _ = SetTimer(Some(hwnd), TIMER_POLL, 150, None);
     let path_buf = std::path::PathBuf::from(path);
     let workers = scan::worker_count();
@@ -315,11 +345,15 @@ unsafe fn start_scan(hwnd: HWND, pane: usize, path: &str) {
             .lock()
             .map(|g| (g.root_files(), g.root_folders(), g.root_size(), g.partial))
             .unwrap_or((0, 0, 0, true));
-        crate::crash::log(&format!(
-            "disk-usage {} {ms} ms files={files} folders={folders} bytes={bytes} partial={partial} cancelled={} mft={}",
-            path_buf.display(),
+        crate::crash::log(&scan::scan_log_line(
+            &path_buf.display().to_string(),
+            ms,
+            files,
+            folders,
+            bytes,
+            partial,
             cancel.load(Ordering::Relaxed),
-            used.load(Ordering::Relaxed)
+            used.load(Ordering::Relaxed),
         ));
         unsafe {
             let hwnd = HWND(hwnd_bits as *mut std::ffi::c_void);
@@ -381,7 +415,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            on_move(h, crate::xy(lp));
+            // Hit-test this message's client point. Do not call GetCursorPos.
+            on_move(h, crate::xy(lp), InSendMessage().as_bool());
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -504,6 +539,7 @@ fn on_key(h: HWND, vk: u16) {
             _ => None,
         }
     });
+    apply_title();
     if let Some(id) = act {
         let is_dir = UI.with(|u| u.borrow().cache.as_ref().and_then(|c| c.rows.iter().find(|r| r.id == id).map(|r| r.is_dir)).unwrap_or(false));
         if is_dir {
@@ -556,9 +592,10 @@ fn drill(id: u32) {
         u.scroll = 0;
         u.cache = None;
     });
+    apply_title();
 }
 
-fn on_move(h: HWND, pt: (i32, i32)) {
+fn on_move(h: HWND, pt: (i32, i32), from_send: bool) {
     ensure_cache(h);
     let (hot, tip) = UI.with(|u| {
         let mut u = u.borrow_mut();
@@ -574,7 +611,7 @@ fn on_move(h: HWND, pt: (i32, i32)) {
         }
         u.hot = hot;
         let tip = tip_for(&u, hot);
-        if !u.track {
+        if track_leave(from_send) && !u.track {
             u.track = true;
             let mut ev = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -743,6 +780,7 @@ fn on_up(h: HWND, pt: (i32, i32)) {
             }
         }
     }
+    apply_title();
     unsafe { let _ = InvalidateRect(Some(h), None, false); }
 }
 
@@ -1178,7 +1216,7 @@ fn paint(h: HWND, dc: HDC, rc: RECT) {
     let snap = UI.with(|u| {
         let u = u.borrow();
         let scan = u.scan.clone();
-        (u.cache.clone(), scan, u.hot, u.down, u.selected, u.root.clone(), u.scroll, u.history.is_empty(), u.view == 0)
+        (u.cache.clone(), scan, u.hot, u.down, u.selected, view_path(&u), u.scroll, u.history.is_empty(), u.view == 0)
     });
     let Some(ref cache) = snap.0 else {
         unsafe { crate::fill(dc, rc, crate::pal().bg); }
@@ -1347,4 +1385,28 @@ unsafe fn meta_font() -> HFONT {
         }
     }
     crate::body_font()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_formatter_receives_the_drilled_path() {
+        let prev = crate::UI.load(Ordering::Relaxed);
+        crate::UI.store(0, Ordering::Relaxed);
+        let drilled = model::current_path(r"C:\Windows", &["assembly"]);
+        assert_eq!(drilled, r"C:\Windows\assembly");
+        assert_eq!(title_for(&drilled), "Disk usage — C:\\Windows\\assembly");
+        let back = model::current_path(r"C:\", &[]);
+        assert_eq!(back, r"C:\");
+        assert_eq!(title_for(&back), "Disk usage — C:\\");
+        crate::UI.store(prev, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn sent_mouse_move_does_not_arm_leave_tracking() {
+        assert!(track_leave(false));
+        assert!(!track_leave(true));
+    }
 }

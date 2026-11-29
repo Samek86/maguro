@@ -175,32 +175,18 @@ impl Live {
 
     /// Full path of a node. `root` is the scan root, including a trailing slash on a drive.
     pub(crate) fn path_in(&self, idx: u32, root: &str) -> String {
-        if idx == 0 {
-            return root.to_string();
-        }
         let mut names = Vec::new();
         let mut cur = idx;
         while cur != 0 && (cur as usize) < self.nodes.len() {
             names.push(self.nodes[cur as usize].name.as_str());
-            cur = self.nodes[cur as usize].parent;
-            if cur == u32::MAX {
+            let parent = self.nodes[cur as usize].parent;
+            if parent == u32::MAX {
                 break;
             }
+            cur = parent;
         }
         names.reverse();
-        let mut out = root.trim_end_matches('\\').to_string();
-        if out.ends_with(':') {
-            out.push('\\');
-        }
-        for (i, name) in names.iter().enumerate() {
-            if !(out.ends_with('\\') && i == 0) {
-                if !out.ends_with('\\') {
-                    out.push('\\');
-                }
-            }
-            out.push_str(name);
-        }
-        out
+        current_path(root, &names)
     }
 
     fn push(&mut self, parent: u32, name: &str, is_dir: bool, size: u64, group: Group, files: u64, folders: u64) -> u32 {
@@ -259,6 +245,26 @@ fn ingest(live: &mut Live, parent: u32, node: &Node) {
 
 fn cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b))
+}
+
+/// Folder currently on screen. `root` is the scan root. `names` are the segments
+/// from that root down to the view (empty when the view is the scan root).
+/// A drive root keeps its trailing slash. Going back passes an empty `names`.
+pub(crate) fn current_path(root: &str, names: &[&str]) -> String {
+    if names.is_empty() {
+        return root.to_string();
+    }
+    let mut out = root.trim_end_matches('\\').to_string();
+    if out.ends_with(':') {
+        out.push('\\');
+    }
+    for name in names {
+        if !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(name);
+    }
+    out
 }
 
 /// `part` of `whole` as a short percent. Zero whole is `0%`.
@@ -340,6 +346,18 @@ mod tests {
         assert_eq!(live.path_in(0, r"C:\Windows"), r"C:\Windows");
         assert_eq!(live.path_in(sub, r"C:\Windows"), r"C:\Windows\System32");
         assert_eq!(live.path_in(file, r"C:\"), r"C:\System32\ntdll.dll");
+    }
+
+    #[test]
+    fn current_path_follows_drill_and_back_to_the_root() {
+        assert_eq!(current_path(r"C:\", &[]), r"C:\");
+        assert_eq!(current_path(r"C:\", &["Windows"]), r"C:\Windows");
+        assert_eq!(current_path(r"C:\", &["Windows", "assembly"]), r"C:\Windows\assembly");
+        assert_eq!(current_path(r"C:\Windows\", &["assembly"]), r"C:\Windows\assembly");
+        // Back / Up to the scan root passes no names and keeps the root text.
+        assert_eq!(current_path(r"C:\Windows", &[]), r"C:\Windows");
+        assert_eq!(current_path(r"C:\", &[]), r"C:\");
+        assert_eq!(current_path(r"D:\work\proj", &["src", "diskusage"]), r"D:\work\proj\src\diskusage");
     }
 
     #[test]

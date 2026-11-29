@@ -12,6 +12,7 @@ mod treemap;
 mod win;
 
 pub(crate) use menu::{handles, insert, run};
+pub(crate) use scan::scan_helper;
 pub(crate) use win::{close, open_current, open_pane, restyle};
 
 /// True when a pane path can be scanned (a drive or a filesystem folder).
