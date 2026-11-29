@@ -60,6 +60,12 @@ pub(crate) fn browse_kind(path: &str) -> Option<BrowseKind> {
     None
 }
 
+/// Index of the archive file in a breadcrumb path list (`D:\`, `D:\work`, `D:\work\Project.tar.gz`, …).
+/// The first match is the archive on disk. Later names that only look like archives are folders inside it.
+pub(crate) fn archive_crumb_index(paths: &[impl AsRef<str>]) -> Option<usize> {
+    paths.iter().position(|p| browse_kind(p.as_ref()).is_some())
+}
+
 /// Disk image the Virtual Disk API can attach. `.img` is tried as an ISO.
 pub(crate) fn disk_kind(path: &str) -> Option<DiskKind> {
     let name = file_name(path);
@@ -105,5 +111,14 @@ mod tests {
         assert_eq!(disk_kind(r"E:\disk.vhdx"), Some(DiskKind::Vhdx));
         assert_eq!(disk_kind(r"E:\disk.vhd.txt"), None);
         assert_eq!(disk_kind(r"E:\notes.zip"), None);
+    }
+
+    #[test]
+    fn archive_crumb_is_the_archive_file_segment() {
+        let paths = [r"D:\", r"D:\work", r"D:\work\Project.tar.gz", r"D:\work\Project.tar.gz\Project", r"D:\work\Project.tar.gz\Project\docs"];
+        assert_eq!(archive_crumb_index(&paths), Some(2));
+        assert_eq!(archive_crumb_index(&[r"D:\", r"D:\work\notes"]), None);
+        assert_eq!(archive_crumb_index(&[r"E:\", r"E:\cd.iso"]), Some(1));
+        assert_eq!(archive_crumb_index(&[r"E:\", r"E:\disk.vhdx"]), None);
     }
 }

@@ -1149,6 +1149,8 @@ struct CrumbMetrics {
     ell: i32,
     min: i32,
     fs: bool,
+    /// Archive-file segment, when this path is inside an archive and that segment is not the leaf.
+    pin: Option<usize>,
 }
 
 /// Segment widths the breadcrumb row lays out with. Same measure `crumb_layout` paints from.
@@ -1171,7 +1173,9 @@ unsafe fn crumb_metrics(dc: HDC, font: HFONT, dpi: i32, parse: &str, disp: &str)
     let w: Vec<i32> = items.iter().map(|(n, _)| width(n) + 2 * s(4)).collect();
     let (sep, ell) = (width("›") + 2 * s(2), width("…") + 2 * s(4));
     SelectObject(dc, old);
-    CrumbMetrics { items, w, sep, ell, min: s(16), fs }
+    let go: Vec<&str> = items.iter().map(|(_, p)| p.as_str()).collect();
+    let pin = crate::archive::archive_crumb_index(&go).filter(|p| *p + 1 < items.len());
+    CrumbMetrics { items, w, sep, ell, min: s(16), fs, pin }
 }
 
 /// Pane `i`'s crumbs in `field`: (rect, label, what a click does).
@@ -1185,6 +1189,9 @@ pub(crate) unsafe fn crumb_layout(dc: HDC, font: HFONT, i: usize, field: RECT) -
     let (sep, ell) = (m.sep, m.ell);
     let avail = field.right - field.left;
     let (items, w) = (m.items, m.w);
+    if let Some(pin) = m.pin {
+        return paint_archive_crumbs(&items, &w, field, avail, sep, ell, m.min, m.fs, pin);
+    }
     let (pre, suf, mid, last, tail) = crumb_fit_tail(&w, avail, sep, ell, m.min, m.fs);
     let mut out = Vec::new();
     let mut x = field.left;
@@ -1229,6 +1236,59 @@ pub(crate) unsafe fn crumb_layout(dc: HDC, font: HFONT, i: usize, field: RECT) -
     out
 }
 
+/// Paint a row from [`layout_archive_crumbs`]. A click on a segment still navigates to that
+/// segment's path: inside the archive that is the virtual path, which opens the cache folder,
+/// and above the archive it is the real folder.
+unsafe fn paint_archive_crumbs(
+    items: &[(String, String)],
+    w: &[i32],
+    field: RECT,
+    avail: i32,
+    sep: i32,
+    ell: i32,
+    min: i32,
+    fs: bool,
+    pin: usize,
+) -> Vec<(RECT, String, Crumb)> {
+    let row = layout_archive_crumbs(w, avail, sep, ell, min, fs, pin);
+    let n = items.len();
+    let mut out = Vec::new();
+    let mut x = field.left;
+    let mut put = |wd: i32, label: &str, c: Crumb| {
+        out.push((RECT { left: x, right: x + wd, ..field }, label.to_string(), c));
+        x += wd;
+    };
+    let kids = |k: usize| Crumb::Kids(items[k].1.clone(), items.get(k + 1).map(|seg| seg.0.clone()));
+    for (i, piece) in row.pieces.iter().enumerate() {
+        match piece {
+            CrumbPiece::Ellipsis => {
+                let next = row.pieces[i + 1..].iter().find_map(|p| match p { CrumbPiece::Seg(k) => Some(*k), _ => None });
+                let prev = row.pieces[..i].iter().rev().find_map(|p| match p { CrumbPiece::Seg(k) => Some(*k), _ => None });
+                let start = prev.map(|k| k + 1).unwrap_or(0);
+                let end = next.unwrap_or(n);
+                let hidden = items.get(start..end).unwrap_or(&[]).to_vec();
+                put(ell, "…", Crumb::More(hidden));
+                if next.is_some() {
+                    let anchor = prev.or(next).unwrap_or(0).min(n.saturating_sub(1));
+                    put(sep, "›", kids(anchor));
+                }
+            }
+            CrumbPiece::Seg(k) => {
+                let wd = if *k + 1 == n { row.leaf } else { w.get(*k).copied().unwrap_or(0) };
+                let crumb = if *k + 1 == n { Crumb::Here } else { Crumb::Go(items[*k].1.clone()) };
+                put(wd, &items[*k].0, crumb);
+                if i + 1 < row.pieces.len() || (*k + 1 == n && row.tail) {
+                    put(sep, "›", kids(*k));
+                }
+            }
+        }
+    }
+    out.retain_mut(|(r, ..)| {
+        (r.left, r.right) = (r.left.max(field.left), r.right.min(field.right));
+        r.right > r.left
+    });
+    out
+}
 
 /// None when the edit is showing or the point misses the pill. Some(None) is empty space on the pill.
 pub(crate) unsafe fn crumb_at(h: HWND, i: usize, x: i32, y: i32) -> Option<Option<(usize, RECT, Crumb)>> {
@@ -1651,7 +1711,7 @@ unsafe fn addr_tip_body(h: HWND) -> Option<String> {
     let dc = GetDC(Some(h));
     let m = crumb_metrics(dc, font, dpi, &parse, &disp);
     _ = ReleaseDC(Some(h), dc);
-    addr_path_truncated(&m.w, field.right - field.left, m.sep, m.ell, m.min, m.fs).then_some(tip)
+    addr_path_truncated_pin(&m.w, field.right - field.left, m.sep, m.ell, m.min, m.fs, m.pin).then_some(tip)
 }
 
 /// A visible address tip hides when the pointer is no longer on that pane's address pill.

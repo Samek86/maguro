@@ -346,6 +346,19 @@ pub(crate) fn parent_of_archive(path: &str) -> Option<String> {
     parent_dir(path)
 }
 
+/// Folder the left tree should select. Inside an extracted archive this is the
+/// real folder that contains the archive file, so the tree does not expand the cache.
+pub(crate) fn tree_folder_of(path: &str, root: &Path) -> String {
+    match locate(path, root) {
+        Some(loc) => parent_dir(&loc.archive).unwrap_or_else(|| path.to_string()),
+        None => path.to_string(),
+    }
+}
+
+pub(crate) fn tree_folder(path: &str) -> String {
+    tree_folder_of(path, &cache_root())
+}
+
 pub(crate) fn touch_path(path: &str) {
     let Some(loc) = locate(path, &cache_root()) else { return };
     let Some(mut meta) = load_meta(&cache_root(), &loc.id) else { return };
@@ -576,6 +589,38 @@ mod tests {
         assert_eq!(up.parent, r"D:\work");
         assert_eq!(up.select, "foo.7z");
         assert!(up_from_root(&files.join("sub").display().to_string(), &root).is_none());
+        let sub = files.join("sub").display().to_string();
+        assert_eq!(tree_folder_of(&sub, &root), r"D:\work");
+        assert_eq!(tree_folder_of(&files.display().to_string(), &root), r"D:\work");
+        assert_eq!(tree_folder_of(r"D:\work\docs", &root), r"D:\work\docs");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_crumb_above_the_archive_stays_a_real_folder() {
+        let root = root().join("crumb");
+        let _ = std::fs::remove_dir_all(&root);
+        let archive = root.join("work").join("Project.tar.gz");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, b"tar").unwrap();
+        let (size, mtime) = stamp(&archive).unwrap();
+        let id = entry_id(&archive.display().to_string(), size, mtime);
+        let files = root.join("cache").join(&id).join("files");
+        std::fs::create_dir_all(files.join("Project").join("docs")).unwrap();
+        let meta = Meta { archive: archive.display().to_string(), size, mtime, used: 1, bytes: 1 };
+        std::fs::write(root.join("cache").join(&id).join("meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
+        meta_cache().lock().unwrap().remove(&id);
+        let cache = root.join("cache");
+        let parent = archive.parent().unwrap().display().to_string();
+        match classify(&parent, &cache, true, |p| Path::new(p).is_dir()) {
+            Plan::Normal => {}
+            other => panic!("the folder above the archive is real, got {other:?}"),
+        }
+        let inside = format!(r"{}\Project\docs", archive.display());
+        match classify(&inside, &cache, true, |p| Path::new(p).is_dir()) {
+            Plan::Browse(dest) => assert!(dest.contains("docs"), "{dest}"),
+            other => panic!("a folder inside the archive browses the cache, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
