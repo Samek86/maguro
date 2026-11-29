@@ -1022,12 +1022,13 @@ pub(crate) enum Key {
     DiskAnalyzeNetwork,
     DiskCanceling,
     DiskReading,
+    DiskAnalyzing,
 }
 
 
-pub(crate) const KEY_COUNT: usize = 1015;
+pub(crate) const KEY_COUNT: usize = 1016;
 
-const _: () = assert!((Key::DiskReading as usize) + 1 == KEY_COUNT);
+const _: () = assert!((Key::DiskAnalyzing as usize) + 1 == KEY_COUNT);
 
 pub(crate) const EN: [&str; KEY_COUNT] = [
     "About",
@@ -2045,6 +2046,7 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "A network folder may take a long time.",
     "Cancelling…",
     "Reading {path}",
+    "Analyzing…",
 ];
 
 pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
@@ -3063,4 +3065,5 @@ pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
     "disk_analyze_network",
     "disk_canceling",
     "disk_reading",
+    "disk_analyzing",
 ];

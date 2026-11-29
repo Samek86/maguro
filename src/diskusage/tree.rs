@@ -71,14 +71,11 @@ pub fn forest_rows(input: ForestInput<'_>) -> (Vec<ForestRow>, Vec<String>) {
         .iter()
         .filter(|drive| drive_visible(drive, input.spaces.get(&forest::canon_path(&drive.path))))
         .collect();
-    // All drives first, as top-level siblings, so an expanded C: cannot bury E:.
+    // Normal tree: each drive's children sit directly under that drive, so
+    // expanding C: pushes E: down below C:'s subtree. Drive rows stay depth 0.
     for drive in &visible {
         let path = forest::canon_path(&drive.path);
-        push_path(&mut rows, &mut need, &input, &roots, &path, drive_name(drive, &path), 0, true, false, true);
-    }
-    for drive in &visible {
-        let path = forest::canon_path(&drive.path);
-        push_path(&mut rows, &mut need, &input, &roots, &path, drive_name(drive, &path), 0, true, true, false);
+        push_path(&mut rows, &mut need, &input, &roots, &path, drive_name(drive, &path), 0, true, false, false);
     }
     (rows, need)
 }
@@ -371,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_drive_children_do_not_bury_other_drives() {
+    fn expanded_drive_children_sit_directly_under_that_drive() {
         let drives = vec![
             seed("C:\\", Some(b'C'), DriveKind::Fixed),
             seed("E:\\", Some(b'E'), DriveKind::Fixed),
@@ -386,7 +383,11 @@ mod tests {
         let input = ForestInput { drives: &drives, spaces: &spaces, listings: &listings, analyses: &[], expanded: &expanded };
         let (rows, _) = forest_rows(input);
         let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["C:", "E:", "Windows", "Users"]);
+        assert_eq!(names, ["C:", "Windows", "Users", "E:"]);
+        assert_eq!(rows[0].depth, 0);
+        assert_eq!(rows[1].depth, 1);
+        assert_eq!(rows[2].depth, 1);
+        assert_eq!(rows[3].depth, 0);
     }
 
     #[test]

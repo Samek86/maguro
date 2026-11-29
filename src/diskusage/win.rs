@@ -53,6 +53,7 @@ const TIMER_RENDER: usize = 4;
 const TIP_TOOL: usize = 62;
 /// While a scan is still walking, don't start a new mosaic on every progress tick.
 const RENDER_GAP_MS: u128 = 800;
+const SCAN_MAP_GAP_MS: u128 = 1000;
 const CLASS: PCWSTR = w!("MaguroDiskUsage");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -484,6 +485,9 @@ unsafe fn start_scan_with(hwnd: HWND, pane: usize, path: &str, restore: Option<m
         u.restore = restore;
         u.reading = Arc::new(Mutex::new(path.clone()));
         u.cache = None;
+        drop_map(&mut u);
+        u.ticket.fetch_add(1, Ordering::Relaxed);
+        u.rendering = false;
         gen
     });
     let scan = Arc::new(Scan {
@@ -637,7 +641,14 @@ fn cancel_scan(h: HWND) {
             scan.cancel.store(true, Ordering::Relaxed);
         }
         u.cache = None;
+        drop_map(&mut u);
+        u.ticket.fetch_add(1, Ordering::Relaxed);
+        u.rendering = false;
     });
+    ensure_cache(h);
+    if UI.with(|u| display_live(&u.borrow()).is_some()) {
+        request_full(h, false);
+    }
     unsafe { let _ = InvalidateRect(Some(h), None, false); }
 }
 
@@ -2062,6 +2073,7 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
     }
     // During a walk, do not rebuild the forest or walk extension totals on every rev tick.
     // Refresh counts from the snapshot so the status line can change without O(n) UI work.
+    // A throttled live mosaic (at most once a second, off the UI thread) is requested below.
     if scanning && u.cache.as_ref().is_some_and(|c| c.view == u.nav.view && c.w == w && c.h == hgt && c.expand_gen == u.expand_gen && c.split_q == split_q) {
         if let (Some(s), Some(c)) = (snap.as_ref(), u.cache.as_mut()) {
             c.rev = s.rev;
@@ -2070,6 +2082,9 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
             c.bytes = s.bytes;
             c.root_size = s.bytes;
             c.partial = s.partial;
+        }
+        if scan_map_due(u.rendering, u.map.is_none(), u.last_submit.elapsed().as_millis()) {
+            return RenderAsk::Now;
         }
         return RenderAsk::None;
     }
@@ -2115,6 +2130,9 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
         return RenderAsk::None;
     }
     if scanning {
+        if scan_map_due(u.rendering, u.map.is_none(), u.last_submit.elapsed().as_millis()) {
+            return RenderAsk::Now;
+        }
         return RenderAsk::None;
     }
     if view_changed {
@@ -2406,8 +2424,13 @@ fn paint(h: HWND, dc: HDC, rc: RECT) {
         let status = hover_line(cache, snap.hot, snap.selected, &scan_status, cache.view_size);
         crate::text_path(dc, cache.geom.status, &status, small, p.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         paint_tree(dc, cache, snap.selected_path.as_deref(), snap.scroll, font, small, p, dark);
-        blit_map(dc, cache.geom.map);
-        paint_marks(dc, cache.geom.map, snap.selected, snap.folder, snap.hot, p);
+        let mid_scan = snap.scan.as_ref().is_some_and(|s| !s.done.load(Ordering::Relaxed) && !s.cancel.load(Ordering::Relaxed));
+        if mid_scan && snap.timings.is_none() {
+            crate::text_path(dc, cache.geom.map, crate::tr(crate::Key::DiskAnalyzing), font, p.sub, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            blit_map(dc, cache.geom.map);
+            paint_marks(dc, cache.geom.map, snap.selected, snap.folder, snap.hot, p);
+        }
         paint_legend(dc, cache, snap.filter.as_ref(), small, p, dark);
     }
     let _ = h;
@@ -3059,9 +3082,24 @@ fn take_map(h: HWND) {
     }
 }
 
+fn scan_map_due(rendering: bool, map_empty: bool, last_submit_ms: u128) -> bool {
+    if rendering {
+        return false;
+    }
+    map_empty || last_submit_ms >= SCAN_MAP_GAP_MS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mid_scan_map_is_throttled_to_about_one_second() {
+        assert!(!scan_map_due(true, true, 5_000));
+        assert!(scan_map_due(false, true, 0));
+        assert!(!scan_map_due(false, false, 200));
+        assert!(scan_map_due(false, false, 1_000));
+    }
 
     #[test]
     fn title_formatter_receives_the_drilled_path() {
