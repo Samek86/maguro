@@ -2,8 +2,13 @@
 //!
 //! An ISO opens without elevation: `OpenVirtualDisk` with the ISO device type,
 //! then `AttachVirtualDisk` with `READ_ONLY | PERMANENT_LIFETIME`. VHD and VHDX
-//! use the same calls. Windows often returns access denied for those unless the
-//! process is elevated; that becomes a localized error, not a crash.
+//! use the same calls. When Windows returns access denied, Maguro relaunches
+//! itself with `--vdisk-attach` or `--vdisk-detach` and the `runas` verb. That
+//! helper only attaches or detaches the one validated image, with
+//! `PERMANENT_LIFETIME`, and exits. The disk stays attached after it exits.
+//! Cancelling the UAC prompt returns quietly. A disk with no volume does not
+//! wait forever: the search for a drive letter is bounded, then a localized
+//! message is shown.
 //!
 //! The new drive letter is the physical drive number from
 //! `GetVirtualDiskPhysicalPath` matched against volumes, or a drive letter that
@@ -13,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetLogicalDrives, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -32,6 +37,8 @@ use super::kind::{disk_kind, DiskKind};
 #[derive(Debug)]
 pub(crate) enum MountError {
     AccessDenied,
+    /// The user dismissed the administrator prompt.
+    Cancelled,
     NoLetter,
     Failed(String),
 }
@@ -40,6 +47,7 @@ impl std::fmt::Display for MountError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MountError::AccessDenied => write!(f, "access denied"),
+            MountError::Cancelled => write!(f, "cancelled"),
             MountError::NoLetter => write!(f, "no drive letter"),
             MountError::Failed(s) => write!(f, "{s}"),
         }
@@ -219,14 +227,218 @@ pub(crate) fn unmount(path: &Path) -> Result<(), MountError> {
     let kind = disk_kind(&path.display().to_string()).ok_or_else(|| MountError::Failed("not a disk image".into()))?;
     let disk = open_disk(path, kind)?;
     let code = unsafe { DetachVirtualDisk(disk.handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0) };
-    forget(path);
-    if code.0 != 0 && code.0 != 2 {
-        if code == ERROR_ACCESS_DENIED || code.0 == 5 {
-            return Err(MountError::AccessDenied);
-        }
-        return Err(MountError::Failed(format!("DetachVirtualDisk {}", code.0)));
+    if code.0 == 0 || code.0 == 2 {
+        forget(path);
+        return Ok(());
     }
-    Ok(())
+    if code == ERROR_ACCESS_DENIED || code.0 == 5 {
+        return Err(MountError::AccessDenied);
+    }
+    Err(MountError::Failed(format!("DetachVirtualDisk {}", code.0)))
+}
+
+/// Attach and leave the disk mounted after this process exits. Does not wait for a drive letter.
+fn attach_permanent(path: &Path) -> Result<(), MountError> {
+    let kind = disk_kind(&path.display().to_string()).ok_or_else(|| MountError::Failed("not a disk image".into()))?;
+    let disk = open_disk(path, kind)?;
+    let mut params = ATTACH_VIRTUAL_DISK_PARAMETERS::default();
+    params.Version = ATTACH_VIRTUAL_DISK_VERSION_1;
+    let flags = ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY | ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME;
+    let code = unsafe { AttachVirtualDisk(disk.handle, None, flags, 0, Some(&params), None) };
+    if code.0 == 0 || physical_number(&disk).is_some() {
+        return Ok(());
+    }
+    if code == ERROR_ACCESS_DENIED || code.0 == 5 {
+        return Err(MountError::AccessDenied);
+    }
+    Err(MountError::Failed(format!("AttachVirtualDisk {}", code.0)))
+}
+
+/// Look for the drive letter of an image that is already attached. Stops after a few seconds.
+fn find_letter(path: &Path, before: u32) -> Result<char, MountError> {
+    let kind = disk_kind(&path.display().to_string()).ok_or_else(|| MountError::Failed("not a disk image".into()))?;
+    for _ in 0..24 {
+        if let Ok(disk) = open_disk(path, kind) {
+            if let Some(device) = physical_number(&disk) {
+                let mask = unsafe { GetLogicalDrives() };
+                if let Some(ch) = letter_for_device(mask, device) {
+                    remember(path, ch);
+                    return Ok(ch);
+                }
+            }
+        }
+        let fresh = new_letters(before, unsafe { GetLogicalDrives() });
+        if fresh.len() == 1 {
+            remember(path, fresh[0]);
+            return Ok(fresh[0]);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err(MountError::NoLetter)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VdiskOp {
+    Attach,
+    Detach,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VdiskJob {
+    pub op: VdiskOp,
+    pub path: PathBuf,
+}
+
+/// `Ok(None)` when `args` are not the disk helper.
+/// `Err` when they start with the helper flag but the path is missing, extra, or not an existing disk image.
+pub(crate) fn parse_vdisk_helper(args: &[String]) -> Result<Option<VdiskJob>, &'static str> {
+    let Some(flag) = args.first() else { return Ok(None) };
+    let op = match flag.as_str() {
+        "--vdisk-attach" => VdiskOp::Attach,
+        "--vdisk-detach" => VdiskOp::Detach,
+        _ => return Ok(None),
+    };
+    if args.len() != 2 {
+        return Err("expected one path");
+    }
+    let path = PathBuf::from(&args[1]);
+    if disk_kind(&path.display().to_string()).is_none() {
+        return Err("not a disk image");
+    }
+    if !path.is_file() {
+        return Err("not a file");
+    }
+    Ok(Some(VdiskJob { op, path }))
+}
+
+/// `--vdisk-attach` / `--vdisk-detach`. Runs before any window and then exits.
+/// Returns false when the arguments are not this helper.
+pub(crate) fn vdisk_helper(args: &[String]) -> bool {
+    match parse_vdisk_helper(args) {
+        Ok(None) => false,
+        Ok(Some(job)) => {
+            let code = match job.op {
+                VdiskOp::Attach => u8::from(attach_permanent(&job.path).is_err()),
+                VdiskOp::Detach => u8::from(unmount(&job.path).is_err()),
+            };
+            std::process::exit(i32::from(code));
+        }
+        Err(_) => std::process::exit(2),
+    }
+}
+
+enum Elevate {
+    Ok,
+    Cancelled,
+    Failed(String),
+}
+
+fn quote_arg(s: &str) -> String {
+    if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+        return s.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut bs = 0u32;
+    for c in s.chars() {
+        if c == '\\' {
+            bs += 1;
+            continue;
+        }
+        if c == '"' {
+            for _ in 0..(bs * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            bs = 0;
+            continue;
+        }
+        for _ in 0..bs {
+            out.push('\\');
+        }
+        bs = 0;
+        out.push(c);
+    }
+    for _ in 0..(bs * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn elevate(op: VdiskOp, path: &Path, owner: isize) -> Elevate {
+    let Ok(exe) = std::env::current_exe() else { return Elevate::Failed("maguro.exe".into()) };
+    let flag = match op {
+        VdiskOp::Attach => "--vdisk-attach",
+        VdiskOp::Detach => "--vdisk-detach",
+    };
+    let params = format!("{flag} {}", quote_arg(&path.display().to_string()));
+    let file = HSTRING::from(exe.as_os_str());
+    let verb = HSTRING::from("runas");
+    let parameters = HSTRING::from(&params);
+    let mut sei = windows::Win32::UI::Shell::SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<windows::Win32::UI::Shell::SHELLEXECUTEINFOW>() as u32,
+        fMask: windows::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS
+            | windows::Win32::UI::Shell::SEE_MASK_NOASYNC
+            | windows::Win32::UI::Shell::SEE_MASK_FLAG_NO_UI,
+        hwnd: windows::Win32::Foundation::HWND(owner as *mut _),
+        lpVerb: windows::core::PCWSTR(verb.as_ptr()),
+        lpFile: windows::core::PCWSTR(file.as_ptr()),
+        lpParameters: windows::core::PCWSTR(parameters.as_ptr()),
+        nShow: windows::Win32::UI::WindowsAndMessaging::SW_HIDE.0,
+        ..Default::default()
+    };
+    if let Err(e) = unsafe { windows::Win32::UI::Shell::ShellExecuteExW(&mut sei) } {
+        if e.code() == ERROR_CANCELLED.to_hresult() {
+            return Elevate::Cancelled;
+        }
+        return Elevate::Failed(e.to_string());
+    }
+    let handle = sei.hProcess;
+    if handle.is_invalid() {
+        return Elevate::Failed("no process".into());
+    }
+    let wait = unsafe { windows::Win32::System::Threading::WaitForSingleObject(handle, 120_000) };
+    let mut code = 1u32;
+    let read = unsafe { windows::Win32::System::Threading::GetExitCodeProcess(handle, &mut code) };
+    unsafe { let _ = CloseHandle(handle); }
+    if wait != windows::Win32::Foundation::WAIT_OBJECT_0 || read.is_err() {
+        return Elevate::Failed(format!("helper wait {wait:?}"));
+    }
+    if code == 0 {
+        Elevate::Ok
+    } else {
+        Elevate::Failed(format!("helper exit {code}"))
+    }
+}
+
+/// Attach, elevating when Windows denies the call, then return the drive letter.
+pub(crate) fn mount_for_user(path: &Path, owner: isize) -> Result<char, MountError> {
+    match mount(path) {
+        Err(MountError::AccessDenied) => {
+            let before = unsafe { GetLogicalDrives() };
+            match elevate(VdiskOp::Attach, path, owner) {
+                Elevate::Cancelled => Err(MountError::Cancelled),
+                Elevate::Failed(s) => Err(MountError::Failed(s)),
+                Elevate::Ok => find_letter(path, before),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Detach, elevating when Windows denies the call.
+pub(crate) fn unmount_for_user(path: &Path, owner: isize) -> Result<(), MountError> {
+    match unmount(path) {
+        Err(MountError::AccessDenied) => match elevate(VdiskOp::Detach, path, owner) {
+            Elevate::Cancelled => Err(MountError::Cancelled),
+            Elevate::Failed(s) => Err(MountError::Failed(s)),
+            Elevate::Ok => {
+                forget(path);
+                Ok(())
+            }
+        },
+        other => other,
+    }
 }
 
 fn volume_exists(letter: char) -> bool {
@@ -282,9 +494,9 @@ pub(crate) fn file_backed_drive(letter: char) -> bool {
     bus == 15 || bus == 16
 }
 
-pub(crate) fn eject_letter(letter: char) -> Result<(), MountError> {
+pub(crate) fn eject_letter(letter: char, owner: isize) -> Result<(), MountError> {
     if let Some(image) = image_for_letter(letter) {
-        return unmount(Path::new(&image));
+        return unmount_for_user(Path::new(&image), owner);
     }
     let name = HSTRING::from(format!(r"\\.\{letter}:"));
     let handle = unsafe {
@@ -361,6 +573,39 @@ mod tests {
         let after = (1 << 2) | (1 << 4) | (1 << 0); // C, E, A
         assert_eq!(new_letters(before, after), vec!['A', 'E']);
         assert!(new_letters(after, after).is_empty());
+    }
+
+    #[test]
+    fn vdisk_helper_accepts_only_one_existing_image() {
+        let dir = std::env::temp_dir().join(format!("maguro-vdisk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vhd = dir.join("disk.vhd");
+        let vhdx = dir.join("Disk.VHDX");
+        let iso = dir.join("cd.iso");
+        let img = dir.join("raw.img");
+        let txt = dir.join("notes.txt");
+        let folder = dir.join("folder.vhd");
+        std::fs::write(&vhd, b"vhd").unwrap();
+        std::fs::write(&vhdx, b"vhdx").unwrap();
+        std::fs::write(&iso, b"iso").unwrap();
+        std::fs::write(&img, b"img").unwrap();
+        std::fs::write(&txt, b"txt").unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(super::parse_vdisk_helper(&[]).unwrap().is_none());
+        assert!(super::parse_vdisk_helper(&["C:\\Windows".into()]).unwrap().is_none());
+        let job = super::parse_vdisk_helper(&["--vdisk-attach".into(), vhd.display().to_string()]).unwrap().unwrap();
+        assert_eq!(job.op, super::VdiskOp::Attach);
+        assert!(job.path.ends_with("disk.vhd"));
+        assert_eq!(super::parse_vdisk_helper(&["--vdisk-detach".into(), vhdx.display().to_string()]).unwrap().unwrap().op, super::VdiskOp::Detach);
+        assert!(super::parse_vdisk_helper(&["--vdisk-attach".into(), iso.display().to_string()]).unwrap().is_some());
+        assert!(super::parse_vdisk_helper(&["--vdisk-detach".into(), img.display().to_string()]).unwrap().is_some());
+        assert!(super::parse_vdisk_helper(&["--vdisk-attach".into()]).is_err());
+        assert!(super::parse_vdisk_helper(&["--vdisk-attach".into(), vhd.display().to_string(), "extra".into()]).is_err());
+        assert!(super::parse_vdisk_helper(&["--vdisk-attach".into(), txt.display().to_string()]).is_err());
+        assert!(super::parse_vdisk_helper(&["--vdisk-attach".into(), folder.display().to_string()]).is_err());
+        assert!(super::parse_vdisk_helper(&["--vdisk-detach".into(), dir.join("missing.vhd").display().to_string()]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

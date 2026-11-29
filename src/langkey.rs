@@ -992,11 +992,12 @@ pub(crate) enum Key {
     ArchivePasswordTitle,
     ArchivePasswordPrompt,
     ArchivePasswordWrong,
+    MountNoVolume,
 }
 
-pub(crate) const KEY_COUNT: usize = 985;
+pub(crate) const KEY_COUNT: usize = 986;
 
-const _: () = assert!((Key::ArchivePasswordWrong as usize) + 1 == KEY_COUNT);
+const _: () = assert!((Key::MountNoVolume as usize) + 1 == KEY_COUNT);
 
 pub(crate) const EN: [&str; KEY_COUNT] = [
     "About",
@@ -1984,6 +1985,7 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "Password required",
     "Enter the password for {name}",
     "Wrong password. Try again.",
+    "This disk image has no volume, so there is no drive letter to open.",
 ];
 
 pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
@@ -2972,4 +2974,5 @@ pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
     "archive_password_title",
     "archive_password_prompt",
     "archive_password_wrong",
+    "mount_no_volume",
 ];

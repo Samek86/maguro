@@ -264,6 +264,8 @@ pub(crate) fn post_fail(text: String) {
 pub(crate) fn post_mount(hwnd: isize, pane: usize, result: Result<char, vdisk::MountError>) {
     let msg = match result {
         Ok(letter) => UiMsg::Mounted { pane, letter },
+        Err(vdisk::MountError::Cancelled) => UiMsg::Quiet,
+        Err(vdisk::MountError::NoLetter) => UiMsg::Fail(crate::tr(crate::Key::MountNoVolume).to_string()),
         Err(vdisk::MountError::AccessDenied) => UiMsg::Fail(crate::tr(crate::Key::MountNeedsAdmin).to_string()),
         Err(e) => UiMsg::Fail(crate::tf(crate::Key::MountFailed, &[("detail", &e.to_string())])),
     };

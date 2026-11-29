@@ -54,9 +54,9 @@ pub(crate) unsafe fn run(cmd: i32, owner: windows::Win32::Foundation::HWND, pane
             let _ = owner;
             let hwnd = crate::app(|a| a.main.0 as isize);
             std::thread::spawn(move || {
-                let result = vdisk::mount(std::path::Path::new(&image));
+                let result = vdisk::mount_for_user(std::path::Path::new(&image), hwnd);
                 // A new CD-ROM volume can take a moment before its root is readable.
-                if let Ok(letter) = result {
+                if let Ok(letter) = result.as_ref() {
                     let root = format!(r"{letter}:\");
                     for _ in 0..50 {
                         if std::path::Path::new(&root).is_dir() {
@@ -74,9 +74,12 @@ pub(crate) unsafe fn run(cmd: i32, owner: windows::Win32::Foundation::HWND, pane
                 if let Some(image) = vdisk::image_for_letter(letter) {
                     move_panes_off(letter, &image);
                 }
-                if let Err(e) = vdisk::eject_letter(letter) {
-                    fail_unmount(&e);
-                }
+                let hwnd = crate::app(|a| a.main.0 as isize);
+                std::thread::spawn(move || {
+                    if let Err(e) = vdisk::eject_letter(letter, hwnd) {
+                        fail_unmount(&e);
+                    }
+                });
             }
         }
         _ => {}
@@ -88,9 +91,13 @@ fn detach_image(path: &str) {
     if let Some(letter) = letter {
         move_panes_off(letter, path);
     }
-    if let Err(e) = vdisk::unmount(std::path::Path::new(path)) {
-        fail_unmount(&e);
-    }
+    let path = path.to_string();
+    let hwnd = crate::app(|a| a.main.0 as isize);
+    std::thread::spawn(move || {
+        if let Err(e) = vdisk::unmount_for_user(std::path::Path::new(&path), hwnd) {
+            fail_unmount(&e);
+        }
+    });
 }
 
 fn move_panes_off(letter: char, image: &str) {
@@ -107,8 +114,12 @@ fn move_panes_off(letter: char, image: &str) {
 }
 
 fn fail_unmount(err: &vdisk::MountError) {
+    if matches!(err, vdisk::MountError::Cancelled) {
+        return;
+    }
     let text = match err {
         vdisk::MountError::AccessDenied => crate::tr(crate::Key::MountNeedsAdmin).to_string(),
+        vdisk::MountError::NoLetter => crate::tr(crate::Key::MountNoVolume).to_string(),
         other => crate::tf(crate::Key::UnmountFailed, &[("detail", &other.to_string())]),
     };
     super::post_fail(text);
