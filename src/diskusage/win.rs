@@ -1,7 +1,7 @@
 //! Disk-usage tool window. One top-level window, owned by the main Maguro window.
 //!
-//! The left side is a folder tree. Each row is a folder, with its size and a bar of
-//! that folder's size against the scan root (not the folder on screen). Rows are built
+//! The left side is a drive forest: every drive is listed, unanalyzed folders are dim,
+//! and analyzed folders show size against the covering analysis root. Rows are built
 //! only for the open branches. The centre is a dense per-extension mosaic of the folder
 //! on screen. Layout and the offscreen bitmap run on a worker thread. A leaf of at
 //! least 3 px gets a light top/left edge and a dark bottom/right edge. Folder groups
@@ -14,10 +14,10 @@
 //! Explorer items plus Open in Maguro, Recycle Bin delete, and copy path.
 //! Double-click a folder to zoom in. Double-click a file to open it. Hover uses the
 //! `WM_MOUSEMOVE` lParam. The title and the top-bar path follow `Ui.nav.view`.
-//! Refresh or F5 rescans the same root and keeps the current folder when it still exists.
-//! Esc or the close box cancels the scan and destroys the window.
+//! Refresh or F5 rescans the covering analysis root and keeps the current folder when it still exists.
+//! Esc or the close box abandons a scan immediately and destroys the window, without waiting for the worker.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -28,16 +28,21 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 
 use crate::px;
+use super::drives::{self, DriveSeed};
+use super::forest::{self, SpaceState};
 use super::kind::{self, Group};
 use super::menu::scan_target_strs;
 use super::model::{self, Live};
 use super::scan;
+use super::tree::{self, ForestRow, Listing, SpaceInfo};
 use super::treemap::{self, Highlight, Mosaic};
 use crate::imports::*;
 
 const WM_DISK_DONE: u32 = WM_APP + 120;
 const WM_DISK_MAP: u32 = WM_APP + 121;
 const WM_DISK_DELETED: u32 = WM_APP + 122;
+const WM_DISK_SPACE: u32 = WM_APP + 123;
+const WM_DISK_LISTING: u32 = WM_APP + 124;
 const ID_DISK_OPEN: usize = 0x8101;
 const ID_DISK_DELETE: usize = 0x8102;
 const ID_DISK_COPY: usize = 0x8103;
@@ -48,6 +53,7 @@ const TIMER_RENDER: usize = 4;
 const TIP_TOOL: usize = 62;
 /// While a scan is still walking, don't start a new mosaic on every progress tick.
 const RENDER_GAP_MS: u128 = 800;
+const SCAN_MAP_GAP_MS: u128 = 1000;
 const CLASS: PCWSTR = w!("MaguroDiskUsage");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,19 +77,7 @@ enum Hot {
     Blank,
 }
 
-#[derive(Clone)]
-struct TreeRow {
-    id: u32,
-    depth: u16,
-    name: String,
-    path: String,
-    size: u64,
-    files: u64,
-    folders: u64,
-    partial: bool,
-    has_sub: bool,
-    expanded: bool,
-}
+type TreeRow = ForestRow;
 
 #[derive(Clone)]
 enum LegendKind {
@@ -159,11 +153,32 @@ struct Cache {
 }
 
 struct Scan {
+    gen: u64,
     cancel: Arc<AtomicBool>,
     live: Arc<RwLock<Live>>,
     started: Instant,
     done: AtomicBool,
     elapsed_ms: AtomicU64,
+    files: AtomicU64,
+    folders: AtomicU64,
+    bytes: AtomicU64,
+    partial: AtomicBool,
+}
+
+/// Committed analysis the map is showing. Staging scans live in `Ui.scan` until they finish.
+struct Active {
+    root: String,
+    live: Arc<RwLock<Live>>,
+}
+
+struct SideInbox {
+    spaces: Mutex<Vec<drives::SpaceResult>>,
+    listings: Mutex<Vec<(u64, String, Option<Vec<String>>)>>,
+}
+
+fn side_inbox() -> &'static SideInbox {
+    static SLOT: OnceLock<SideInbox> = OnceLock::new();
+    SLOT.get_or_init(|| SideInbox { spaces: Mutex::new(Vec::new()), listings: Mutex::new(Vec::new()) })
 }
 
 struct Ui {
@@ -185,10 +200,23 @@ struct Ui {
     track: bool,
     last_pt: Option<(i32, i32)>,
     reveal: Option<Reveal>,
-    pending_delete: Option<u32>,
+    pending_delete: Option<String>,
     restore: Option<model::Restore>,
     gen: u64,
     scan: Option<Arc<Scan>>,
+    active: Option<Active>,
+    session: forest::Session,
+    lives: HashMap<String, Arc<RwLock<Live>>>,
+    drives: Vec<DriveSeed>,
+    spaces: HashMap<String, SpaceInfo>,
+    listings: HashMap<String, Listing>,
+    expanded_paths: HashSet<String>,
+    selected_path: Option<String>,
+    live_snap: Option<model::LiveSnap>,
+    opened_from_menu: Option<String>,
+    reading: Arc<Mutex<String>>,
+    space_cancel: Arc<AtomicBool>,
+    pending_listings: Vec<String>,
     cache: Option<Cache>,
     ticket: Arc<AtomicU64>,
     highlight: Arc<Mutex<Option<Highlight>>>,
@@ -223,6 +251,19 @@ impl Ui {
             restore: None,
             gen: 0,
             scan: None,
+            active: None,
+            session: forest::Session::new(),
+            lives: HashMap::new(),
+            drives: Vec::new(),
+            spaces: HashMap::new(),
+            listings: HashMap::new(),
+            expanded_paths: HashSet::new(),
+            selected_path: None,
+            live_snap: None,
+            opened_from_menu: None,
+            reading: Arc::new(Mutex::new(String::new())),
+            space_cancel: Arc::new(AtomicBool::new(false)),
+            pending_listings: Vec::new(),
             cache: None,
             ticket: Arc::new(AtomicU64::new(1)),
             highlight: Arc::new(Mutex::new(None)),
@@ -247,6 +288,9 @@ struct Snap {
     no_back: bool,
     no_up: bool,
     can_refresh: bool,
+    cancelling: bool,
+    reading: String,
+    selected_path: Option<String>,
     rendering: bool,
     timings: Option<(u32, u32, u32, u32, i32, i32)>,
 }
@@ -302,7 +346,7 @@ pub(crate) unsafe fn open_root(owner: HWND, pane: usize, path: &str) {
         crate::note_side(h);
         h
     };
-    start_scan(hwnd, pane, path);
+    boot_window(hwnd, pane, path);
 }
 
 pub(crate) unsafe fn close() {
@@ -339,11 +383,38 @@ fn set_title(h: HWND, path: &str) {
 
 /// Path of the folder on screen. The scan root stays in `u.root`.
 fn view_path(u: &Ui) -> String {
-    let Some(scan) = u.scan.as_ref() else {
-        return u.root.clone();
-    };
-    let g = scan.live.read().unwrap_or_else(|e| e.into_inner());
-    g.path_in(u.nav.view, &u.root)
+    if let Some(path) = display_path(u) {
+        return path;
+    }
+    u.selected_path.clone().unwrap_or_else(|| u.root.clone())
+}
+
+fn display_live(u: &Ui) -> Option<Arc<RwLock<Live>>> {
+    if let Some(scan) = u.scan.as_ref() {
+        if !scan.cancel.load(Ordering::Relaxed) {
+            return Some(scan.live.clone());
+        }
+    }
+    u.active.as_ref().map(|a| a.live.clone())
+}
+
+fn display_root(u: &Ui) -> String {
+    if let Some(scan) = u.session.scanning.as_ref() {
+        if !scan.cancelling {
+            return scan.root.clone();
+        }
+    }
+    u.active.as_ref().map(|a| a.root.clone()).unwrap_or_else(|| u.root.clone())
+}
+
+fn display_path(u: &Ui) -> Option<String> {
+    let live = display_live(u)?;
+    let root = display_root(u);
+    if root.is_empty() {
+        return None;
+    }
+    let g = read_live(&live)?;
+    Some(g.path_in(u.nav.view, &root))
 }
 
 fn apply_title() {
@@ -386,67 +457,73 @@ unsafe fn start_scan(hwnd: HWND, pane: usize, path: &str) {
 fn start_refresh(h: HWND) {
     let (pane, root, snap) = UI.with(|u| {
         let u = u.borrow();
-        let snap = u.scan.as_ref().and_then(|s| {
-            let live = match s.live.read() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
-            Some(model::capture_restore(&live, &u.nav, u.selected, u.selected_folder, &u.expanded))
+        let selected = u.selected_path.clone().unwrap_or_else(|| view_path(&u));
+        let root = forest::refresh_root(&u.session.analyses, &selected).map(str::to_string);
+        let snap = root.as_ref().and_then(|root| {
+            let live = u.lives.get(root)?;
+            let g = read_live(live)?;
+            Some(model::capture_restore(&g, &u.nav, u.selected, u.selected_folder, &u.expanded))
         });
-        (u.pane, u.root.clone(), snap)
+        (u.pane, root, snap)
     });
-    if root.is_empty() {
-        return;
-    }
+    let Some(root) = root else { return };
     unsafe { start_scan_with(h, pane, &root, snap); }
 }
 
 unsafe fn start_scan_with(hwnd: HWND, pane: usize, path: &str, restore: Option<model::Restore>) {
     let cancel = Arc::new(AtomicBool::new(false));
     let live = Arc::new(RwLock::new(Live::new(&leaf_name(path))));
-    let scan = Arc::new(Scan {
-        cancel: cancel.clone(),
-        live: live.clone(),
-        started: Instant::now(),
-        done: AtomicBool::new(false),
-        elapsed_ms: AtomicU64::new(0),
-    });
+    let path = forest::canon_path(path);
     let gen = UI.with(|u| {
         let mut u = u.borrow_mut();
         if let Some(old) = u.scan.take() {
             old.cancel.store(true, Ordering::Relaxed);
         }
-        u.gen = u.gen.wrapping_add(1);
+        let gen = u.session.begin_scan(&path);
+        u.gen = gen;
         u.pane = pane;
-        u.root = path.to_string();
         u.restore = restore;
-        u.nav = model::ViewNav::new();
-        u.expanded.clear();
-        u.expanded.insert(0);
-        u.expand_gen = u.expand_gen.wrapping_add(1);
-        u.selected = None;
-        u.selected_folder = None;
-        clear_filter(&mut u);
-        if let Ok(mut hl) = u.highlight.lock() {
-            *hl = None;
-        }
-        u.scroll = 0;
+        u.reading = Arc::new(Mutex::new(path.clone()));
         u.cache = None;
         drop_map(&mut u);
-        u.rendering = false;
-        u.rev_pending = false;
         u.ticket.fetch_add(1, Ordering::Relaxed);
-        u.scan = Some(scan.clone());
-        u.gen
+        u.rendering = false;
+        gen
+    });
+    let scan = Arc::new(Scan {
+        gen,
+        cancel: cancel.clone(),
+        live: live.clone(),
+        started: Instant::now(),
+        done: AtomicBool::new(false),
+        elapsed_ms: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        folders: AtomicU64::new(1),
+        bytes: AtomicU64::new(0),
+        partial: AtomicBool::new(false),
+    });
+    UI.with(|u| {
+        u.borrow_mut().scan = Some(scan.clone());
     });
     apply_title();
     let _ = SetTimer(Some(hwnd), TIMER_POLL, 150, None);
-    let path_buf = std::path::PathBuf::from(path);
+    let path_buf = std::path::PathBuf::from(&path);
     let workers = scan::worker_count();
     let hwnd_bits = hwnd.0 as isize;
+    let reading = UI.with(|u| u.borrow().reading.clone());
     std::thread::spawn(move || {
         let started = Instant::now();
-        scan::fill(&live, &path_buf, &cancel, workers, &|_| {});
+        scan::fill(&live, &path_buf, &cancel, workers, &|dir| {
+            if let Ok(mut g) = reading.lock() {
+                *g = dir.to_string_lossy().into_owned();
+            }
+            if let Some(g) = model::try_read(&live) {
+                scan.files.store(g.root_files(), Ordering::Relaxed);
+                scan.folders.store(g.root_folders(), Ordering::Relaxed);
+                scan.bytes.store(g.root_size(), Ordering::Relaxed);
+                scan.partial.store(g.partial, Ordering::Relaxed);
+            }
+        });
         let ms = started.elapsed().as_millis() as u64;
         scan.elapsed_ms.store(ms, Ordering::Relaxed);
         scan.done.store(true, Ordering::Relaxed);
@@ -457,6 +534,10 @@ unsafe fn start_scan_with(hwnd: HWND, pane: usize, path: &str, restore: Option<m
                 let g = e.into_inner();
                 (g.root_files(), g.root_folders(), g.root_size(), g.partial)
             });
+        scan.files.store(files, Ordering::Relaxed);
+        scan.folders.store(folders, Ordering::Relaxed);
+        scan.bytes.store(bytes, Ordering::Relaxed);
+        scan.partial.store(partial, Ordering::Relaxed);
         crate::crash::log(&scan::scan_log_line(
             &path_buf.display().to_string(),
             ms,
@@ -480,19 +561,378 @@ fn apply_pending_restore() {
     UI.with(|u| {
         let mut u = u.borrow_mut();
         let Some(snap) = u.restore.take() else { return };
-        let Some(scan) = u.scan.clone() else { return };
-        let live = match scan.live.read() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
-        let (nav, selected, folder, expanded) = model::apply_restore(&live, &snap);
+        let Some(live) = u.active.as_ref().map(|a| a.live.clone()) else { return };
+        let Some(g) = read_live(&live) else { return };
+        let (nav, selected, folder, expanded) = model::apply_restore(&g, &snap);
         u.nav = nav;
         u.selected = selected;
         u.selected_folder = folder;
         u.expanded = expanded;
         u.expand_gen = u.expand_gen.wrapping_add(1);
         u.cache = None;
+        bind_selected_path(&mut u);
     });
+}
+
+fn bind_selected_path(u: &mut Ui) {
+    if let Some(path) = u.selected_path.clone() {
+        expand_paths_to(u, &path);
+    } else if let Some(id) = u.selected_folder.or(u.selected) {
+        if let Some(path) = live_path(u, id) {
+            u.selected_path = Some(path);
+        }
+    }
+}
+
+fn live_path(u: &Ui, id: u32) -> Option<String> {
+    let live = display_live(u)?;
+    let root = display_root(u);
+    let g = read_live(&live)?;
+    Some(g.path_in(id, &root))
+}
+
+fn expand_paths_to(u: &mut Ui, path: &str) {
+    for p in tree::expand_chain(path) {
+        u.expanded_paths.insert(p);
+    }
+    u.expand_gen = u.expand_gen.wrapping_add(1);
+    u.cache = None;
+}
+
+
+fn boot_window(hwnd: HWND, pane: usize, path: &str) {
+    let path = forest::canon_path(path);
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        u.pane = pane;
+        u.opened_from_menu = Some(path.clone());
+        seed_drives(&mut u, &path);
+        expand_paths_to(&mut u, &path);
+        u.selected_path = Some(path.clone());
+    });
+    request_spaces(hwnd);
+    unsafe { start_scan(hwnd, pane, &path); }
+}
+
+fn seed_drives(u: &mut Ui, boot: &str) {
+    let mut drives = drives::letter_drives();
+    drives::ensure_unc(&mut drives, boot);
+    u.drives = drives;
+}
+
+fn abandon_scan() {
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        let _ = u.session.abandon();
+        u.space_cancel.store(true, Ordering::Relaxed);
+        if let Some(scan) = u.scan.take() {
+            scan.cancel.store(true, Ordering::Relaxed);
+        }
+        u.cache = None;
+    });
+}
+
+fn cancel_scan(h: HWND) {
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        u.session.request_cancel();
+        let _ = u.session.abandon();
+        if let Some(scan) = u.scan.take() {
+            scan.cancel.store(true, Ordering::Relaxed);
+        }
+        u.cache = None;
+        drop_map(&mut u);
+        u.ticket.fetch_add(1, Ordering::Relaxed);
+        u.rendering = false;
+    });
+    ensure_cache(h);
+    if UI.with(|u| display_live(&u.borrow()).is_some()) {
+        request_full(h, false);
+    }
+    unsafe { let _ = InvalidateRect(Some(h), None, false); }
+}
+
+fn after_tree_click(h: HWND, path: &str, analyzed: bool) {
+    if analyzed {
+        UI.with(|u| {
+            let mut u = u.borrow_mut();
+            focus_analyzed(&mut u, path);
+        });
+        apply_title();
+        ensure_cache(h);
+        request_full(h, false);
+        unsafe { let _ = InvalidateRect(Some(h), None, false); }
+        return;
+    }
+    let needed = UI.with(|u| {
+        let u = u.borrow();
+        forest::confirm_needed(&u.session.analyses, path, u.opened_from_menu.as_deref())
+    });
+    if needed && !ask_analyze(h, path) {
+        return;
+    }
+    let pane = UI.with(|u| u.borrow().pane);
+    unsafe { start_scan(h, pane, path); }
+}
+
+fn focus_analyzed(u: &mut Ui, path: &str) {
+    u.selected_path = Some(forest::canon_path(path));
+    expand_paths_to(u, path);
+    let Some(root) = forest::covering_root(&u.session.analyses, path).map(str::to_string) else {
+        return;
+    };
+    if let Some(live) = u.lives.get(&root).cloned() {
+        if u.active.as_ref().is_none_or(|a| !a.root.eq_ignore_ascii_case(&root)) {
+            u.active = Some(Active { root: root.clone(), live: live.clone() });
+            u.root = root.clone();
+            u.nav = model::ViewNav::new();
+            clear_filter(u);
+            drop_map(u);
+            u.ticket.fetch_add(1, Ordering::Relaxed);
+        }
+        let Some(g) = read_live(&live) else { return };
+        if let Some(id) = node_id_for(u, &g, path) {
+            drop(g);
+            select_node(u, id);
+        }
+    }
+}
+
+fn ask_analyze(h: HWND, path: &str) -> bool {
+    let kind = UI.with(|u| {
+        let u = u.borrow();
+        u.drives.iter().find(|d| forest::path_is_under(path, &d.path)).map(|d| d.kind)
+    });
+    let detail = forest::analyze_confirm_detail(path, kind, &crate::tr(crate::Key::DiskAnalyzeNetwork));
+    let ask = crate::Confirm::ok("Maguro", crate::tr(crate::Key::DiskAnalyzeAsk))
+        .detail(detail)
+        .default_cancel();
+    unsafe { crate::ask_confirm(h, ask) }
+}
+
+fn on_scan_done(h: HWND, msg_gen: u64) {
+    let cancelled = UI.with(|u| u.borrow().scan.as_ref().is_some_and(|s| s.cancel.load(Ordering::Relaxed)));
+    let outcome = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        let finish = u.session.finish(msg_gen, cancelled);
+        match finish {
+            forest::Finish::Committed => {
+                if let Some(scan) = u.scan.take() {
+                    let root = forest::canon_path(&scan_root_of(&u, &scan));
+                    let roots = u.session.analyses.clone();
+                    u.lives.retain(|k, _| roots.iter().any(|a| a.eq_ignore_ascii_case(k)));
+                    u.lives.insert(root.clone(), scan.live.clone());
+                    u.active = Some(Active { root: root.clone(), live: scan.live.clone() });
+                    u.root = root;
+                    u.nav = model::ViewNav::new();
+                    u.expanded.insert(0);
+                    if u.restore.is_none() {
+                        u.selected = Some(0);
+                        u.selected_folder = Some(0);
+                    }
+                    u.cache = None;
+                    drop_map(&mut u);
+                    u.ticket.fetch_add(1, Ordering::Relaxed);
+                    u.rendering = false;
+                }
+                true
+            }
+            forest::Finish::Cancelled | forest::Finish::Discarded => {
+                if u.scan.as_ref().is_some_and(|s| s.gen == msg_gen) {
+                    u.scan = None;
+                }
+                // Keep cancel_notice after abandon: a stale WM_DISK_DONE is Discarded
+                // because gen was bumped, but the user still cancelled. begin_scan clears it.
+                u.cache = None;
+                false
+            }
+        }
+    });
+    if outcome {
+        apply_pending_restore();
+        UI.with(|u| bind_selected_path(&mut u.borrow_mut()));
+    }
+    ensure_cache(h);
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        if let Some(path) = u.selected_path.clone() {
+            reveal_path(&mut u, &path);
+        } else if let Some(folder) = u.selected_folder {
+            reveal_folder(&mut u, folder);
+        }
+    });
+    if outcome {
+        request_full(h, false);
+    }
+    apply_title();
+    unsafe { let _ = InvalidateRect(Some(h), None, false); }
+}
+
+fn scan_root_of(u: &Ui, _scan: &Scan) -> String {
+    u.session.analyses.last().cloned().unwrap_or_else(|| {
+        // finish already pushed the root; if not, use selected path
+        u.selected_path.clone().unwrap_or_else(|| u.root.clone())
+    })
+}
+
+fn on_space_ready(h: HWND) {
+    let arrived = side_inbox().spaces.lock().ok().map(|mut g| {
+        let v = g.split_off(0);
+        v
+    }).unwrap_or_default();
+    if arrived.is_empty() {
+        return;
+    }
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        for item in arrived {
+            u.spaces.insert(item.path.clone(), SpaceInfo::from_query(item.total, item.free, item.media_present, item.state));
+        }
+        u.expand_gen = u.expand_gen.wrapping_add(1);
+        u.cache = None;
+    });
+    ensure_cache(h);
+    unsafe { let _ = InvalidateRect(Some(h), None, false); }
+}
+
+fn on_listing_ready(h: HWND) {
+    let arrived = side_inbox().listings.lock().ok().map(|mut g| {
+        let v = g.split_off(0);
+        v
+    }).unwrap_or_default();
+    if arrived.is_empty() {
+        return;
+    }
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        for (_gen, path, names) in arrived {
+            let path = forest::canon_path(&path);
+            u.listings.insert(path, match names {
+                Some(names) => Listing::Ready(names),
+                None => Listing::Failed,
+            });
+        }
+        u.expand_gen = u.expand_gen.wrapping_add(1);
+        u.cache = None;
+    });
+    ensure_cache(h);
+    unsafe { let _ = InvalidateRect(Some(h), None, false); }
+}
+
+fn request_spaces(h: HWND) {
+    let (paths, cancel) = UI.with(|u| {
+        let u = u.borrow();
+        let paths: Vec<String> = u.drives.iter().filter(|d| {
+            !u.spaces.get(&forest::canon_path(&d.path)).is_some_and(|s| s.state != SpaceState::Pending)
+        }).map(|d| d.path.clone()).collect();
+        (paths, u.space_cancel.clone())
+    });
+    if paths.is_empty() {
+        return;
+    }
+    let hwnd_bits = h.0 as isize;
+    std::thread::spawn(move || {
+        for path in paths {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(result) = drives::query_space(&path, &cancel) {
+                if let Ok(mut g) = side_inbox().spaces.lock() {
+                    g.push(result);
+                }
+                unsafe {
+                    let hwnd = HWND(hwnd_bits as *mut std::ffi::c_void);
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        let _ = PostMessageW(Some(hwnd), WM_DISK_SPACE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn request_listings(h: HWND, paths: Vec<String>) {
+    let (paths, cancel) = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        let mut out = Vec::new();
+        for path in paths {
+            let path = forest::canon_path(&path);
+            match u.listings.get(&path) {
+                Some(Listing::Ready(_)) | Some(Listing::Failed) | Some(Listing::Pending) => {}
+                None => {
+                    u.listings.insert(path.clone(), Listing::Pending);
+                    out.push(path);
+                }
+            }
+        }
+        (out, u.space_cancel.clone())
+    });
+    if paths.is_empty() {
+        return;
+    }
+    let hwnd_bits = h.0 as isize;
+    std::thread::spawn(move || {
+        for path in paths {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let names = drives::list_subdirs(&path, &cancel);
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Ok(mut g) = side_inbox().listings.lock() {
+                g.push((0, path, names));
+            }
+            unsafe {
+                let hwnd = HWND(hwnd_bits as *mut std::ffi::c_void);
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = PostMessageW(Some(hwnd), WM_DISK_LISTING, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    });
+}
+
+fn node_id_for(u: &Ui, live: &Live, path: &str) -> Option<u32> {
+    let root = display_root(u);
+    if root.is_empty() || !forest::path_is_under(path, &root) {
+        return None;
+    }
+    let path = forest::canon_path(path);
+    let root = forest::canon_path(&root);
+    let names = if path.eq_ignore_ascii_case(&root) {
+        Vec::new()
+    } else {
+        let mut prefix = root;
+        if !prefix.ends_with('\\') {
+            prefix.push('\\');
+        }
+        path[prefix.len()..].split('\\').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect()
+    };
+    model::find_by_names(live, &names)
+}
+
+fn drop_deleted_path(u: &mut Ui, path: &str) -> bool {
+    let path = forest::canon_path(path);
+    u.listings.remove(&path);
+    let is_root = u.session.analyses.iter().any(|a| forest::canon_path(a).eq_ignore_ascii_case(&path));
+    if !is_root {
+        return false;
+    }
+    u.session.analyses.retain(|a| !forest::canon_path(a).eq_ignore_ascii_case(&path));
+    u.lives.remove(&path);
+    if u.active.as_ref().is_some_and(|a| a.root.eq_ignore_ascii_case(&path)) {
+        u.active = None;
+        u.root.clear();
+        u.nav = model::ViewNav::new();
+        u.selected = None;
+        u.selected_folder = None;
+        drop_map(u);
+        u.ticket.fetch_add(1, Ordering::Relaxed);
+    }
+    u.expand_gen = u.expand_gen.wrapping_add(1);
+    u.cache = None;
+    true
 }
 
 fn ensure_class() {
@@ -610,21 +1050,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             LRESULT(0)
         }
         WM_DISK_DONE => {
-            let msg_gen = wp.0 as u64;
-            let ours = UI.with(|u| u.borrow().gen);
-            if msg_gen == ours {
-                apply_pending_restore();
-            }
-            ensure_cache(h);
-            UI.with(|u| {
-                let mut u = u.borrow_mut();
-                if let Some(folder) = u.selected_folder {
-                    reveal_folder(&mut u, folder);
-                }
-            });
-            request_full(h, false);
-            apply_title();
-            let _ = InvalidateRect(Some(h), None, false);
+            on_scan_done(h, wp.0 as u64);
+            LRESULT(0)
+        }
+        WM_DISK_SPACE => {
+            on_space_ready(h);
+            LRESULT(0)
+        }
+        WM_DISK_LISTING => {
+            on_listing_ready(h);
             LRESULT(0)
         }
         WM_DISK_MAP => {
@@ -643,6 +1077,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             hide_tip(h);
             UI.with(|u| {
                 let mut u = u.borrow_mut();
+                let _ = u.session.abandon();
+                u.space_cancel.store(true, Ordering::Relaxed);
                 if let Some(scan) = u.scan.take() {
                     scan.cancel.store(true, Ordering::Relaxed);
                 }
@@ -660,6 +1096,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             LRESULT(0)
         }
         WM_CLOSE => {
+            abandon_scan();
             let _ = DestroyWindow(h);
             LRESULT(0)
         }
@@ -669,6 +1106,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 
 fn on_key(h: HWND, vk: u16) {
     if vk == VK_ESCAPE.0 as u16 {
+        abandon_scan();
         unsafe { let _ = DestroyWindow(h); }
         return;
     }
@@ -679,7 +1117,7 @@ fn on_key(h: HWND, vk: u16) {
     let act = UI.with(|u| {
         let mut u = u.borrow_mut();
         let rows = u.cache.as_ref().map(|c| c.rows.len()).unwrap_or(0);
-        let pos = u.selected_folder.and_then(|id| u.cache.as_ref().and_then(|c| c.rows.iter().position(|r| r.id == id)));
+        let pos = u.selected_path.as_ref().and_then(|p| u.cache.as_ref().and_then(|c| c.rows.iter().position(|r| r.path.eq_ignore_ascii_case(p)))).or_else(|| u.selected_folder.and_then(|id| u.cache.as_ref().and_then(|c| c.rows.iter().position(|r| r.id == Some(id)))));
         match vk {
             v if v == VK_DOWN.0 as u16 => {
                 let next = pos.map(|i| (i + 1).min(rows.saturating_sub(1))).unwrap_or(0);
@@ -704,6 +1142,7 @@ fn on_key(h: HWND, vk: u16) {
                 None
             }
             v if v == VK_RETURN.0 as u16 => u.selected,
+            // unanalyzed rows have no id; Enter is handled after this match.
             v if v == VK_BACK.0 as u16 => {
                 if !go_back(&mut u) {
                     let parent = parent_of(&u);
@@ -722,55 +1161,109 @@ fn on_key(h: HWND, vk: u16) {
         } else {
             open_selected_file(h, id);
         }
+    } else if vk == VK_RETURN.0 as u16 {
+        let path = UI.with(|u| u.borrow().selected_path.clone());
+        if let Some(path) = path {
+            let analyzed = UI.with(|u| forest::is_analyzed(&u.borrow().session.analyses, &path));
+            if !analyzed {
+                after_tree_click(h, &path, false);
+                return;
+            }
+        }
     }
     ensure_cache(h);
     UI.with(|u| {
         let mut u = u.borrow_mut();
         if let Some(folder) = u.selected_folder {
             reveal_folder(&mut u, folder);
+        } else if let Some(path) = u.selected_path.clone() {
+            reveal_path(&mut u, &path);
         }
     });
     unsafe { let _ = InvalidateRect(Some(h), None, false); }
 }
 
 fn select_row(u: &mut Ui, index: usize) {
-    let Some(id) = u.cache.as_ref().and_then(|c| c.rows.get(index).map(|r| r.id)) else { return };
-    u.selected = Some(id);
-    u.selected_folder = Some(id);
-    reveal_folder(u, id);
+    let Some(row) = u.cache.as_ref().and_then(|c| c.rows.get(index).cloned()) else { return };
+    if row.placeholder {
+        return;
+    }
+    u.selected_path = Some(row.path.clone());
+    if let Some(id) = row.id {
+        u.selected = Some(id);
+        u.selected_folder = Some(id);
+        reveal_folder(u, id);
+    } else {
+        u.selected = None;
+        u.selected_folder = None;
+        reveal_path(u, &row.path);
+    }
 }
 
 fn expand_row(u: &mut Ui, index: usize, open: bool) {
+    toggle_tree_open(u, index, Some(open));
+}
+
+fn toggle_tree_expand(u: &mut Ui, index: usize) {
+    toggle_tree_open(u, index, None);
+}
+
+fn toggle_tree_open(u: &mut Ui, index: usize, force: Option<bool>) {
     let Some(row) = u.cache.as_ref().and_then(|c| c.rows.get(index).cloned()) else { return };
-    if !row.has_sub {
+    if !row.has_sub || row.placeholder {
+        if !row.placeholder {
+            u.selected_path = Some(row.path.clone());
+        }
         return;
     }
-    let changed = if open { u.expanded.insert(row.id) } else { u.expanded.remove(&row.id) };
+    let should_open = force.unwrap_or(!row.expanded);
+    let changed = if should_open { u.expanded_paths.insert(row.path.clone()) } else { u.expanded_paths.remove(&row.path) };
+    if let Some(id) = row.id {
+        if should_open {
+            u.expanded.insert(id);
+        } else if id != u.nav.view {
+            u.expanded.remove(&id);
+        }
+        u.selected = Some(id);
+        u.selected_folder = Some(id);
+    }
+    u.selected_path = Some(row.path.clone());
     if changed {
         u.expand_gen = u.expand_gen.wrapping_add(1);
         u.cache = None;
     }
-    u.selected = Some(row.id);
-    u.selected_folder = Some(row.id);
 }
 
 fn collapse_or_parent(u: &mut Ui, index: usize) {
     let Some(row) = u.cache.as_ref().and_then(|c| c.rows.get(index).cloned()) else { return };
-    if row.expanded && row.has_sub && row.id != u.nav.view {
+    if row.expanded && row.has_sub {
         expand_row(u, index, false);
         return;
     }
-    let parent = u.cache.as_ref().and_then(|c| c.rows.iter().take(index).rev().find(|r| r.depth < row.depth).map(|r| r.id));
+    let parent = u.cache.as_ref().and_then(|c| c.rows.iter().take(index).rev().find(|r| r.depth < row.depth).map(|r| r.path.clone()));
     if let Some(parent) = parent {
-        if let Some(i) = u.cache.as_ref().and_then(|c| c.rows.iter().position(|r| r.id == parent)) {
+        if let Some(i) = u.cache.as_ref().and_then(|c| c.rows.iter().position(|r| r.path.eq_ignore_ascii_case(&parent))) {
             select_row(u, i);
         }
     }
 }
 
+fn reveal_path(u: &mut Ui, path: &str) {
+    let Some(cache) = u.cache.as_ref() else { return };
+    let Some(index) = cache.rows.iter().position(|r| r.path.eq_ignore_ascii_case(path)) else { return };
+    let row_h = cache.geom.row_h.max(1);
+    let view_h = (cache.geom.rows.bottom - cache.geom.rows.top).max(0);
+    let y = index as i32 * row_h;
+    if y < u.scroll {
+        u.scroll = y;
+    } else if y + row_h > u.scroll + view_h {
+        u.scroll = y + row_h - view_h;
+    }
+}
+
 fn reveal_folder(u: &mut Ui, folder: u32) {
     let Some(cache) = u.cache.as_ref() else { return };
-    let Some(index) = cache.rows.iter().position(|r| r.id == folder) else { return };
+    let Some(index) = cache.rows.iter().position(|r| r.id == Some(folder)) else { return };
     let row_h = cache.geom.row_h.max(1);
     let view_h = (cache.geom.rows.bottom - cache.geom.rows.top).max(0);
     let y = index as i32 * row_h;
@@ -782,30 +1275,32 @@ fn reveal_folder(u: &mut Ui, folder: u32) {
 }
 
 fn parent_of(u: &Ui) -> Option<u32> {
-    let scan = u.scan.as_ref()?;
-    let g = scan.live.read().unwrap_or_else(|e| e.into_inner());
+    let live = display_live(u)?;
+    let g = read_live(&live)?;
     g.parent(u.nav.view)
 }
 
 fn node_is_dir(u: &Ui, id: u32) -> bool {
-    u.scan.as_ref().and_then(|s| s.live.read().ok().and_then(|g| g.get(id).map(|n| n.is_dir))).unwrap_or(false)
+    display_live(u).and_then(|s| read_live(&s).and_then(|g| g.get(id).map(|n| n.is_dir))).unwrap_or(false)
 }
 
 fn path_of(u: &Ui, id: u32) -> String {
-    u.scan.as_ref().and_then(|s| s.live.read().ok().map(|g| g.path_in(id, &u.root))).unwrap_or_default()
+    live_path(u, id).unwrap_or_default()
 }
 
 fn node_menu(u: &Ui, id: u32) -> Option<(bool, String, String)> {
-    let scan = u.scan.as_ref()?;
-    let g = read_live(&scan.live)?;
+    let live = display_live(u)?;
+    let g = read_live(&live)?;
     let n = g.get(id)?;
-    Some((n.is_dir, g.path_in(id, &u.root), n.name.clone()))
+    Some((n.is_dir, g.path_in(id, &display_root(u)), n.name.clone()))
 }
 
 fn read_live(live: &RwLock<Live>) -> Option<std::sync::RwLockReadGuard<'_, Live>> {
-    // Block briefly if a scan commit holds the write lock. try_read left the window
-    // blank for the whole walk, because the UI skipped painting whenever a writer was active.
-    Some(live.read().unwrap_or_else(|e| e.into_inner()))
+    // Never block the UI thread on a scan commit. #489 reused one held guard to build
+    // the tree. MAG-22's first forest builder took a second read on the same lock while
+    // a writer was waiting, which deadlocked a write-preferring RwLock. Status and the
+    // last snapshot keep the window painting when try_read fails.
+    model::try_read(live)
 }
 
 fn select_node(u: &mut Ui, id: u32) {
@@ -813,7 +1308,10 @@ fn select_node(u: &mut Ui, id: u32) {
         u.selected = Some(id);
         return;
     };
-    let g = scan.live.read().unwrap_or_else(|e| e.into_inner());
+    let Some(g) = read_live(&scan.live) else {
+        u.selected = Some(id);
+        return;
+    };
     let is_dir = g.get(id).is_some_and(|n| n.is_dir);
     let folder = if is_dir { id } else { g.parent(id).unwrap_or(u.nav.view) };
     u.selected = Some(id);
@@ -928,8 +1426,8 @@ fn tip_for(u: &Ui, hot: Hot) -> Option<(String, RECT, u64)> {
     let cache = u.cache.as_ref()?;
     match hot {
         Hot::Row(id) => {
-            let row = cache.rows.iter().find(|r| r.id == id)?;
-            let rect = row_rect(cache, u.scroll, row.id)?;
+            let row = cache.rows.iter().find(|r| r.id == Some(id))?;
+            let rect = row_rect(cache, u.scroll, id)?;
             Some((tip_folder(row.path.clone(), row.size, row.files, row.folders, row.partial, cache.view_size, cache.root_size, &u.root), rect, tip_key(id, row.size)))
         }
         Hot::File { id, rect, size } => {
@@ -1015,22 +1513,25 @@ fn on_down(h: HWND, pt: (i32, i32)) {
                 u.split_drag = Some(0);
                 true
             }
-            Hot::Expand(id) => {
-                let changed = if u.expanded.contains(&id) {
-                    if id == u.nav.view { false } else { u.expanded.remove(&id) }
-                } else {
-                    u.expanded.insert(id)
-                };
-                if changed {
-                    u.expand_gen = u.expand_gen.wrapping_add(1);
-                    u.cache = None;
-                }
-                u.selected = Some(id);
-                u.selected_folder = Some(id);
+            Hot::Expand(idx) => {
+                toggle_tree_expand(&mut u, idx as usize);
                 false
             }
-            Hot::Row(id) | Hot::File { id, .. } | Hot::Folder { id, .. } => {
+            Hot::Row(idx) => {
+                // Confirm and analyze happen on mouse up / after the borrow ends.
+                if let Some(row) = u.cache.as_ref().and_then(|c| c.rows.get(idx as usize)).cloned() {
+                    if !row.placeholder {
+                        u.selected_path = Some(row.path.clone());
+                        if let Some(id) = row.id {
+                            select_node(&mut u, id);
+                        }
+                    }
+                }
+                false
+            }
+            Hot::File { id, .. } | Hot::Folder { id, .. } => {
                 select_node(&mut u, id);
+                bind_selected_path(&mut u);
                 false
             }
             Hot::Legend(i) => {
@@ -1075,17 +1576,32 @@ fn on_down(h: HWND, pt: (i32, i32)) {
 
 fn on_up(h: HWND, pt: (i32, i32)) {
     ensure_cache(h);
-    let fired = UI.with(|u| {
+    let (fired, row_path) = UI.with(|u| {
         let mut u = u.borrow_mut();
         let hot = hot_at(&u, pt.0, pt.1);
         let down = u.down.take();
         u.split_drag = None;
-        match (down, hot) {
+        let btn = match (down, hot) {
             (Some(btn), Hot::Btn(hbtn)) if btn == hbtn && button_enabled(&u, btn) => Some(btn),
             _ => None,
-        }
+        };
+        // Expanding a chevron only toggles the branch. Analysis confirm is for a row click.
+        let row_path = if btn.is_none() {
+            match hot {
+                Hot::Row(idx) => u.cache.as_ref().and_then(|c| c.rows.get(idx as usize)).and_then(|r| {
+                    if r.placeholder { None } else { Some((r.path.clone(), r.analyzed)) }
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        (btn, row_path)
     });
     unsafe { let _ = ReleaseCapture(); }
+    if let Some((path, analyzed)) = row_path {
+        after_tree_click(h, &path, analyzed);
+    }
     if let Some(btn) = fired {
         match btn {
             Btn::Back => {
@@ -1100,13 +1616,7 @@ fn on_up(h: HWND, pt: (i32, i32)) {
                 });
             }
             Btn::Refresh => start_refresh(h),
-            Btn::Cancel => {
-                UI.with(|u| {
-                    if let Some(scan) = u.borrow().scan.clone() {
-                        scan.cancel.store(true, Ordering::Relaxed);
-                    }
-                });
-            }
+            Btn::Cancel => cancel_scan(h),
         }
     }
     apply_title();
@@ -1119,15 +1629,24 @@ fn on_double(h: HWND, pt: (i32, i32)) {
         let u = u.borrow();
         let hot = hot_at(&u, pt.0, pt.1);
         match hot {
-            Hot::Row(id) | Hot::Expand(id) | Hot::Folder { id, .. } => Some((id, true)),
-            Hot::File { id, .. } => Some((id, false)),
+            Hot::Row(idx) | Hot::Expand(idx) => {
+                u.cache.as_ref().and_then(|c| c.rows.get(idx as usize)).and_then(|r| {
+                    if r.placeholder { None } else { Some((r.id, r.path.clone(), true)) }
+                })
+            }
+            Hot::Folder { id, .. } => Some((Some(id), String::new(), true)),
+            Hot::File { id, .. } => Some((Some(id), String::new(), false)),
             _ => None,
         }
     });
-    if let Some((id, is_dir)) = target {
+    if let Some((id, path, is_dir)) = target {
         if is_dir {
-            drill(id);
-        } else {
+            if let Some(id) = id {
+                drill(id);
+            } else if !path.is_empty() {
+                after_tree_click(h, &path, false);
+            }
+        } else if let Some(id) = id {
             let path = UI.with(|u| path_of(&u.borrow(), id));
             if !path.is_empty() {
                 open_default(h, &path);
@@ -1144,8 +1663,25 @@ fn on_right(h: HWND, pt: (i32, i32)) {
         let mut u = u.borrow_mut();
         let hot = hot_at(&u, pt.0, pt.1);
         match hot {
-            Hot::Row(id) | Hot::Expand(id) | Hot::File { id, .. } | Hot::Folder { id, .. } => {
+            Hot::Row(idx) | Hot::Expand(idx) => {
+                let row = u.cache.as_ref().and_then(|c| c.rows.get(idx as usize)).cloned();
+                row.and_then(|r| {
+                    if r.placeholder {
+                        return None;
+                    }
+                    let path = r.path.clone();
+                    let name = r.name.clone();
+                    if let Some(id) = r.id {
+                        select_node(&mut u, id);
+                    } else {
+                        u.selected_path = Some(path.clone());
+                    }
+                    Some((r.id.unwrap_or(u32::MAX), true, path, name))
+                })
+            }
+            Hot::File { id, .. } | Hot::Folder { id, .. } => {
                 select_node(&mut u, id);
+                bind_selected_path(&mut u);
                 node_menu(&u, id).map(|(is_dir, path, name)| (id, is_dir, path, name))
             }
             _ => None,
@@ -1216,7 +1752,7 @@ unsafe fn invoke_shell_item(owner: HWND, cm: &IContextMenu, offset: usize) {
     let _ = cm.InvokeCommand(&ici as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO);
 }
 
-unsafe fn popup_disk_item(h: HWND, at: POINT, is_dir: bool, path: &str, name: &str, id: u32, size: u64) {
+unsafe fn popup_disk_item(h: HWND, at: POINT, is_dir: bool, path: &str, name: &str, _id: u32, size: u64) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let cm = crate::shell::menu_for_paths(&[path.to_string()]);
     if let Some(cm) = cm.as_ref() {
@@ -1247,7 +1783,7 @@ unsafe fn popup_disk_item(h: HWND, at: POINT, is_dir: bool, path: &str, name: &s
                 open_file_in_pane(h, path, name);
             }
         }
-        c if c == ID_DISK_DELETE as i32 => confirm_and_delete(h, id, path, size),
+        c if c == ID_DISK_DELETE as i32 => confirm_and_delete(h, path, size),
         c if c == ID_DISK_COPY as i32 => copy_path_text(h, path),
         c if c == ID_DISK_EXPLORER as i32 => show_explorer(path, is_dir),
         c if c > 0 && (c as u32) < 0x8000 => {
@@ -1264,7 +1800,7 @@ unsafe fn popup_disk_item(h: HWND, at: POINT, is_dir: bool, path: &str, name: &s
     let _ = DestroyMenu(menu);
 }
 
-fn confirm_and_delete(h: HWND, id: u32, path: &str, size: u64) {
+fn confirm_and_delete(h: HWND, path: &str, size: u64) {
     let busy = UI.with(|u| u.borrow().pending_delete.is_some());
     if busy {
         unsafe { let _ = MessageBeep(MB_ICONWARNING); }
@@ -1278,7 +1814,7 @@ fn confirm_and_delete(h: HWND, id: u32, path: &str, size: u64) {
     if !unsafe { crate::ask_confirm(h, ask) } {
         return;
     }
-    UI.with(|u| u.borrow_mut().pending_delete = Some(id));
+    UI.with(|u| u.borrow_mut().pending_delete = Some(path.to_string()));
     let started = unsafe { crate::shell::start_delete_notify(vec![path.to_string()], false, 0, h, WM_DISK_DELETED) };
     if !started {
         UI.with(|u| u.borrow_mut().pending_delete = None);
@@ -1316,35 +1852,51 @@ fn raise_main() {
 }
 
 fn on_deleted(h: HWND, ok: bool) {
-    let id = UI.with(|u| u.borrow_mut().pending_delete.take());
+    let path = UI.with(|u| u.borrow_mut().pending_delete.take());
     if !ok {
         unsafe { let _ = InvalidateRect(Some(h), None, false); }
         return;
     }
-    let Some(id) = id else { return };
-    if id == 0 {
-        let (pane, root) = UI.with(|u| {
-            let u = u.borrow();
-            (u.pane, u.root.clone())
-        });
-        if let Some(parent) = model::parent_scan_path(&root) {
-            unsafe { start_scan(h, pane, &parent); }
-            unsafe { let _ = InvalidateRect(Some(h), None, false); }
-        } else {
-            unsafe { let _ = DestroyWindow(h); }
-        }
+    let Some(path) = path else { return };
+    let dropped_root = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        drop_deleted_path(&mut u, &path)
+    });
+    if dropped_root {
+        ensure_cache(h);
+        request_full(h, false);
+        apply_title();
+        unsafe { let _ = InvalidateRect(Some(h), None, false); }
         return;
     }
+    let id = UI.with(|u| {
+        let u = u.borrow();
+        display_live(&u).and_then(|live| {
+            let g = read_live(&live)?;
+            node_id_for(&u, &g, &path)
+        })
+    });
+    if id == Some(0) {
+        UI.with(|u| {
+            drop_deleted_path(&mut u.borrow_mut(), &path);
+        });
+        ensure_cache(h);
+        request_full(h, false);
+        apply_title();
+        unsafe { let _ = InvalidateRect(Some(h), None, false); }
+        return;
+    }
+    let Some(id) = id else { return };
     UI.with(|u| {
         let mut u = u.borrow_mut();
-        let Some(scan) = u.scan.clone() else { return };
-        let mut live = scan.live.write().unwrap_or_else(|e| e.into_inner());
-        model::retreat_from_removed(&mut u.nav, &live, id);
-        let parent = live.parent(id);
-        let drop_sel = u.selected.is_some_and(|s| model::is_node_under(&live, s, id));
-        let drop_folder = u.selected_folder.is_some_and(|s| model::is_node_under(&live, s, id));
-        let _ = live.remove_node(id);
-        drop(live);
+        let Some(live) = display_live(&u) else { return };
+        let Ok(mut g) = live.try_write() else { return };
+        model::retreat_from_removed(&mut u.nav, &g, id);
+        let parent = g.parent(id);
+        let drop_sel = u.selected.is_some_and(|s| model::is_node_under(&g, s, id));
+        let drop_folder = u.selected_folder.is_some_and(|s| model::is_node_under(&g, s, id));
+        let _ = g.remove_node(id);
+        drop(g);
         if drop_sel {
             u.selected = parent;
         }
@@ -1371,8 +1923,8 @@ fn button_enabled(u: &Ui, btn: Btn) -> bool {
     match btn {
         Btn::Back => !u.nav.history.is_empty(),
         Btn::Up => u.nav.view != 0,
-        Btn::Refresh => !u.root.is_empty(),
-        Btn::Cancel => u.scan.as_ref().is_some_and(|s| !s.done.load(Ordering::Relaxed)),
+        Btn::Refresh => forest::refresh_root(&u.session.analyses, &u.selected_path.clone().unwrap_or_else(|| view_path(u))).is_some(),
+        Btn::Cancel => u.session.scanning.is_some(),
     }
 }
 
@@ -1468,12 +2020,16 @@ fn client_width(h: HWND) -> i32 {
 fn ensure_cache(h: HWND) {
     let mut rc = RECT::default();
     unsafe { let _ = GetClientRect(h, &mut rc); }
-    let ask = UI.with(|u| {
+    let (ask, need) = UI.with(|u| {
         let mut u = u.borrow_mut();
         let ask = rebuild(&mut u, h, rc);
+        let need = std::mem::take(&mut u.pending_listings);
         clamp_scroll(&mut u);
-        ask
+        (ask, need)
     });
+    if !need.is_empty() {
+        request_listings(h, need);
+    }
     match ask {
         RenderAsk::Now => request_full(h, false),
         RenderAsk::Soon => request_full(h, true),
@@ -1499,27 +2055,52 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
     let w = rc.right - rc.left;
     let hgt = rc.bottom - rc.top;
     let split_q = (u.split * 10_000.0).round() as i32;
-    let Some(scan) = u.scan.clone() else {
-        u.cache = None;
-        return RenderAsk::None;
-    };
-    let Some(g) = read_live(&scan.live) else {
-        return RenderAsk::None;
-    };
-    if (u.nav.view as usize) >= g.len() || g.get(u.nav.view).is_none_or(|n| !n.is_dir) {
-        u.nav.view = 0;
+    let live = display_live(u);
+    // Snapshot and drop any guard before forest_tree_rows takes its own try_reads.
+    let snap = live.as_ref().and_then(|l| model::try_snap(l, u.live_snap.as_ref()));
+    if let Some(s) = snap.as_ref() {
+        u.live_snap = Some(s.clone());
+        if let Some(g) = live.as_ref().and_then(|l| read_live(l)) {
+            if (u.nav.view as usize) >= g.len() || g.get(u.nav.view).is_none_or(|n| !n.is_dir) {
+                u.nav.view = 0;
+            }
+        }
     }
-    let rev = g.rev();
+    let scanning = u.scan.as_ref().is_some_and(|s| !s.done.load(Ordering::Relaxed) && !s.cancel.load(Ordering::Relaxed));
+    let rev = snap.as_ref().map(|s| s.rev).unwrap_or(0);
     if u.cache.as_ref().is_some_and(|c| c.rev == rev && c.view == u.nav.view && c.w == w && c.h == hgt && c.expand_gen == u.expand_gen && c.split_q == split_q) {
+        return RenderAsk::None;
+    }
+    // During a walk, do not rebuild the forest or walk extension totals on every rev tick.
+    // Refresh counts from the snapshot so the status line can change without O(n) UI work.
+    // A throttled live mosaic (at most once a second, off the UI thread) is requested below.
+    if scanning && u.cache.as_ref().is_some_and(|c| c.view == u.nav.view && c.w == w && c.h == hgt && c.expand_gen == u.expand_gen && c.split_q == split_q) {
+        if let (Some(s), Some(c)) = (snap.as_ref(), u.cache.as_mut()) {
+            c.rev = s.rev;
+            c.files = s.files;
+            c.folders = s.folders;
+            c.bytes = s.bytes;
+            c.root_size = s.bytes;
+            c.partial = s.partial;
+        }
+        if scan_map_due(u.rendering, u.map.is_none(), u.last_submit.elapsed().as_millis()) {
+            return RenderAsk::Now;
+        }
         return RenderAsk::None;
     }
     let prev = u.cache.as_ref().map(|c| (c.view, c.geom.map.right - c.geom.map.left, c.geom.map.bottom - c.geom.map.top, c.rev));
     let view = u.nav.view;
-    let root = u.root.clone();
-    let rows = tree_rows(&g, view, &root, &u.expanded);
-    let view_size = g.get(view).map(|n| n.size).unwrap_or(0);
-    let root_size = g.root_size();
-    let exts = g.extension_totals(view);
+    let (rows, need) = forest_tree_rows(u);
+    let (exts, view_size, root_size, files, folders, partial) = if scanning {
+        let s = snap.as_ref();
+        (Vec::new(), s.map(|s| s.bytes).unwrap_or(0), s.map(|s| s.bytes).unwrap_or(0), s.map(|s| s.files).unwrap_or(0), s.map(|s| s.folders).unwrap_or(0), s.is_some_and(|s| s.partial))
+    } else if let Some(g) = live.as_ref().and_then(|l| read_live(l)) {
+        (g.extension_totals(view), g.get(view).map(|n| n.size).unwrap_or(0), g.root_size(), g.root_files(), g.root_folders(), g.partial)
+    } else if let Some(s) = snap.as_ref() {
+        (Vec::new(), s.bytes, s.bytes, s.files, s.folders, s.partial)
+    } else {
+        (Vec::new(), 0, 0, 0, 0, false)
+    };
     let geom = assemble_geom(h, rc, u.split, &exts, view_size);
     let map_w = geom.map.right - geom.map.left;
     let map_h = geom.map.bottom - geom.map.top;
@@ -1532,17 +2113,28 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
         rows,
         view_size,
         root_size,
-        files: g.root_files(),
-        folders: g.root_folders(),
+        files,
+        folders,
         bytes: root_size,
-        partial: g.partial,
+        partial,
         split_q,
         geom,
     });
-    drop(g);
+    if !need.is_empty() {
+        u.pending_listings = need;
+    }
     let view_changed = prev.map(|(v, ..)| v != view).unwrap_or(true);
     let size_changed = prev.map(|(_, mw, mh, _)| mw != map_w || mh != map_h).unwrap_or(true);
     let rev_changed = prev.map(|(.., r)| r != rev).unwrap_or(true);
+    if live.is_none() && !scanning {
+        return RenderAsk::None;
+    }
+    if scanning {
+        if scan_map_due(u.rendering, u.map.is_none(), u.last_submit.elapsed().as_millis()) {
+            return RenderAsk::Now;
+        }
+        return RenderAsk::None;
+    }
     if view_changed {
         return RenderAsk::Now;
     }
@@ -1550,7 +2142,7 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
         return RenderAsk::Soon;
     }
     if rev_changed {
-        let done = scan.done.load(Ordering::Relaxed);
+        let done = u.scan.as_ref().is_none_or(|s| s.done.load(Ordering::Relaxed));
         if done || (!u.rendering && u.last_submit.elapsed().as_millis() >= RENDER_GAP_MS) {
             return RenderAsk::Now;
         }
@@ -1559,25 +2151,23 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
     RenderAsk::None
 }
 
-fn tree_rows(live: &Live, view: u32, root: &str, expanded: &HashSet<u32>) -> Vec<TreeRow> {
-    model::folder_rows(live, view, expanded)
-        .into_iter()
-        .filter_map(|row| {
-            let n = live.get(row.id)?;
-            Some(TreeRow {
-                id: row.id,
-                depth: row.depth,
-                name: n.name.clone(),
-                path: live.path_in(row.id, root),
-                size: n.size,
-                files: n.files,
-                folders: n.folders,
-                partial: n.partial,
-                has_sub: row.has_sub,
-                expanded: expanded.contains(&row.id),
-            })
-        })
-        .collect()
+fn forest_tree_rows(u: &Ui) -> (Vec<TreeRow>, Vec<String>) {
+    let mut guards = Vec::new();
+    for (root, live) in &u.lives {
+        if let Some(g) = read_live(live) {
+            guards.push((root.clone(), g));
+        }
+    }
+    // Committed analyses only. Taking scan.live here while rebuild held the same
+    // lock deadlocked the UI when a commit was waiting for write (write-preferring RwLock).
+    let analyses: Vec<(&str, &Live)> = guards.iter().map(|(r, g)| (r.as_str(), &**g)).collect();
+    tree::forest_rows(tree::ForestInput {
+        drives: &u.drives,
+        spaces: &u.spaces,
+        listings: &u.listings,
+        analyses: &analyses,
+        expanded: &u.expanded_paths,
+    })
 }
 
 fn assemble_geom(h: HWND, rc: RECT, split: f32, exts: &[(String, u64)], view_size: u64) -> Geom {
@@ -1740,9 +2330,9 @@ fn hit(g: &Geom, rows: &[TreeRow], scroll: i32, map: Option<&Mosaic>, x: i32, y:
                     bottom: g.rows.top + (idx + 1) * g.row_h - scroll,
                 };
                 if row.has_sub && inside(glyph_at(g, row.depth, rect), x, y) {
-                    return Hot::Expand(row.id);
+                    return Hot::Expand(idx as u32);
                 }
-                return Hot::Row(row.id);
+                return Hot::Row(idx as u32);
             }
         }
     }
@@ -1786,7 +2376,7 @@ fn inside(r: RECT, x: i32, y: i32) -> bool {
 }
 
 fn row_rect(cache: &Cache, scroll: i32, id: u32) -> Option<RECT> {
-    let idx = cache.rows.iter().position(|r| r.id == id)?;
+    let idx = cache.rows.iter().position(|r| r.id == Some(id))?;
     let y = cache.geom.rows.top + idx as i32 * cache.geom.row_h - scroll;
     Some(RECT { left: cache.geom.rows.left, top: y, right: cache.geom.rows.right, bottom: y + cache.geom.row_h })
 }
@@ -1807,7 +2397,10 @@ fn paint(h: HWND, dc: HDC, rc: RECT) {
             scroll: u.scroll,
             no_back: u.nav.history.is_empty(),
             no_up: u.nav.view == 0,
-            can_refresh: !u.root.is_empty(),
+            can_refresh: forest::refresh_root(&u.session.analyses, &u.selected_path.clone().unwrap_or_else(|| view_path(&u))).is_some(),
+            cancelling: u.session.cancel_notice || u.session.scanning.as_ref().is_some_and(|s| s.cancelling),
+            reading: u.reading.lock().map(|g| g.clone()).unwrap_or_default(),
+            selected_path: u.selected_path.clone(),
             rendering: u.rendering,
             timings: u.map.as_ref().map(|m| (m.layout_ms, m.paint_ms, m.leaves, m.rects, m.w, m.h)),
         }
@@ -1827,12 +2420,17 @@ fn paint(h: HWND, dc: HDC, rc: RECT) {
         let small = meta_font();
         paint_buttons(dc, h, cache, &snap, font);
         crate::text_path(dc, cache.geom.path, show_path(&snap.path), font, p.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        let scan_status = status_line(&snap.scan, cache.files, cache.folders, cache.bytes, cache.partial, snap.rendering, snap.timings);
+        let scan_status = status_line(&snap, cache);
         let status = hover_line(cache, snap.hot, snap.selected, &scan_status, cache.view_size);
         crate::text_path(dc, cache.geom.status, &status, small, p.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        paint_tree(dc, cache, snap.folder, snap.scroll, font, small, p, dark);
-        blit_map(dc, cache.geom.map);
-        paint_marks(dc, cache.geom.map, snap.selected, snap.folder, snap.hot, p);
+        paint_tree(dc, cache, snap.selected_path.as_deref(), snap.scroll, font, small, p, dark);
+        let mid_scan = snap.scan.as_ref().is_some_and(|s| !s.done.load(Ordering::Relaxed) && !s.cancel.load(Ordering::Relaxed));
+        if mid_scan && snap.timings.is_none() {
+            crate::text_path(dc, cache.geom.map, crate::tr(crate::Key::DiskAnalyzing), font, p.sub, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            blit_map(dc, cache.geom.map);
+            paint_marks(dc, cache.geom.map, snap.selected, snap.folder, snap.hot, p);
+        }
         paint_legend(dc, cache, snap.filter.as_ref(), small, p, dark);
     }
     let _ = h;
@@ -1854,9 +2452,9 @@ fn hover_line(cache: &Cache, hot: Hot, selected: Option<u32>, fallback: &str, vi
 
 fn path_size_line(cache: &Cache, hot: Hot, view_size: u64) -> Option<String> {
     let pair = match hot {
-        Hot::Row(id) => cache.rows.iter().find(|r| r.id == id).map(|r| (r.path.clone(), r.size)),
+        Hot::Row(idx) => cache.rows.get(idx as usize).map(|r| (r.path.clone(), r.size)),
         Hot::File { id, size, .. } | Hot::Folder { id, size, .. } => {
-            let path = cache.rows.iter().find(|r| r.id == id).map(|r| r.path.clone());
+            let path = cache.rows.iter().find(|r| r.id == Some(id)).map(|r| r.path.clone());
             Some((path.unwrap_or_default(), size))
         }
         _ => None,
@@ -1882,34 +2480,59 @@ fn node_path_size(u: &Ui, id: u32) -> Option<(String, u64)> {
     Some((g.path_in(id, &u.root), n.size))
 }
 
-fn status_line(scan: &Option<Arc<Scan>>, files: u64, folders: u64, bytes: u64, partial: bool, rendering: bool, timings: Option<(u32, u32, u32, u32, i32, i32)>) -> String {
-    let (done, cancelled, elapsed) = scan
+fn status_line(snap: &Snap, cache: &Cache) -> String {
+    if snap.cancelling {
+        if snap.scan.is_none() {
+            return crate::tr(crate::Key::Cancelled).to_string();
+        }
+        return crate::tr(crate::Key::DiskCanceling).to_string();
+    }
+    let (done, cancelled, elapsed) = snap
+        .scan
         .as_ref()
         .map(|s| {
             let done = s.done.load(Ordering::Relaxed);
             let elapsed = if done { s.elapsed_ms.load(Ordering::Relaxed) } else { s.started.elapsed().as_millis() as u64 };
             (done, s.cancel.load(Ordering::Relaxed), elapsed)
         })
-        .unwrap_or((false, false, 0));
-    let state = if !done {
-        crate::tr(crate::Key::Scanning)
-    } else if cancelled {
-        crate::tr(crate::Key::Cancelled)
-    } else if partial {
-        crate::tr(crate::Key::DiskPartial)
+        .unwrap_or((true, false, 0));
+    let (files, folders, bytes, partial) = if !done {
+        snap.scan
+            .as_ref()
+            .map(|s| (s.files.load(Ordering::Relaxed), s.folders.load(Ordering::Relaxed), s.bytes.load(Ordering::Relaxed), s.partial.load(Ordering::Relaxed)))
+            .unwrap_or((cache.files, cache.folders, cache.bytes, cache.partial))
     } else {
-        crate::tr(crate::Key::ToolbarDone)
+        (cache.files, cache.folders, cache.bytes, cache.partial)
     };
+    let state = if !done {
+        crate::tr(crate::Key::Scanning).to_string()
+    } else if cancelled {
+        crate::tr(crate::Key::Cancelled).to_string()
+    } else if cache.files == 0 && cache.folders == 0 && snap.scan.is_none() && files == 0 {
+        String::new()
+    } else if partial {
+        crate::tr(crate::Key::DiskPartial).to_string()
+    } else {
+        crate::tr(crate::Key::ToolbarDone).to_string()
+    };
+    if state.is_empty() {
+        return String::new();
+    }
     let progress = crate::tf(
         crate::Key::DiskProgress,
         &[("files", &files.to_string()), ("folders", &folders.to_string()), ("size", &crate::human(bytes))],
     );
-    let base = format!("{state}  {progress}  {}", model::elapsed_text(elapsed));
-    if rendering {
+    let mut base = format!("{state}  {progress}  {}", model::elapsed_text(elapsed));
+    if !done && !snap.reading.is_empty() {
+        base = format!("{base}  {}", crate::tf(crate::Key::DiskReading, &[("path", show_path(&snap.reading))]));
+    }
+    if snap.rendering {
         return format!("{base}  {}", crate::tr(crate::Key::DiskRendering));
     }
-    if let Some((layout_ms, paint_ms, leaves, rects, w, h)) = timings {
-        return format!("{base}  layout {layout_ms} ms  paint {paint_ms} ms  {leaves} leaves  {rects} rects  {w}×{h}");
+    if done {
+        if let Some((layout_ms, paint_ms, leaves, rects, w, h)) = snap.timings {
+            return format!("{base}  layout {layout_ms} ms  paint {paint_ms} ms  {leaves} leaves  {rects} rects  {w}×{h}");
+        }
     }
     base
 }
@@ -1934,7 +2557,7 @@ unsafe fn paint_buttons(dc: HDC, h: HWND, cache: &Cache, snap: &Snap, font: HFON
     draw(cache.geom.cancel, Btn::Cancel, crate::tr(crate::Key::Cancel), cancel_on);
 }
 
-unsafe fn paint_tree(dc: HDC, cache: &Cache, folder: Option<u32>, scroll: i32, font: HFONT, small: HFONT, p: &crate::Palette, dark: bool) {
+unsafe fn paint_tree(dc: HDC, cache: &Cache, folder_path: Option<&str>, scroll: i32, font: HFONT, small: HFONT, p: &crate::Palette, dark: bool) {
     let g = &cache.geom;
     let head = g.head;
     // The bar is this folder's size divided by the scan root, so zooming does not rescale it.
@@ -1949,24 +2572,37 @@ unsafe fn paint_tree(dc: HDC, cache: &Cache, folder: Option<u32>, scroll: i32, f
             continue;
         }
         let rect = RECT { left: g.rows.left, top: y, right: g.rows.right, bottom: y + g.row_h };
-        if folder == Some(row.id) {
+        let selected = folder_path.is_some_and(|p| p.eq_ignore_ascii_case(&row.path));
+        if selected {
             crate::fill(dc, rect, crate::blend(p.card, crate::live_accent(), if dark { 0.35 } else { 0.18 }));
         }
+        let ink = if row.analyzed { p.text } else { p.sub };
         let glyph = glyph_at(g, row.depth, rect);
         if row.has_sub {
-            crate::text(dc, glyph, if row.expanded { "−" } else { "+" }, small, p.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            crate::text(dc, glyph, if row.expanded { "−" } else { "+" }, small, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         let name_r = RECT { left: glyph.right + 4, right: rect.right - g.size_w - g.bar_w, ..rect };
-        crate::text(dc, name_r, &row.name, font, p.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        crate::text(dc, RECT { left: rect.right - g.size_w - g.bar_w, right: rect.right - g.bar_w - 4, ..rect }, &crate::human(row.size), small, p.sub, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        crate::text(dc, name_r, &row.name, font, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if row.analyzed {
+            crate::text(dc, RECT { left: rect.right - g.size_w - g.bar_w, right: rect.right - g.bar_w - 4, ..rect }, &crate::human(row.size), small, p.sub, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
         let bar = RECT { left: rect.right - g.bar_w, top: rect.top + 6, right: rect.right - 8, bottom: rect.bottom - 6 };
         if bar.right > bar.left && bar.bottom > bar.top {
-            crate::fill(dc, bar, p.pill);
-            let span = bar.right - bar.left;
-            let whole = cache.root_size;
-            let w = if whole == 0 { 0 } else { ((row.size as f64 / whole as f64) * span as f64).round() as i32 };
-            if w > 0 {
-                crate::fill(dc, RECT { right: bar.left + w.min(span), ..bar }, crate::live_accent());
+            let (fill_n, whole) = if row.is_drive {
+                (row.drive_used.unwrap_or(0), row.drive_total.unwrap_or(0))
+            } else if row.analyzed {
+                (row.size, if row.bar_whole == 0 { cache.root_size } else { row.bar_whole })
+            } else {
+                (0, 0)
+            };
+            if whole > 0 || row.is_drive {
+                crate::fill(dc, bar, p.pill);
+                let span = bar.right - bar.left;
+                let w = if whole == 0 { 0 } else { ((fill_n as f64 / whole as f64) * span as f64).round() as i32 };
+                if w > 0 {
+                    let color = if row.analyzed || row.is_drive { crate::live_accent() } else { p.sub };
+                    crate::fill(dc, RECT { right: bar.left + w.min(span), ..bar }, color);
+                }
             }
         }
     }
@@ -2360,8 +2996,12 @@ fn launch_full(h: HWND, ticket: u64) {
         if u.ticket.load(Ordering::Relaxed) != ticket {
             return None;
         }
-        let scan = u.scan.clone()?;
-        let map = u.cache.as_ref().map(|c| c.geom.map)?;
+        let live = display_live(&u);
+        let map = u.cache.as_ref().map(|c| c.geom.map);
+        let (Some(live), Some(map)) = (live, map) else {
+            u.rendering = false;
+            return None;
+        };
         let w = map.right - map.left;
         let hgt = map.bottom - map.top;
         if w < 1 || hgt < 1 {
@@ -2370,16 +3010,16 @@ fn launch_full(h: HWND, ticket: u64) {
         }
         u.last_submit = Instant::now();
         u.rendering = true;
-        Some((scan, u.nav.view, w, hgt, u.ticket.clone(), u.highlight.clone()))
+        Some((live, u.nav.view, w, hgt, u.ticket.clone(), u.highlight.clone()))
     });
-    let Some((scan, view, w, hgt, tickets, highlights)) = packed else { return };
+    let Some((live, view, w, hgt, tickets, highlights)) = packed else { return };
     let dark = crate::DARK_ON.load(Ordering::Relaxed);
     let ground = crate::pal().card;
     submit(Job::Full {
         ticket,
         tickets,
         hwnd: h.0 as isize,
-        live: scan.live.clone(),
+        live,
         view,
         w,
         h: hgt,
@@ -2442,9 +3082,24 @@ fn take_map(h: HWND) {
     }
 }
 
+fn scan_map_due(rendering: bool, map_empty: bool, last_submit_ms: u128) -> bool {
+    if rendering {
+        return false;
+    }
+    map_empty || last_submit_ms >= SCAN_MAP_GAP_MS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mid_scan_map_is_throttled_to_about_one_second() {
+        assert!(!scan_map_due(true, true, 5_000));
+        assert!(scan_map_due(false, true, 0));
+        assert!(!scan_map_due(false, false, 200));
+        assert!(scan_map_due(false, false, 1_000));
+    }
 
     #[test]
     fn title_formatter_receives_the_drilled_path() {

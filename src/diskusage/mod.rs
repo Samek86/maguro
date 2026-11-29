@@ -2,8 +2,11 @@
 //!
 //! The scan runs on worker threads and walks the directory.
 
+mod drives;
+mod forest;
 mod kind;
 mod menu;
+mod tree;
 mod model;
 mod scan;
 mod treemap;
@@ -48,9 +51,15 @@ mod tests {
         assert_eq!(crate::tr(Key::DiskSmallFiles), "작은 파일");
         assert_eq!(crate::tr(Key::DiskRendering), "그리는 중");
         assert_eq!(crate::tr(Key::DiskOpenInMaguro), "Maguro에서 폴더 열기");
+        assert_eq!(crate::tr(Key::DiskAnalyzeAsk), "이 폴더를 분석할까요?");
+        assert_eq!(crate::tr(Key::DiskCanceling), "취소하는 중…");
+        assert_eq!(crate::tr(Key::DiskAnalyzing), "분석 중…");
         crate::UI.store(2, Ordering::Relaxed);
         assert_eq!(crate::tr(Key::DiskSmallFiles), "小さいファイル");
         assert_eq!(crate::tr(Key::DiskRendering), "描画中");
+        assert_eq!(crate::tr(Key::DiskAnalyzing), "分析中…");
+        crate::UI.store(0, Ordering::Relaxed);
+        assert_eq!(crate::langkey::EN[Key::DiskAnalyzing as usize], "Analyzing…");
         crate::UI.store(prev, Ordering::Relaxed);
     }
 }

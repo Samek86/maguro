@@ -4,6 +4,7 @@
 //! what has been seen so far. The root counts as one folder. A file's size is logical bytes.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
 
 use super::kind::{self, Group};
 use super::treemap::{MosaicSrc, NodeInfo};
@@ -104,6 +105,16 @@ impl Live {
 
     pub(crate) fn root_folders(&self) -> u64 {
         self.nodes.first().map(|n| n.folders).unwrap_or(0)
+    }
+
+    pub(crate) fn snap(&self) -> LiveSnap {
+        LiveSnap {
+            rev: self.rev,
+            files: self.root_files(),
+            folders: self.root_folders(),
+            bytes: self.root_size(),
+            partial: self.partial,
+        }
     }
 
     /// A directory that will be scanned. Its size starts at 0 and grows as children arrive.
@@ -422,6 +433,29 @@ impl Live {
         if empty {
             self.ext_slots.remove(&id);
         }
+    }
+}
+
+/// Cheap totals copied off `Live` so the UI can paint without holding the scan lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveSnap {
+    pub rev: u64,
+    pub files: u64,
+    pub folders: u64,
+    pub bytes: u64,
+    pub partial: bool,
+}
+
+/// Read `live` without blocking. A commit that holds the write lock must not stall the UI.
+pub(crate) fn try_read(live: &RwLock<Live>) -> Option<std::sync::RwLockReadGuard<'_, Live>> {
+    live.try_read().ok()
+}
+
+/// Copy cheap totals without blocking. When a writer is active, `fallback` is used.
+pub(crate) fn try_snap(live: &RwLock<Live>, fallback: Option<&LiveSnap>) -> Option<LiveSnap> {
+    match try_read(live) {
+        Some(g) => Some(g.snap()),
+        None => fallback.cloned(),
     }
 }
 
@@ -791,6 +825,10 @@ pub(crate) fn percent_text(part: u64, whole: u64) -> String {
 
 /// Elapsed scan time as `m:ss` or `h:mm:ss`.
 pub(crate) fn elapsed_text(ms: u64) -> String {
+    if ms < 60_000 {
+        let tenths = (ms + 50) / 100;
+        return format!("{}.{} s", tenths / 10, tenths % 10);
+    }
     let total = ms / 1000;
     let h = total / 3600;
     let m = (total % 3600) / 60;
@@ -955,10 +993,31 @@ mod tests {
         assert_eq!(percent_text(5, 0), "0%");
         assert_eq!(percent_text(5, 10), "50%");
         assert_eq!(percent_text(1, 1000), "0.1%");
-        assert_eq!(elapsed_text(0), "0:00");
-        assert_eq!(elapsed_text(1500), "0:01");
+        assert_eq!(elapsed_text(0), "0.0 s");
+        assert_eq!(elapsed_text(400), "0.4 s");
+        assert_eq!(elapsed_text(1500), "1.5 s");
         assert_eq!(elapsed_text(65_000), "1:05");
         assert_eq!(elapsed_text(3_661_000), "1:01:01");
+    }
+
+    #[test]
+    fn try_read_does_not_block_when_a_writer_holds_the_lock() {
+        let live = RwLock::new(Live::new("root"));
+        live.write().unwrap().add_file(0, "a.txt", 10);
+        let snap = try_snap(&live, None).expect("first snap");
+        assert_eq!(snap.files, 1);
+        assert_eq!(snap.bytes, 10);
+        let _writer = live.write().unwrap();
+        assert!(try_read(&live).is_none(), "try_read must not wait on the writer");
+        let fallback = try_snap(&live, Some(&snap)).expect("fallback");
+        assert_eq!(fallback, snap);
+    }
+
+    #[test]
+    fn try_snap_without_fallback_is_none_while_locked() {
+        let live = RwLock::new(Live::new("root"));
+        let _writer = live.write().unwrap();
+        assert!(try_snap(&live, None).is_none());
     }
 
     #[test]
