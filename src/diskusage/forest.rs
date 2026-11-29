@@ -115,6 +115,16 @@ pub fn confirm_needed(analyses: &[String], path: &str, opened_from_menu: Option<
 }
 
 /// UNC paths and remote drive letters get the long-scan warning in the confirm text.
+/// Body under the analyze confirm: the path, plus a network warning when needed.
+pub fn analyze_confirm_detail(path: &str, drive_kind: Option<DriveKind>, network_warning: &str) -> String {
+    let path = canon_path(path);
+    if is_remote_path(&path, drive_kind) {
+        format!("{path}\n{network_warning}")
+    } else {
+        path
+    }
+}
+
 pub fn is_remote_path(path: &str, drive_kind: Option<DriveKind>) -> bool {
     if drive_kind == Some(DriveKind::Remote) {
         return true;
@@ -345,5 +355,17 @@ mod tests {
         assert!(s.scanning.is_none());
         assert!(s.cancel_notice);
         assert!(!accept_generation(s.gen, g));
+    }
+
+    #[test]
+    fn analyze_confirm_detail_adds_the_network_warning_only_for_remote_paths() {
+        let warn = "A network folder may take a long time.";
+        assert_eq!(analyze_confirm_detail(r"C:\Windows", Some(DriveKind::Fixed), warn), r"C:\Windows");
+        let remote = analyze_confirm_detail(r"\\server\share\docs", Some(DriveKind::Remote), warn);
+        assert!(remote.starts_with(r"\\server\share\docs"), "{remote}");
+        assert!(remote.contains(warn), "{remote}");
+        let mapped = analyze_confirm_detail(r"Z:\docs", Some(DriveKind::Remote), warn);
+        assert!(mapped.contains(warn), "{mapped}");
+        assert!(!analyze_confirm_detail("D:\\", Some(DriveKind::Removable), warn).contains(warn));
     }
 }

@@ -678,10 +678,7 @@ fn ask_analyze(h: HWND, path: &str) -> bool {
         let u = u.borrow();
         u.drives.iter().find(|d| forest::path_is_under(path, &d.path)).map(|d| d.kind)
     });
-    let mut detail = path.to_string();
-    if forest::is_remote_path(path, kind) {
-        detail = format!("{detail}\n{}", crate::tr(crate::Key::DiskAnalyzeNetwork));
-    }
+    let detail = forest::analyze_confirm_detail(path, kind, &crate::tr(crate::Key::DiskAnalyzeNetwork));
     let ask = crate::Confirm::ok("Maguro", crate::tr(crate::Key::DiskAnalyzeAsk))
         .detail(detail)
         .default_cancel();
@@ -1543,9 +1540,10 @@ fn on_up(h: HWND, pt: (i32, i32)) {
             (Some(btn), Hot::Btn(hbtn)) if btn == hbtn && button_enabled(&u, btn) => Some(btn),
             _ => None,
         };
+        // Expanding a chevron only toggles the branch. Analysis confirm is for a row click.
         let row_path = if btn.is_none() {
             match hot {
-                Hot::Row(idx) | Hot::Expand(idx) => u.cache.as_ref().and_then(|c| c.rows.get(idx as usize)).and_then(|r| {
+                Hot::Row(idx) => u.cache.as_ref().and_then(|c| c.rows.get(idx as usize)).and_then(|r| {
                     if r.placeholder { None } else { Some((r.path.clone(), r.analyzed)) }
                 }),
                 _ => None,
