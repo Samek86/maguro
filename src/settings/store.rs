@@ -778,6 +778,7 @@ impl SettingsFile {
         self.extra.remove("remember_folder_view");
         self.extra.remove("show_folder_sizes");
         self.extra.remove("folder_sizes_network");
+        self.extra.remove("disk_usage_mft");
         self.extra.remove("show_mark_stars");
         self.extra.remove("fast_copy");
         self.extra.remove("layout_new");
@@ -2565,6 +2566,15 @@ mod tests {
         assert_eq!(saved["folder_sizes_network"], true);
         assert_eq!(saved["future_flag"], 1);
         assert!(saved.get("extra").is_none());
+    }
+
+    #[test]
+    fn old_disk_usage_mft_key_is_dropped() {
+        let s = adopt(r#"{"version":1,"disk_usage_mft":true}"#).unwrap();
+        let def = pretty(&SettingsFile::from_session(&s));
+        assert!(!def.contains("disk_usage_mft"), "{def}");
+        assert!(Session::parse("diskusagemft=1").to_ini().find("diskusagemft").is_none());
+        assert!(!Session::default().to_ini().contains("diskusagemft"));
     }
 
     #[test]

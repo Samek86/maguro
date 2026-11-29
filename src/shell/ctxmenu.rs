@@ -3851,10 +3851,11 @@ const MAGURO: &[MaguroSpec] = &[
     MaguroSpec { id: "props", key: crate::Key::Properties },
     MaguroSpec { id: "winmerge", key: crate::Key::VendorWinmerge },
     MaguroSpec { id: "mount", key: crate::Key::MountAndOpen },
+    MaguroSpec { id: "disk", key: crate::Key::ShowDiskUsage },
 ];
 
 pub(crate) fn maguro_ids() -> &'static [&'static str] {
-    const IDS: &[&str] = &["fav", "mark", "batch", "who", "fast", "term", "excelro", "exceltidy", "reveal", "props", "winmerge", "mount"];
+    const IDS: &[&str] = &["fav", "mark", "batch", "who", "fast", "term", "excelro", "exceltidy", "reveal", "props", "winmerge", "mount", "disk"];
     IDS
 }
 
@@ -3969,6 +3970,7 @@ pub(crate) fn maguro_key_for_id(id: u32) -> Option<&'static str> {
         0x8008 => Some("term"),
         0x8009 => Some("mark"),
         0x800A | 0x800B | 0x800C => Some("mount"),
+        0x800D => Some("disk"),
         0x8020..=0x80FF => Some("winmerge"),
         _ => None,
     }

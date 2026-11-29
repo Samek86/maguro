@@ -1171,7 +1171,7 @@ pub(crate) unsafe fn show_paths_ctx(i: usize, items: &[(String, bool)], pt: POIN
     popup_ctx(owner, cm, &paths, items, false, false, "", pt, i, std::time::Instant::now())
 }
 
-unsafe fn menu_for_paths(paths: &[String]) -> Option<IContextMenu> {
+pub(crate) unsafe fn menu_for_paths(paths: &[String]) -> Option<IContextMenu> {
     let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
     for p in paths {
         let mut pidl = std::ptr::null_mut();
@@ -1445,6 +1445,7 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
         super::ctxmenu::insert_mark_item(menu, items);
     }
     crate::archive::menu::insert(menu, items, background, props_folder);
+    crate::diskusage::insert(menu, items, background, props_folder);
     // After every insert, including mark. Shell Properties and ID_CTX_PROPS stay last.
     super::ctxmenu::pin_properties_last(menu);
     // Folder and drive clicks: Open is the top default. The Maguro verb is hidden in this menu only.
@@ -1485,6 +1486,8 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
         crate::marks::toggle_items(items);
     } else if crate::archive::menu::handles(cmd) {
         crate::archive::menu::run(cmd, owner, pane, items, props_folder);
+    } else if crate::diskusage::handles(cmd) {
+        crate::diskusage::run(owner, pane, items, background, props_folder);
     } else if cmd == ID_CTX_BATCH as i32 {
         // The pane's own menu can re-read the selection in view order. Search results pass their paths.
         if pane_selection {

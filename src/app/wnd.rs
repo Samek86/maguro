@@ -491,6 +491,7 @@ fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 ID_SETTINGS => settings::open(h),
                 ID_WATCH => crate::watch::open(h),
                 ID_MARKS_LIST => crate::marks::open_list(h),
+                ID_DISK_USAGE => crate::diskusage::open_current(h),
                 ID_LANG_AUTO => set_language(Lang::Auto),
                 id if (ID_LANG_FIRST..ID_LANG_FIRST + 64).contains(&id) => {
                     if let Some((lang, _)) = language_choices().get(id - ID_LANG_FIRST) {
@@ -797,6 +798,7 @@ fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     crate::watch::shutdown();
                     crate::basket::close();
                     crate::marks::close_list();
+                    crate::diskusage::close();
                     crate::tablist::close();
                     crate::dialogjump::shutdown();
                     PostQuitMessage(0);
@@ -1617,6 +1619,7 @@ pub(crate) unsafe fn make_menus() -> Result<HMENU> {
     item(view, MF_STRING, ID_GATHER, tr(crate::Key::OpenFoldersFromExplorerWindowsCtrlShift))?;
     item(view, MF_STRING, ID_MARKS_LIST, &with_chord(tr(crate::Key::ImportantList), "marks.list"))?;
     item(view, MF_STRING, ID_WATCH, &with_chord(tr(crate::Key::FolderWatch), "watch.open"))?;
+    item(view, MF_STRING, ID_DISK_USAGE, tr(crate::Key::DiskUsage))?;
     sep(view)?;
 
     // View.

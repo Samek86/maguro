@@ -32,6 +32,7 @@ mod winpath;
 mod remote;
 mod watch;
 mod archive;
+mod diskusage;
 
 use imports::*;
 
@@ -45,7 +46,7 @@ pub(crate) use settings::store;
 
 fn main() -> Result<()> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if crash::helper(&raw) || apply_helper(&raw) || archive::vdisk::vdisk_helper(&raw) {
+    if crash::helper(&raw) || apply_helper(&raw) || archive::vdisk::vdisk_helper(&raw) || diskusage::scan_helper(&raw) {
         return Ok(());
     }
     // Gated grid of the icon catalog. Off unless this build has the feature and the env var is set.

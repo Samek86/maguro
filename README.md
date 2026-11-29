@@ -248,6 +248,10 @@ The mark follows a rename, a move, and the Recycle Bin, including a restore whil
 
 <p align="center"><img width="640" alt="Important list with search, states, and export" src="docs/images-v11/common/feature_marks_list.png"></p>
 
+### 23. Disk usage
+
+Gear menu → **Disk usage**, the pane-header menu, or **Show disk usage** on a folder or drive opens one window for that folder. The scan runs off the UI thread and fills the window while it runs. The treemap is a dense per-extension mosaic of every file, with sub-pixel leftovers in the dominant extension colour, plus a folder tree and an extension legend. Double-click a folder to zoom in; the window title and the path at the top follow that folder. Double-click a file to open it with its usual app. Esc closes the window and stops the scan. Refresh or F5 rescans the same folder and keeps the current view when that folder still exists.
+
 ### Themes & accent
 
 Light and dark that follow Windows, six accent swatches per theme or a custom colour (default cerulean `#0A9BD6`), and a settings window in English, 日本語, and 한국어.

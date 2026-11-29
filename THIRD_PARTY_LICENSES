@@ -69,6 +69,16 @@ folder) follows `browse_archives` in rustyfiles, which is MIT licensed:
 https://github.com/gelenmedya/rustyfiles
 The readers in this tree are Maguro's. No rustyfiles source is copied.
 
+Disk usage treemap
+==================
+
+The squarified layout (Bruls, Huizing, van Wijk) and the idea of a parallel
+directory walk follow rustyfiles, which is MIT licensed:
+https://github.com/gelenmedya/rustyfiles
+Maguro's window, scan, and NTFS `$MFT` reader are original. No rustyfiles
+source is copied. No new crate was added for this feature. WinDirStat (GPL)
+and WizTree were not used as source.
+
 Crates added for this feature
 -----------------------------
 
