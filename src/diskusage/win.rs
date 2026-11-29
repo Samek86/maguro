@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -731,11 +731,9 @@ fn node_menu(u: &Ui, id: u32) -> Option<(bool, String, String)> {
 }
 
 fn read_live(live: &RwLock<Live>) -> Option<std::sync::RwLockReadGuard<'_, Live>> {
-    match live.try_read() {
-        Ok(g) => Some(g),
-        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
+    // Block briefly if a scan commit holds the write lock. try_read left the window
+    // blank for the whole walk, because the UI skipped painting whenever a writer was active.
+    Some(live.read().unwrap_or_else(|e| e.into_inner()))
 }
 
 fn select_node(u: &mut Ui, id: u32) {
