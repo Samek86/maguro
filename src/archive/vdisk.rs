@@ -102,7 +102,7 @@ fn open_disk(path: &Path, kind: DiskKind) -> Result<Disk, MountError> {
         )
     };
     if code.0 != 0 || handle.is_invalid() {
-        if code == ERROR_ACCESS_DENIED || code.0 == 5 {
+        if needs_admin(code.0) {
             return Err(MountError::AccessDenied);
         }
         return Err(MountError::Failed(format!("OpenVirtualDisk {}", code.0)));
@@ -206,7 +206,7 @@ pub(crate) fn mount(path: &Path) -> Result<char, MountError> {
     let flags = ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY | ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME;
     let code = unsafe { AttachVirtualDisk(disk.handle, None, flags, 0, Some(&params), None) };
     if code.0 != 0 {
-        if code == ERROR_ACCESS_DENIED || code.0 == 5 {
+        if needs_admin(code.0) {
             return Err(MountError::AccessDenied);
         }
         // Already attached: the physical path may show up on a second look.
@@ -231,13 +231,19 @@ pub(crate) fn unmount(path: &Path) -> Result<(), MountError> {
         forget(path);
         return Ok(());
     }
-    if code == ERROR_ACCESS_DENIED || code.0 == 5 {
+    if needs_admin(code.0) {
         return Err(MountError::AccessDenied);
     }
     Err(MountError::Failed(format!("DetachVirtualDisk {}", code.0)))
 }
 
 /// Attach and leave the disk mounted after this process exits. Does not wait for a drive letter.
+/// VHD/VHDX attach from a normal token fails with ERROR_ACCESS_DENIED (5) or,
+/// more often, ERROR_PRIVILEGE_NOT_HELD (1314, no SeManageVolumePrivilege).
+/// Both mean "retry elevated".
+pub(crate) fn needs_admin(code: u32) -> bool {
+    code == ERROR_ACCESS_DENIED.0 || code == 1314
+}
 fn attach_permanent(path: &Path) -> Result<(), MountError> {
     let kind = disk_kind(&path.display().to_string()).ok_or_else(|| MountError::Failed("not a disk image".into()))?;
     let disk = open_disk(path, kind)?;
@@ -248,7 +254,7 @@ fn attach_permanent(path: &Path) -> Result<(), MountError> {
     if code.0 == 0 || physical_number(&disk).is_some() {
         return Ok(());
     }
-    if code == ERROR_ACCESS_DENIED || code.0 == 5 {
+    if needs_admin(code.0) {
         return Err(MountError::AccessDenied);
     }
     Err(MountError::Failed(format!("AttachVirtualDisk {}", code.0)))
@@ -573,6 +579,14 @@ mod tests {
         let after = (1 << 2) | (1 << 4) | (1 << 0); // C, E, A
         assert_eq!(new_letters(before, after), vec!['A', 'E']);
         assert!(new_letters(after, after).is_empty());
+    }
+
+    #[test]
+    fn privilege_not_held_counts_as_needing_admin() {
+        assert!(super::needs_admin(5));
+        assert!(super::needs_admin(1314));
+        assert!(!super::needs_admin(2));
+        assert!(!super::needs_admin(0));
     }
 
     #[test]
