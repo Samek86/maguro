@@ -1018,11 +1018,16 @@ pub(crate) enum Key {
     DiskExtensions,
     DiskRendering,
     DiskOpenInMaguro,
+    DiskAnalyzeAsk,
+    DiskAnalyzeNetwork,
+    DiskCanceling,
+    DiskReading,
 }
 
-pub(crate) const KEY_COUNT: usize = 1011;
 
-const _: () = assert!((Key::DiskOpenInMaguro as usize) + 1 == KEY_COUNT);
+pub(crate) const KEY_COUNT: usize = 1015;
+
+const _: () = assert!((Key::DiskReading as usize) + 1 == KEY_COUNT);
 
 pub(crate) const EN: [&str; KEY_COUNT] = [
     "About",
@@ -2036,6 +2041,10 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "Extensions",
     "Rendering",
     "Open folder in Maguro",
+    "Analyze this folder?",
+    "A network folder may take a long time.",
+    "Cancelling…",
+    "Reading {path}",
 ];
 
 pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
@@ -3050,4 +3059,8 @@ pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
     "disk_extensions",
     "disk_rendering",
     "disk_open_in_maguro",
+    "disk_analyze_ask",
+    "disk_analyze_network",
+    "disk_canceling",
+    "disk_reading",
 ];
