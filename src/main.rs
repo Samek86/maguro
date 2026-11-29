@@ -31,6 +31,7 @@ mod uninstall;
 mod winpath;
 mod remote;
 mod watch;
+mod archive;
 
 use imports::*;
 
@@ -44,7 +45,7 @@ pub(crate) use settings::store;
 
 fn main() -> Result<()> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if crash::helper(&raw) || apply_helper(&raw) {
+    if crash::helper(&raw) || apply_helper(&raw) || archive::vdisk::vdisk_helper(&raw) {
         return Ok(());
     }
     // Gated grid of the icon catalog. Off unless this build has the feature and the env var is set.
@@ -107,6 +108,7 @@ fn main() -> Result<()> {
             }).collect();
             stash_windows(pending);
         }
+        crate::archive::startup(&crate::archive::shown_paths(&s));
         let boot = s.boot;
         let restore = session_arg(&args).is_none() && args.is_empty();
         // `--keep-tabs` is a theme restart: the file already has the windows the user was looking at.

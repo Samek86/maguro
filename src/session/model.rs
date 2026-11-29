@@ -72,6 +72,8 @@ pub(crate) fn stored_pane_tab_name(typed: &str) -> String {
 /// A shell place (`::{CLSID}`, `shell:…`) uses the OS display name. When the shell cannot
 /// name it, the path itself is the fallback. An empty path is empty.
 pub(crate) fn folder_display_name(path: &str) -> String {
+    let mapped = crate::archive::display_path(path);
+    let path = if mapped.eq_ignore_ascii_case(path) { path } else { mapped.as_str() };
     if let Some(name) = shell_display_name(path) {
         return name;
     }
@@ -87,6 +89,8 @@ pub(crate) fn folder_display_name(path: &str) -> String {
 /// Tooltip for one folder. A shell place is the OS display name. A filesystem path stays
 /// the path, so it can be copied and opened again. The address bar does not use this.
 pub(crate) fn folder_tip_text(path: &str) -> String {
+    let owned = crate::archive::display_path(path);
+    let path = owned.as_str();
     if path.is_empty() {
         return String::new();
     }
@@ -354,6 +358,8 @@ pub(crate) struct Session {
     pub(crate) accent_dark: u32,       // selection colour, dark theme
     pub(crate) dark: bool,
     pub(crate) dblup: bool,            // double-click on empty space goes to the parent folder
+    /// Double-click or Enter opens 7z, tar, and ISO as a read-only folder. Missing means on.
+    pub(crate) open_archives: bool,
     /// Space in a file list opens quick look. Missing from the file means on.
     pub(crate) space_preview: bool,
     /// Wheel in quick look steps to the next or previous file at the content's end. Missing means on.
@@ -569,6 +575,7 @@ impl Default for Session {
             accent_dark: 0x0A9BD6,
             dark: false,
             dblup: true,
+            open_archives: true,
             space_preview: true,
             peek_wheel_nav: false,
             remember_views: true,
@@ -672,6 +679,7 @@ impl PartialEq for Session {
             && self.accent_dark == o.accent_dark
             && self.dark == o.dark
             && self.dblup == o.dblup
+            && self.open_archives == o.open_archives
             && self.space_preview == o.space_preview
             && self.peek_wheel_nav == o.peek_wheel_nav
             && self.remember_views == o.remember_views
@@ -1136,6 +1144,7 @@ impl Session {
                 "dot" => s.dot = v.trim() != "0",
                 "upcheck" => s.update_check = v.trim() != "0",
                 "dblup" => s.dblup = v.trim() != "0",
+                "openarchives" => s.open_archives = v.trim() != "0",
                 "panetabs" => {} // older files; pane tabs are always on
                 "spacepreview" => s.space_preview = v.trim() != "0",
                 "peekwheelnav" => s.peek_wheel_nav = v.trim() == "1",
@@ -1161,10 +1170,15 @@ impl Session {
                     }
                 }
                 "fav" if !v.trim().is_empty() => s.favs.push(v.trim().to_string()),
-                "recent" if !v.trim().is_empty() && s.recent.len() < RECENT => s.recent.push(v.trim().to_string()),
+                "recent" if !v.trim().is_empty() && s.recent.len() < RECENT => {
+                    let path = crate::archive::session_load_path(v.trim());
+                    if !path.is_empty() {
+                        s.recent.push(path);
+                    }
+                }
                 _ => {
                     if let Some(i) = slot('p') {
-                        s.paths[i] = v.to_string();
+                        s.paths[i] = crate::archive::session_load_path(v);
                     } else if let (Some(i), [m, z]) = (slot('v'), &nums::<i32>(v)[..]) {
                         s.views[i] = (*m, *z);
                     } else if let Some(i) = slot('c') {
@@ -1279,6 +1293,9 @@ impl Session {
         }
         o += &format!("autosave={}\ndot={}\nupcheck={}\n", self.autosave as u8, self.dot as u8, self.update_check as u8);
         o += &format!("dblup={}\nhotkey={}\nlang={}\nsingle={}\nonewindow={}\neverything={}\nevasked={}\nremoteasked={}\nspacepreview={}\npeekwheelnav={}\nfolderview={}\nfoldersize={}\nfoldersizenet={}\nmarkstars={}\ndialogjump={}\ncliphotkey={}\n", self.dblup as u8, self.hotkey as u8, self.lang.ini(), self.single as u8, self.one_window as u8, self.use_everything as u8, self.ev_asked as u8, self.remote_asked as u8, self.space_preview as u8, self.peek_wheel_nav as u8, self.remember_views as u8, self.folder_sizes as u8, self.folder_sizes_network as u8, self.show_mark_stars as u8, self.dialog_jump as u8, self.clip_hotkey as u8);
+        if !self.open_archives {
+            o += "openarchives=0\n";
+        }
         if !self.winmerge_path.trim().is_empty() {
             o += &format!("winmerge={}\n", self.winmerge_path.trim());
         }
@@ -1289,11 +1306,15 @@ impl Session {
             o += &format!("fav={f}\n");
         }
         for r in &self.recent {
-            o += &format!("recent={r}\n");
+            let shown = crate::archive::session_store_path(r);
+            if !shown.is_empty() {
+                o += &format!("recent={shown}\n");
+            }
         }
         for i in 0..MAXP {
-            if !self.paths[i].is_empty() {
-                o += &format!("p{i}={}\n", self.paths[i]);
+            let shown = crate::archive::session_store_path(&self.paths[i]);
+            if !shown.is_empty() {
+                o += &format!("p{i}={shown}\n");
             }
             if self.views[i].0 != 0 {
                 o += &format!("v{i}={},{}\n", self.views[i].0, self.views[i].1);
@@ -2297,7 +2318,7 @@ pub(crate) fn pane_json(t: &Tab) -> Vec<Value> {
         let mut p = serde_json::Map::new();
         p.insert("index".into(), Value::from(i));
         if !t.paths[i].is_empty() {
-            p.insert("path".into(), Value::String(t.paths[i].clone()));
+            p.insert("path".into(), Value::String(crate::archive::session_store_path(&t.paths[i])));
         }
         if t.views[i].0 != 0 {
             p.insert("view".into(), Value::Array(vec![Value::from(t.views[i].0), Value::from(t.views[i].1)]));
@@ -2312,7 +2333,7 @@ pub(crate) fn pane_json(t: &Tab) -> Vec<Value> {
             p.insert("tint".into(), Value::from(tint));
         }
         if folders.len() > 1 {
-            p.insert("folders".into(), Value::Array(folders.into_iter().map(Value::String).collect()));
+            p.insert("folders".into(), Value::Array(folders.into_iter().map(|f| Value::String(crate::archive::session_store_path(&f))).collect()));
             p.insert("folder".into(), Value::from(folder));
         }
         if !locks.is_empty() {
@@ -2402,7 +2423,7 @@ pub(crate) fn tab_from_value(v: &Value) -> Option<Tab> {
                 continue;
             }
             if let Some(path) = o.get("path").and_then(|x| x.as_str()) {
-                paths[i] = path.to_string();
+                paths[i] = crate::archive::session_load_path(path);
             }
             if let Some(view) = o.get("view").and_then(|x| x.as_array()) {
                 let m = view.first().and_then(|n| n.as_i64()).unwrap_or(0) as i32;
@@ -2421,7 +2442,7 @@ pub(crate) fn tab_from_value(v: &Value) -> Option<Tab> {
                 tints[i] = if t <= 6 { t as u8 } else { 0 };
             }
             if let Some(fs) = o.get("folders").and_then(|x| x.as_array()) {
-                let list: Vec<String> = fs.iter().filter_map(|x| x.as_str()).filter(|p| !p.is_empty()).map(str::to_string).collect();
+                let list: Vec<String> = fs.iter().filter_map(|x| x.as_str()).filter(|p| !p.is_empty()).map(crate::archive::session_load_path).filter(|p| !p.is_empty()).collect();
                 if list.len() > 1 {
                     let cur = o.get("folder").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
                     pane_cur[i] = cur.min(list.len() - 1);
@@ -2659,11 +2680,169 @@ pub(crate) fn crumb_fit_tail(
     (pre, suf, mid, last, tail)
 }
 
+/// One painted breadcrumb piece. `Seg` is an index into the crumb list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CrumbPiece {
+    Seg(usize),
+    Ellipsis,
+}
+
+/// Archive-aware breadcrumb row. `leaf` is the drawn width of the last segment.
+/// `tail` is the extra `›` after the current folder when the whole path fits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CrumbRow {
+    pub pieces: Vec<CrumbPiece>,
+    pub leaf: i32,
+    pub tail: bool,
+}
+
+/// Breadcrumb row that never drops the archive segment at `pin`.
+///
+/// Plain folders before that segment, and between it and the tail, collapse into
+/// `…` first. The drive, the archive segment, and as many segments next to the
+/// leaf as fit stay. `pin` is ignored when it is the leaf: the leaf is already kept.
+pub(crate) fn layout_archive_crumbs(w: &[i32], avail: i32, sep: i32, ell: i32, min: i32, fs: bool, pin: usize) -> CrumbRow {
+    let n = w.len();
+    if n == 0 || avail <= 0 || pin >= n {
+        return CrumbRow { pieces: Vec::new(), leaf: 0, tail: false };
+    }
+    if pin + 1 >= n {
+        let (pre, suf, mid, leaf, tail) = crumb_fit_tail(w, avail, sep, ell, min, fs);
+        return row_from_fit(n, pre, suf, mid, leaf, tail);
+    }
+    let want_tail = fs && sep >= 0 && min >= 0 && avail >= sep.saturating_add(min);
+    if want_tail {
+        let row = best_archive_row(w, avail - sep, sep, ell, pin);
+        if row_is_full(n, &row) {
+            return CrumbRow { tail: true, ..row };
+        }
+    }
+    best_archive_row(w, avail, sep, ell, pin)
+}
+
+fn row_from_fit(n: usize, pre: usize, suf: usize, mid: bool, leaf: i32, tail: bool) -> CrumbRow {
+    let mut pieces = Vec::new();
+    if n == 0 || (pre == 0 && suf == 0 && leaf == 0) {
+        return CrumbRow { pieces, leaf, tail: false };
+    }
+    for i in 0..pre {
+        pieces.push(CrumbPiece::Seg(i));
+    }
+    if mid {
+        pieces.push(CrumbPiece::Ellipsis);
+    }
+    for i in suf..n {
+        pieces.push(CrumbPiece::Seg(i));
+    }
+    CrumbRow { pieces, leaf, tail }
+}
+
+fn row_is_full(n: usize, row: &CrumbRow) -> bool {
+    n > 0 && !row.pieces.iter().any(|p| matches!(p, CrumbPiece::Ellipsis)) && row.pieces.iter().filter(|p| matches!(p, CrumbPiece::Seg(_))).count() == n
+}
+
+fn piece_width(piece: &CrumbPiece, w: &[i32], ell: i32) -> i32 {
+    match piece {
+        CrumbPiece::Seg(i) => w.get(*i).copied().unwrap_or(0),
+        CrumbPiece::Ellipsis => ell,
+    }
+}
+
+fn row_width(pieces: &[CrumbPiece], w: &[i32], sep: i32, ell: i32) -> i32 {
+    if pieces.is_empty() {
+        return 0;
+    }
+    let body: i32 = pieces.iter().map(|p| piece_width(p, w, ell)).sum();
+    body + sep * (pieces.len() as i32 - 1)
+}
+
+fn archive_pieces(n: usize, pin: usize, left_end: usize, right_start: usize, leading_ell: bool) -> Vec<CrumbPiece> {
+    let mut pieces = Vec::new();
+    if pin > 0 {
+        for i in 0..left_end.min(pin) {
+            pieces.push(CrumbPiece::Seg(i));
+        }
+        if left_end < pin && (left_end > 0 || leading_ell) {
+            pieces.push(CrumbPiece::Ellipsis);
+        }
+    }
+    pieces.push(CrumbPiece::Seg(pin));
+    if right_start > pin + 1 {
+        pieces.push(CrumbPiece::Ellipsis);
+    }
+    for i in right_start..n {
+        pieces.push(CrumbPiece::Seg(i));
+    }
+    pieces
+}
+
+fn archive_score(pieces: &[CrumbPiece], pin: usize) -> (i32, i32, i32, i32, i32) {
+    let drive = pieces.iter().any(|p| matches!(p, CrumbPiece::Seg(0))) as i32;
+    let tail = pieces.iter().filter(|p| matches!(p, CrumbPiece::Seg(i) if *i > pin)).count() as i32;
+    let total = pieces.iter().filter(|p| matches!(p, CrumbPiece::Seg(_))).count() as i32;
+    let prefix = pieces.iter().filter(|p| matches!(p, CrumbPiece::Seg(i) if *i < pin)).count() as i32;
+    let ells = pieces.iter().filter(|p| matches!(p, CrumbPiece::Ellipsis)).count() as i32;
+    (drive, tail, total, prefix, -ells)
+}
+
+fn best_archive_row(w: &[i32], avail: i32, sep: i32, ell: i32, pin: usize) -> CrumbRow {
+    let n = w.len();
+    let leaf_full = w[n - 1];
+    if avail <= 0 {
+        return CrumbRow { pieces: Vec::new(), leaf: 0, tail: false };
+    }
+    let mut best: Option<(i32, i32, i32, i32, i32, Vec<CrumbPiece>)> = None;
+    let mut consider = |pieces: Vec<CrumbPiece>| {
+        if row_width(&pieces, w, sep, ell) > avail {
+            return;
+        }
+        let key = archive_score(&pieces, pin);
+        let better = match &best {
+            None => true,
+            Some(have) => key > (have.0, have.1, have.2, have.3, have.4),
+        };
+        if better {
+            best = Some((key.0, key.1, key.2, key.3, key.4, pieces));
+        }
+    };
+    for left_end in 0..=pin {
+        for right_start in (pin + 1)..n {
+            if left_end == 0 && pin > 0 {
+                consider(archive_pieces(n, pin, left_end, right_start, true));
+            }
+            consider(archive_pieces(n, pin, left_end, right_start, false));
+        }
+    }
+    if let Some((_, _, _, _, _, pieces)) = best {
+        return CrumbRow { pieces, leaf: leaf_full, tail: false };
+    }
+    // The archive and the leaf do not fit at full width. Keep the archive and clip the leaf.
+    let mut pieces = vec![CrumbPiece::Seg(pin), CrumbPiece::Seg(n - 1)];
+    if pin + 1 < n - 1 {
+        pieces.insert(1, CrumbPiece::Ellipsis);
+    }
+    let fixed: i32 = pieces.iter().take(pieces.len().saturating_sub(1)).map(|p| piece_width(p, w, ell)).sum::<i32>() + sep * (pieces.len() as i32 - 1);
+    let leaf = (avail - fixed).clamp(0, leaf_full);
+    CrumbRow { pieces, leaf, tail: false }
+}
+
 /// The address crumbs hide part of the path. `w` is each segment's laid-out width.
+/// `pin` is the archive segment, when the pane is inside an archive and that segment is not the leaf.
 /// A middle `…`, a missing segment, or a clipped leaf means the bar is truncated.
 pub(crate) fn addr_path_truncated(w: &[i32], avail: i32, sep: i32, ell: i32, min: i32, fs: bool) -> bool {
+    addr_path_truncated_pin(w, avail, sep, ell, min, fs, None)
+}
+
+pub(crate) fn addr_path_truncated_pin(w: &[i32], avail: i32, sep: i32, ell: i32, min: i32, fs: bool, pin: Option<usize>) -> bool {
     if w.is_empty() {
         return false;
+    }
+    if let Some(pin) = pin {
+        if pin + 1 < w.len() {
+            let row = layout_archive_crumbs(w, avail, sep, ell, min, fs, pin);
+            let shown = row.pieces.iter().filter(|p| matches!(p, CrumbPiece::Seg(_))).count();
+            return row.pieces.iter().any(|p| matches!(p, CrumbPiece::Ellipsis)) || shown < w.len() || row.leaf < w[w.len() - 1];
+        }
     }
     let n = w.len();
     let (pre, suf, mid, last, _) = crumb_fit_tail(w, avail, sep, ell, min, fs);
@@ -2959,6 +3138,31 @@ mod crumb_tests {
         assert!(!addr_line_truncated(0, 0));
         assert!(addr_line_truncated(10, 0));
         assert!(!addr_line_truncated(0, -4));
+    }
+
+    fn seg_indexes(row: &super::CrumbRow) -> Vec<usize> {
+        row.pieces.iter().filter_map(|p| match p { super::CrumbPiece::Seg(i) => Some(*i), _ => None }).collect()
+    }
+
+    #[test]
+    fn archive_segment_stays_when_middle_folders_collapse() {
+        // drive, plain, archive, inner, leaf
+        let w = [20, 40, 50, 40, 30];
+        let pin = 2;
+        let full = super::layout_archive_crumbs(&w, 196, 4, 16, 8, false, pin);
+        assert_eq!(seg_indexes(&full), vec![0, 1, 2, 3, 4]);
+        assert!(!full.pieces.iter().any(|p| matches!(p, super::CrumbPiece::Ellipsis)));
+        // 172 keeps the folder next to the leaf and drops the plain folder before the archive.
+        let mid = super::layout_archive_crumbs(&w, 172, 4, 16, 8, false, pin);
+        assert_eq!(seg_indexes(&mid), vec![0, 2, 3, 4]);
+        // 148 keeps drive, archive, and the leaf. Both plain middles are elided.
+        let tight = super::layout_archive_crumbs(&w, 148, 4, 16, 8, false, pin);
+        assert_eq!(seg_indexes(&tight), vec![0, 2, 4]);
+        assert!(tight.pieces.iter().filter(|p| matches!(p, super::CrumbPiece::Ellipsis)).count() >= 1);
+        // A wide field still reserves the tail chevron only when the whole path fits.
+        let wide = super::layout_archive_crumbs(&w, 220, 4, 16, 8, true, pin);
+        assert!(wide.tail);
+        assert!(!super::layout_archive_crumbs(&w, 172, 4, 16, 8, true, pin).tail);
     }
 
 

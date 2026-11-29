@@ -1,6 +1,7 @@
 mod aa;
 mod button;
 mod confirm;
+mod passdlg;
 mod draw;
 mod drives;
 mod sicon;
@@ -42,6 +43,7 @@ pub(crate) use ficons::*;
 pub(crate) use aa::*;
 pub(crate) use button::*;
 pub(crate) use confirm::{ask_confirm, Confirm};
+pub(crate) use passdlg::{ask_archive_password, password_dialog_close, password_dialog_open, password_dialog_wrong};
 pub(crate) use draw::*;
 pub(crate) use drives::*;
 pub(crate) use sicon::*;

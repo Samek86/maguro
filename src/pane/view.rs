@@ -1027,7 +1027,21 @@ pub(crate) unsafe fn repaint_header(pane: HWND) {
 
 // The sidebar follows the active pane: expand down to its folder and select it.
 // (Programmatic selection doesn't navigate: OnSelectionChanged only follows user input.)
+fn same_tree_path(a: &str, b: &str) -> bool {
+    a.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+}
+
 pub(crate) unsafe fn sync_tree(item: &IShellItem) {
+    let shown = item.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)).unwrap_or_default();
+    let anchor = crate::archive::tree_folder(&shown);
+    // Inside an archive the shell item is the cache folder. Point the tree at the
+    // archive file's parent so the cache path is not expanded.
+    let parsed = if !anchor.is_empty() && !same_tree_path(&anchor, &shown) {
+        SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(&anchor), None).ok()
+    } else {
+        None
+    };
+    let item = parsed.as_ref().unwrap_or(item);
     let Some((t, main, th)) = app(|a| a.tree.clone().map(|t| (t, a.main, a.tree_hwnd))) else { return };
     // the tree scrolls on its own when it selects; hide that and paint once, after the reveal
     let tv = FindWindowExW(Some(th), None, w!("SysTreeView32"), PCWSTR::null()).ok();
@@ -1976,7 +1990,7 @@ pub(crate) unsafe fn drop_row_at(i: usize, pt: POINT) -> DropRow {
     drop_row(Some(&rows))
 }
 
-unsafe fn select_named(i: usize, name: &str) -> bool {
+pub(crate) unsafe fn select_named(i: usize, name: &str) -> bool {
     let Some(fv) = view_of::<IFolderView2>(i) else { return false };
     let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0);
     let flags = (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0) as u32;
