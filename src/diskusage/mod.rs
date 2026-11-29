@@ -2,6 +2,7 @@
 //!
 //! The scan runs on worker threads and walks the directory.
 
+mod forest;
 mod kind;
 mod menu;
 mod model;
