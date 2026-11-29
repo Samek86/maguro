@@ -48,6 +48,11 @@ pub(crate) fn label_key(group: Group) -> crate::Key {
     }
 }
 
+/// Gray used for the merged small-files block. It is not the "Other" extension colour.
+pub(crate) fn small_color(dark: bool) -> u32 {
+    if dark { 0x6A7078 } else { 0xC5C8CE }
+}
+
 /// `0xRRGGBB` for this group on the current theme ground.
 pub(crate) fn color(group: Group, dark: bool) -> u32 {
     if dark {

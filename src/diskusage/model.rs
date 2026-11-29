@@ -3,7 +3,14 @@
 //! Sizes bubble to ancestors when a file is added, so a parent total is always the sum of
 //! what has been seen so far. The root counts as one folder. A file's size is logical bytes.
 
+use std::collections::{HashMap, HashSet};
+
 use super::kind::{self, Group};
+use super::treemap;
+
+/// Extensions remembered on each directory. Past this, the smallest slot is dropped.
+/// A view with fewer distinct extensions stays exact.
+const EXT_KEEP: usize = 24;
 
 /// A finished node. Used by tests and by the MFT assembler. The live scan keeps [`Live`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +44,10 @@ pub(crate) struct Live {
     rev: u64,
     pub partial: bool,
     pub errors: u32,
+    ext_names: Vec<String>,
+    ext_ids: HashMap<String, u32>,
+    /// Top extensions by size for each directory id. Files do not get an entry.
+    ext_slots: HashMap<u32, Vec<(u32, u64)>>,
 }
 
 impl Live {
@@ -56,6 +67,9 @@ impl Live {
             rev: 1,
             partial: false,
             errors: 0,
+            ext_names: Vec::new(),
+            ext_ids: HashMap::new(),
+            ext_slots: HashMap::new(),
         }
     }
 
@@ -108,6 +122,10 @@ impl Live {
         let group = kind::classify(name, false);
         let id = self.push(parent, name, false, size, group, 0, 0);
         self.bubble(parent, size, 1, 0);
+        if size > 0 {
+            let ext = self.intern_ext(&file_extension(name));
+            self.add_ext_ancestors(parent, ext, size);
+        }
         self.rev += 1;
         id
     }
@@ -125,6 +143,72 @@ impl Live {
             cur = node.parent;
         }
         self.rev += 1;
+    }
+
+    /// Largest `limit` children, and the size of everyone left out.
+    /// The layout uses this so a directory with a huge child list is not fully sorted.
+    pub(crate) fn child_batch(&self, idx: u32, limit: usize) -> (Vec<treemap::ChildIn>, u64) {
+        let Some(node) = self.nodes.get(idx as usize) else {
+            return (Vec::new(), 0);
+        };
+        let ids = &node.children;
+        if limit == 0 {
+            let rest = ids.iter().map(|&id| self.nodes.get(id as usize).map(|n| n.size).unwrap_or(0)).sum();
+            return (Vec::new(), rest);
+        }
+        if ids.len() <= limit {
+            let mut items: Vec<treemap::ChildIn> = ids.iter().map(|&id| self.child_in(id)).collect();
+            items.sort_by(|a, b| b.size.cmp(&a.size).then(a.id.cmp(&b.id)));
+            return (items, 0);
+        }
+        let mut order = ids.clone();
+        order.select_nth_unstable_by(limit, |&a, &b| {
+            let sa = self.nodes.get(a as usize).map(|n| n.size).unwrap_or(0);
+            let sb = self.nodes.get(b as usize).map(|n| n.size).unwrap_or(0);
+            sb.cmp(&sa).then(a.cmp(&b))
+        });
+        let rest = order[limit..].iter().map(|&id| self.nodes.get(id as usize).map(|n| n.size).unwrap_or(0)).sum();
+        order.truncate(limit);
+        order.sort_by(|&a, &b| {
+            let sa = self.nodes.get(a as usize).map(|n| n.size).unwrap_or(0);
+            let sb = self.nodes.get(b as usize).map(|n| n.size).unwrap_or(0);
+            sb.cmp(&sa).then(a.cmp(&b))
+        });
+        (order.into_iter().map(|id| self.child_in(id)).collect(), rest)
+    }
+
+    /// Subfolders only, largest first. The left tree lists these, never files.
+    pub(crate) fn subfolders(&self, idx: u32) -> Vec<u32> {
+        let Some(node) = self.nodes.get(idx as usize) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<u32> = node.children.iter().copied().filter(|&id| self.nodes.get(id as usize).is_some_and(|n| n.is_dir)).collect();
+        ids.sort_by(|&a, &b| {
+            let na = &self.nodes[a as usize];
+            let nb = &self.nodes[b as usize];
+            nb.size.cmp(&na.size).then_with(|| cmp_name(&na.name, &nb.name))
+        });
+        ids
+    }
+
+    pub(crate) fn has_subfolder(&self, idx: u32) -> bool {
+        self.nodes.get(idx as usize).is_some_and(|n| n.children.iter().any(|&id| self.nodes.get(id as usize).is_some_and(|c| c.is_dir)))
+    }
+
+    /// Top extensions for one directory, largest first. Empty when that directory has no files yet.
+    pub(crate) fn extension_totals(&self, idx: u32) -> Vec<(String, u64)> {
+        let Some(slots) = self.ext_slots.get(&idx) else {
+            return Vec::new();
+        };
+        let mut rows: Vec<(String, u64)> = slots
+            .iter()
+            .filter_map(|&(eid, size)| {
+                let name = self.ext_names.get(eid as usize)?.clone();
+                (size > 0).then_some((name, size))
+            })
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        rows
     }
 
     /// Children of `idx`, largest first. Equal sizes use the name, ASCII case-folded.
@@ -189,6 +273,51 @@ impl Live {
         current_path(root, &names)
     }
 
+    fn child_in(&self, id: u32) -> treemap::ChildIn {
+        let Some(n) = self.nodes.get(id as usize) else {
+            return treemap::ChildIn { id, size: 0, is_dir: false, files: 0 };
+        };
+        treemap::ChildIn { id, size: n.size, is_dir: n.is_dir, files: n.files }
+    }
+
+    fn intern_ext(&mut self, ext: &str) -> u32 {
+        if let Some(&id) = self.ext_ids.get(ext) {
+            return id;
+        }
+        let id = self.ext_names.len() as u32;
+        self.ext_names.push(ext.to_string());
+        self.ext_ids.insert(ext.to_string(), id);
+        id
+    }
+
+    fn add_ext_ancestors(&mut self, mut idx: u32, ext: u32, size: u64) {
+        loop {
+            self.add_ext_one(idx, ext, size);
+            let Some(node) = self.nodes.get(idx as usize) else { return };
+            if node.parent == u32::MAX {
+                return;
+            }
+            idx = node.parent;
+        }
+    }
+
+    fn add_ext_one(&mut self, id: u32, ext: u32, size: u64) {
+        let slots = self.ext_slots.entry(id).or_default();
+        if let Some(slot) = slots.iter_mut().find(|(e, _)| *e == ext) {
+            slot.1 = slot.1.saturating_add(size);
+            return;
+        }
+        if slots.len() < EXT_KEEP {
+            slots.push((ext, size));
+            return;
+        }
+        if let Some((i, _)) = slots.iter().enumerate().min_by_key(|(_, (_, n))| *n) {
+            if slots[i].1 < size {
+                slots[i] = (ext, size);
+            }
+        }
+    }
+
     fn push(&mut self, parent: u32, name: &str, is_dir: bool, size: u64, group: Group, files: u64, folders: u64) -> u32 {
         let id = self.nodes.len() as u32;
         self.nodes.push(LNode {
@@ -245,6 +374,101 @@ fn ingest(live: &mut Live, parent: u32, node: &Node) {
 
 fn cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b))
+}
+
+/// The extension used for colour and the legend. Empty when the name has none.
+/// `archive.tar.gz` is `gz`. A leading-dot name such as `.gitignore` is empty.
+pub(crate) fn file_extension(name: &str) -> String {
+    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return String::new();
+    };
+    if stem.is_empty() || ext.is_empty() || ext.len() > 16 || !ext.is_ascii() {
+        return String::new();
+    }
+    ext.to_ascii_lowercase()
+}
+
+/// Where the map is looking. `view` is a directory id in the scan. `history` is the zoom stack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ViewNav {
+    pub view: u32,
+    pub history: Vec<u32>,
+}
+
+impl ViewNav {
+    pub(crate) fn new() -> Self {
+        Self { view: 0, history: Vec::new() }
+    }
+
+    pub(crate) fn zoom(&mut self, id: u32) {
+        if id == self.view {
+            return;
+        }
+        self.history.push(self.view);
+        self.view = id;
+    }
+
+    pub(crate) fn back(&mut self) -> bool {
+        let Some(prev) = self.history.pop() else {
+            return false;
+        };
+        self.view = prev;
+        true
+    }
+
+    /// Move to `parent`, remembering the current folder so Back returns here.
+    pub(crate) fn up(&mut self, parent: Option<u32>) -> bool {
+        let Some(parent) = parent else {
+            return false;
+        };
+        if parent == self.view {
+            return false;
+        }
+        self.history.push(self.view);
+        self.view = parent;
+        true
+    }
+}
+
+/// One folder row in the left tree. Files are not rows. Only `expanded` folders
+/// contribute their children, so a closed branch is a single row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FolderRow {
+    pub id: u32,
+    pub depth: u16,
+    pub size: u64,
+    pub has_sub: bool,
+}
+
+/// Rows for the folder tree. The current view is row 0. Its child folders are
+/// listed only while `view` is in `expanded`. Deeper folders appear only when
+/// their parent is expanded. The percent bar is this row's size over the scan
+/// root (the node at 0), which stays put when the user zooms.
+pub(crate) fn folder_rows(live: &Live, view: u32, expanded: &HashSet<u32>) -> Vec<FolderRow> {
+    let mut rows = Vec::new();
+    let Some(node) = live.get(view) else {
+        return rows;
+    };
+    if !node.is_dir {
+        return rows;
+    }
+    rows.push(FolderRow { id: view, depth: 0, size: node.size, has_sub: live.has_subfolder(view) });
+    if expanded.contains(&view) {
+        push_folders(live, view, 1, expanded, &mut rows);
+    }
+    rows
+}
+
+fn push_folders(live: &Live, parent: u32, depth: u16, expanded: &HashSet<u32>, rows: &mut Vec<FolderRow>) {
+    for id in live.subfolders(parent) {
+        let Some(node) = live.get(id) else { continue };
+        let has_sub = live.has_subfolder(id);
+        rows.push(FolderRow { id, depth, size: node.size, has_sub });
+        if has_sub && expanded.contains(&id) {
+            push_folders(live, id, depth.saturating_add(1), expanded, rows);
+        }
+    }
 }
 
 /// Folder currently on screen. `root` is the scan root. `names` are the segments
@@ -370,6 +594,73 @@ mod tests {
         assert_eq!(again.root_size(), 14);
         assert_eq!(again.root_files(), 2);
         assert_eq!(again.root_folders(), 2);
+    }
+
+    #[test]
+    fn extension_totals_follow_the_current_folder() {
+        let mut live = Live::new("root");
+        let sub = live.add_dir(0, "sub");
+        live.add_file(0, "a.TXT", 10);
+        live.add_file(sub, "b.rs", 30);
+        live.add_file(sub, "c.rs", 5);
+        live.add_file(0, "note", 7);
+        assert_eq!(file_extension("a.TXT"), "txt");
+        assert_eq!(file_extension(".gitignore"), "");
+        assert_eq!(file_extension(r"C:\a\archive.tar.gz"), "gz");
+        let root = live.extension_totals(0);
+        assert_eq!(root[0], ("rs".into(), 35));
+        assert!(root.iter().any(|(e, n)| e == "txt" && *n == 10));
+        assert!(root.iter().any(|(e, n)| e.is_empty() && *n == 7));
+        assert_eq!(live.extension_totals(sub), vec![("rs".into(), 35)]);
+    }
+
+    #[test]
+    fn folder_rows_are_lazy_and_skip_files() {
+        let mut live = Live::new("root");
+        let big = live.add_dir(0, "big");
+        let small = live.add_dir(0, "small");
+        live.add_file(0, "alone.bin", 100);
+        live.add_file(big, "a.bin", 50);
+        let nested = live.add_dir(big, "nested");
+        live.add_file(nested, "b.bin", 9);
+        live.add_file(small, "c.bin", 3);
+        let open = HashSet::from([0]);
+        let rows = folder_rows(&live, 0, &open);
+        let ids: Vec<u32> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![0, big, small]);
+        assert!(rows.iter().all(|r| live.get(r.id).unwrap().is_dir));
+        assert!(rows[1].has_sub && !rows.iter().any(|r| r.id == nested));
+        let mut deeper = open.clone();
+        deeper.insert(big);
+        let rows = folder_rows(&live, 0, &deeper);
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![0, big, nested, small]);
+        assert_eq!(rows[2].depth, 2);
+        let closed = HashSet::new();
+        assert_eq!(folder_rows(&live, 0, &closed).len(), 1);
+    }
+
+    #[test]
+    fn zoom_then_back_keeps_the_current_path() {
+        let mut live = Live::new("Windows");
+        let sys = live.add_dir(0, "System32");
+        let drivers = live.add_dir(sys, "drivers");
+        live.add_file(drivers, "etc", 4);
+        let root = r"C:\Windows";
+        let mut nav = ViewNav::new();
+        assert_eq!(live.path_in(nav.view, root), r"C:\Windows");
+        nav.zoom(sys);
+        assert_eq!(live.path_in(nav.view, root), r"C:\Windows\System32");
+        nav.zoom(drivers);
+        assert_eq!(live.path_in(nav.view, root), r"C:\Windows\System32\drivers");
+        assert!(nav.up(live.parent(nav.view)));
+        assert_eq!(live.path_in(nav.view, root), r"C:\Windows\System32");
+        assert!(nav.back());
+        assert_eq!(live.path_in(nav.view, root), r"C:\Windows\System32\drivers");
+        assert!(nav.back());
+        assert_eq!(live.path_in(nav.view, root), r"C:\Windows\System32");
+        assert!(nav.back());
+        assert_eq!(live.path_in(nav.view, root), r"C:\Windows");
+        assert!(!nav.back());
     }
 
     #[test]

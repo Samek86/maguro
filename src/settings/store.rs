@@ -399,6 +399,10 @@ struct SettingsFile {
     /// Size UNC and mapped drives. Missing means off. Omitted while off.
     #[serde(default, skip_serializing_if = "is_off")]
     folder_sizes_network: bool,
+    /// Disk usage reads the NTFS $MFT when already elevated. Missing means off.
+    /// Omitted while off, so an older maguro.json stays unchanged. No permission prompt.
+    #[serde(default, skip_serializing_if = "is_off")]
+    disk_usage_mft: bool,
     /// Stars on important marks. Missing means on. Off keeps the marks. Omitted while on.
     #[serde(default = "yes", skip_serializing_if = "is_on")]
     show_mark_stars: bool,
@@ -570,6 +574,7 @@ impl SettingsFile {
             remember_folder_view: true,
             show_folder_sizes: true,
             folder_sizes_network: false,
+            disk_usage_mft: false,
             show_mark_stars: true,
             peek: None,
             ev_asked: false,
@@ -695,6 +700,7 @@ impl SettingsFile {
             remember_folder_view: s.remember_views,
             show_folder_sizes: s.folder_sizes,
             folder_sizes_network: s.folder_sizes_network,
+            disk_usage_mft: s.disk_usage_mft,
             show_mark_stars: s.show_mark_stars,
             peek: peek_json(s),
             ev_asked: s.ev_asked,
@@ -778,6 +784,7 @@ impl SettingsFile {
         self.extra.remove("remember_folder_view");
         self.extra.remove("show_folder_sizes");
         self.extra.remove("folder_sizes_network");
+        self.extra.remove("disk_usage_mft");
         self.extra.remove("show_mark_stars");
         self.extra.remove("fast_copy");
         self.extra.remove("layout_new");
@@ -905,6 +912,7 @@ impl SettingsFile {
         s.remember_views = self.remember_folder_view;
         s.folder_sizes = self.show_folder_sizes;
         s.folder_sizes_network = self.folder_sizes_network;
+        s.disk_usage_mft = self.disk_usage_mft;
         s.show_mark_stars = self.show_mark_stars;
         s.peek_image = self.peek.as_ref().and_then(|p| peek_pair(p.image));
         s.peek_doc = self.peek.as_ref().and_then(|p| peek_pair(p.doc));
@@ -2565,6 +2573,26 @@ mod tests {
         assert_eq!(saved["folder_sizes_network"], true);
         assert_eq!(saved["future_flag"], 1);
         assert!(saved.get("extra").is_none());
+    }
+
+    #[test]
+    fn disk_usage_mft_defaults_off_and_old_json_omits_the_key() {
+        assert!(!Session::default().disk_usage_mft);
+        assert!(!adopt("{}").unwrap().disk_usage_mft);
+        assert!(!adopt(r#"{"version":1}"#).unwrap().disk_usage_mft);
+        assert!(!Session::parse("side=1\n").disk_usage_mft);
+        assert!(Session::parse("diskusagemft=1").disk_usage_mft);
+        assert!(!Session::parse("diskusagemft=0").disk_usage_mft);
+        let def = pretty(&SettingsFile::from_session(&Session::default()));
+        assert!(!def.contains("disk_usage_mft"), "{def}");
+        let mut s = Session::default();
+        s.disk_usage_mft = true;
+        let text = pretty(&SettingsFile::from_session(&s));
+        assert!(text.contains("\"disk_usage_mft\": true"), "{text}");
+        assert!(adopt(&text).unwrap().disk_usage_mft);
+        assert!(s.to_ini().contains("diskusagemft=1\n"));
+        assert!(!Session::default().to_ini().contains("diskusagemft"));
+        assert!(Session::parse(&s.to_ini()).disk_usage_mft);
     }
 
     #[test]

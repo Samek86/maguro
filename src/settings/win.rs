@@ -1660,6 +1660,7 @@ fn flip(id: u8) {
             return;
         }
         // Off hides the future star overlay. The marks in marks.json stay.
+        TG_MFT => app(|a| a.s.disk_usage_mft ^= true),
         TG_MARKS => {
             app(|a| a.s.show_mark_stars ^= true);
             crate::publish_shared();

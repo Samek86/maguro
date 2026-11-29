@@ -1014,11 +1014,15 @@ pub(crate) enum Key {
     DiskTipHere,
     DiskTipRoot,
     DiskUsageTitle,
+    DiskSmallFiles,
+    DiskExtensions,
+    DiskUseMft,
+    DiskUseMftDesc,
 }
 
-pub(crate) const KEY_COUNT: usize = 1007;
+pub(crate) const KEY_COUNT: usize = 1011;
 
-const _: () = assert!((Key::DiskUsageTitle as usize) + 1 == KEY_COUNT);
+const _: () = assert!((Key::DiskUseMftDesc as usize) + 1 == KEY_COUNT);
 
 pub(crate) const EN: [&str; KEY_COUNT] = [
     "About",
@@ -2028,6 +2032,10 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "{pct} of this folder",
     "{pct} of {path}",
     "Disk usage — {path}",
+    "Small files",
+    "Extensions",
+    "Use the NTFS MFT when running as administrator",
+    "Off unless this is on. Maguro does not ask for administrator permission.",
 ];
 
 pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
@@ -3038,4 +3046,8 @@ pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
     "disk_tip_here",
     "disk_tip_root",
     "disk_usage_title",
+    "disk_small_files",
+    "disk_extensions",
+    "disk_use_mft",
+    "disk_use_mft_desc",
 ];

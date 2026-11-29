@@ -78,6 +78,7 @@ const TG_CTX_LOG: u8 = 30;
 const TG_VTABS: u8 = 31;
 const TG_MARKS: u8 = 32;
 const TG_ARCHIVES: u8 = 33;
+const TG_MFT: u8 = 34;
 
 const CB_SETMINVISIBLE: u32 = 0x1701;
 const EM_SETCUEBANNER: u32 = 0x1501;
@@ -251,6 +252,7 @@ const VIEW: &[Spec] = &[
     Spec { title: crate::Key::ShowFolderSizes, desc: crate::Key::StatusBarShowsTotalOfSelectedFolder, live: true, ctl: Ctl::Toggle(TG_FSIZE) },
     Spec { title: crate::Key::ShowImportantMarkStars, desc: crate::Key::ShowImportantMarkStarsDesc, live: true, ctl: Ctl::Toggle(TG_MARKS) },
     Spec { title: crate::Key::FolderSizesForNetworkFolders, desc: crate::Key::UncAndMappedDrivesOffByDefault, live: true, ctl: Ctl::Toggle(TG_FSIZE_NET) },
+    Spec { title: crate::Key::DiskUseMft, desc: crate::Key::DiskUseMftDesc, live: true, ctl: Ctl::Toggle(TG_MFT) },
     Spec { title: crate::Key::ShowLeftPanel, desc: crate::Key::FavouritesAndFolderTreeShareItDrag, live: true, ctl: Ctl::Toggle(TG_TREE) },
     Spec { title: crate::Key::LeftPanelOrder, desc: crate::Key::FavouritesOnTopOrFolderTreeOn, live: true, ctl: Ctl::SideOrder },
     Spec { title: crate::Key::ShowFavouritesPanel, desc: crate::Key::ShowFavouritesPanelDesc, live: true, ctl: Ctl::Toggle(TG_SIDE_FAV) },
@@ -1457,6 +1459,7 @@ fn toggle_on(id: u8) -> bool {
         TG_REMEMBER => app(|a| a.s.remember_views),
         TG_FSIZE => app(|a| a.s.folder_sizes),
         TG_FSIZE_NET => app(|a| a.s.folder_sizes_network),
+        TG_MFT => app(|a| a.s.disk_usage_mft),
         TG_MARKS => app(|a| a.s.show_mark_stars),
         TG_FAST => app(|a| a.s.fast_copy),
         TG_DIALOG => app(|a| a.s.dialog_jump),

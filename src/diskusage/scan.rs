@@ -11,8 +11,9 @@
 //! size is counted and their contents are not enumerated. Logical size is `EndOfFile`
 //! or `nFileSize`. The walk never joins `..` and refuses a child that would leave the scan root.
 //!
-//! `--disk-usage-scan` runs this walk (or the MFT reader when it is allowed) and exits
-//! before any window. It does not read or write `maguro.json`.
+//! `--disk-usage-scan` runs this walk and exits before any window. `--mft` opts into
+//! the NTFS reader (still a silent fallback when not elevated or not NTFS). `--walk`
+//! forces the directory walk. The default is the walk. It does not read `maguro.json`.
 
 use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
@@ -507,17 +508,29 @@ pub(crate) fn parse_scan_helper(args: &[String]) -> std::result::Result<Option<S
     if args.first().map(String::as_str) != Some("--disk-usage-scan") {
         return Ok(None);
     }
-    let (allow_mft, raw) = if args.get(1).map(String::as_str) == Some("--walk") {
-        if args.len() != 3 {
-            return Err("expected a path");
+    let mut mode: Option<bool> = None;
+    let mut raw: Option<&str> = None;
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--walk" | "--mft" => {
+                if mode.is_some() || raw.is_some() {
+                    return Err("expected a path");
+                }
+                mode = Some(arg == "--mft");
+            }
+            other => {
+                if raw.is_some() {
+                    return Err("expected a path");
+                }
+                raw = Some(other);
+            }
         }
-        (false, args[2].as_str())
-    } else if args.len() == 2 {
-        (true, args[1].as_str())
-    } else {
+    }
+    let Some(raw) = raw else {
         return Err("expected a path");
     };
-    Ok(Some(ScanJob { path: validate_scan_dir(raw)?, allow_mft }))
+    // Default is the directory walk. `--mft` opts in. `--walk` is the explicit walk.
+    Ok(Some(ScanJob { path: validate_scan_dir(raw)?, allow_mft: mode.unwrap_or(false) }))
 }
 
 fn validate_scan_dir(raw: &str) -> std::result::Result<PathBuf, &'static str> {
@@ -748,11 +761,17 @@ mod tests {
         let file = base.join("note.txt");
         std::fs::write(&file, b"x").unwrap();
         let job = parse_scan_helper(&["--disk-usage-scan".into(), nested.display().to_string()]).unwrap().unwrap();
-        assert!(job.allow_mft);
+        assert!(!job.allow_mft);
         assert_eq!(job.path, nested);
         let forced = parse_scan_helper(&["--disk-usage-scan".into(), "--walk".into(), nested.display().to_string()]).unwrap().unwrap();
         assert!(!forced.allow_mft);
         assert_eq!(forced.path, nested);
+        let mft = parse_scan_helper(&["--disk-usage-scan".into(), "--mft".into(), nested.display().to_string()]).unwrap().unwrap();
+        assert!(mft.allow_mft);
+        assert_eq!(mft.path, nested);
+        assert!(parse_scan_helper(&["--disk-usage-scan".into(), "--mft".into()]).is_err());
+        assert!(parse_scan_helper(&["--disk-usage-scan".into(), "--mft".into(), "--walk".into(), nested.display().to_string()]).is_err());
+        assert!(parse_scan_helper(&["--disk-usage-scan".into(), nested.display().to_string(), "--mft".into()]).is_err());
         assert!(parse_scan_helper(&["--disk-usage-scan".into()]).is_err());
         assert!(parse_scan_helper(&["--disk-usage-scan".into(), "--walk".into()]).is_err());
         assert!(parse_scan_helper(&["--disk-usage-scan".into(), nested.display().to_string(), "extra".into()]).is_err());

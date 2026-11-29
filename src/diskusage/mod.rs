@@ -1,7 +1,8 @@
-//! Disk usage: one tool window with a squarified treemap and a size list.
+//! Disk usage: one tool window with a nested file treemap, a folder tree, and an extension legend.
 //!
-//! The scan runs on worker threads. An elevated process may read the NTFS `$MFT`
-//! for a folder on an NTFS volume; otherwise the parallel directory walk is used.
+//! The scan runs on worker threads and walks the directory. The NTFS `$MFT` reader
+//! stays unused unless the user turns it on. It still falls back to the walk when
+//! the process is not elevated or the volume is not NTFS.
 
 mod kind;
 mod menu;
@@ -33,7 +34,7 @@ mod tests {
         assert_eq!(crate::langkey::EN[Key::DiskProgress as usize], "{files} files, {folders} folders, {size}");
         let prev = crate::UI.load(Ordering::Relaxed);
         crate::UI.store(1, Ordering::Relaxed);
-        assert_eq!(crate::tr(Key::DiskUsage), "디스크 사용량");
+        assert_eq!(crate::tr(Key::DiskUsage), "디스크 사용량", "ui={}", crate::ui());
         assert_eq!(crate::tr(Key::ShowDiskUsage), "디스크 사용량 보기");
         assert_eq!(crate::tr(Key::DiskUp), "위로");
         assert_eq!(crate::tr(Key::DiskPartial), "일부만 계산됨");
@@ -44,6 +45,14 @@ mod tests {
         crate::UI.store(0, Ordering::Relaxed);
         assert_eq!(crate::tr(Key::DiskUsageTitle), "Disk usage — {path}");
         assert_eq!(crate::tr(Key::DiskOpenInPane), "Open in pane");
+        assert_eq!(crate::tr(Key::DiskSmallFiles), "Small files");
+        assert_eq!(crate::tr(Key::DiskUseMft), "Use the NTFS MFT when running as administrator");
+        crate::UI.store(1, Ordering::Relaxed);
+        assert_eq!(crate::tr(Key::DiskSmallFiles), "작은 파일");
+        assert_eq!(crate::tr(Key::DiskUseMft), "관리자일 때 NTFS MFT로 검사");
+        crate::UI.store(2, Ordering::Relaxed);
+        assert_eq!(crate::tr(Key::DiskSmallFiles), "小さいファイル");
+        assert_eq!(crate::tr(Key::DiskUseMft), "管理者のとき NTFS MFT で検査");
         crate::UI.store(prev, Ordering::Relaxed);
     }
 }

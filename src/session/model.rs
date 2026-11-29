@@ -370,6 +370,9 @@ pub(crate) struct Session {
     pub(crate) folder_sizes: bool,
     /// Also size UNC and mapped drives. Missing means off. WSL is sized either way.
     pub(crate) folder_sizes_network: bool,
+    /// Disk-usage window reads the NTFS $MFT when this process is already elevated.
+    /// Missing means off. Maguro does not prompt for administrator.
+    pub(crate) disk_usage_mft: bool,
     /// Stars for important marks. Missing means on. Off hides the stars and keeps the marks.
     pub(crate) show_mark_stars: bool,
     /// Quick look size in DIP after the user resizes, per kind. Empty means fit the file.
@@ -581,6 +584,7 @@ impl Default for Session {
             remember_views: true,
             folder_sizes: true,
             folder_sizes_network: false,
+            disk_usage_mft: false,
             show_mark_stars: true,
             peek_image: None,
             peek_doc: None,
@@ -685,6 +689,7 @@ impl PartialEq for Session {
             && self.remember_views == o.remember_views
             && self.folder_sizes == o.folder_sizes
             && self.folder_sizes_network == o.folder_sizes_network
+            && self.disk_usage_mft == o.disk_usage_mft
             && self.show_mark_stars == o.show_mark_stars
             && self.peek_image == o.peek_image
             && self.peek_doc == o.peek_doc
@@ -1151,6 +1156,7 @@ impl Session {
                 "folderview" => s.remember_views = v.trim() != "0",
                 "foldersize" => s.folder_sizes = v.trim() != "0",
                 "foldersizenet" => s.folder_sizes_network = v.trim() == "1",
+                "diskusagemft" => s.disk_usage_mft = v.trim() == "1",
                 "markstars" => s.show_mark_stars = v.trim() != "0",
                 "hotkey" => s.hotkey = v.trim() != "0",
                 "dialogjump" => s.dialog_jump = v.trim() != "0",
@@ -1287,6 +1293,9 @@ impl Session {
         o += &format!("drop={}\nlayout={}\nboot={}\n", self.dropm, self.layout_new, self.boot);
         if self.fast_copy {
             o += "fastcopy=1\n";
+        }
+        if self.disk_usage_mft {
+            o += "diskusagemft=1\n";
         }
         if !self.boot_file.is_empty() {
             o += &format!("bootf={}\n", self.boot_file);

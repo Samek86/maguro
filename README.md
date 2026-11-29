@@ -250,7 +250,7 @@ The mark follows a rename, a move, and the Recycle Bin, including a restore whil
 
 ### 23. Disk usage
 
-Gear menu → **Disk usage**, the pane-header menu, or **Show disk usage** on a folder or drive opens one window for that folder. The scan runs off the UI thread and fills a size list and a treemap while it runs. Click a folder to look inside. The window title and the path at the top follow that folder. Double-click a folder to open it in the pane, or a file to open it with its usual app. Esc closes the window and stops the scan.
+Gear menu → **Disk usage**, the pane-header menu, or **Show disk usage** on a folder or drive opens one window for that folder. The scan runs off the UI thread and fills the window while it runs. The treemap shows every file as a coloured leaf, with a folder tree and an extension legend. Double-click a folder to zoom in; the window title and the path at the top follow that folder. Double-click a file to open it with its usual app. Esc closes the window and stops the scan. The NTFS MFT scan stays off unless it is enabled in settings.
 
 ### Themes & accent
 
