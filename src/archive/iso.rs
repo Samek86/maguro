@@ -12,6 +12,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::extract::{copy_limited, ExtractError};
 use super::names::sanitize;
@@ -29,6 +30,8 @@ struct FileRec {
     extent: u32,
     size: u64,
     dir: bool,
+    /// Recording date from the directory record. `None` when the date is absent.
+    mtime: Option<SystemTime>,
 }
 
 fn both32(buf: &[u8], at: usize) -> Option<u32> {
@@ -96,7 +99,7 @@ fn parse_records(data: &[u8], joliet: bool, prefix: &str) -> Vec<FileRec> {
         let dir = flags & 0x02 != 0;
         if let Some(name) = decode_name(id, joliet) {
             let rel = if prefix.is_empty() { name } else { format!(r"{prefix}\{name}") };
-            out.push(FileRec { rel, extent, size, dir });
+            out.push(FileRec { rel, extent, size, dir, mtime: recording_time(rec) });
         }
         i += len;
     }
@@ -139,8 +142,9 @@ fn find_tree(file: &mut File) -> Result<Tree, ExtractError> {
     joliet.or(primary).ok_or_else(|| ExtractError::Bad("not an ISO 9660 image".into()))
 }
 
-fn list_tree(file: &mut File, tree: &Tree) -> Result<Vec<FileRec>, ExtractError> {
+fn list_tree(file: &mut File, tree: &Tree) -> Result<(Vec<FileRec>, Vec<FileRec>), ExtractError> {
     let mut files = Vec::new();
+    let mut dirs = Vec::new();
     let mut stack = vec![("".to_string(), tree.extent, tree.size)];
     let mut seen = Vec::new();
     let mut guard = 0u32;
@@ -157,13 +161,56 @@ fn list_tree(file: &mut File, tree: &Tree) -> Result<Vec<FileRec>, ExtractError>
         let data = read_at(file, extent as u64 * SECTOR, len)?;
         for rec in parse_records(&data, tree.joliet, &prefix) {
             if rec.dir {
-                stack.push((rec.rel, rec.extent, rec.size as u32));
+                stack.push((rec.rel.clone(), rec.extent, rec.size as u32));
+                dirs.push(rec);
             } else {
                 files.push(rec);
             }
         }
     }
-    Ok(files)
+    Ok((dirs, files))
+}
+
+/// ECMA-119 recording date at offset 18 (7 bytes). Year is years since 1900.
+/// The last byte is the signed offset from UTC in 15-minute steps. A zero year,
+/// month, and day means the date was not recorded.
+fn recording_time(rec: &[u8]) -> Option<SystemTime> {
+    let year = *rec.get(18)?;
+    let month = *rec.get(19)?;
+    let day = *rec.get(20)?;
+    let hour = *rec.get(21)?;
+    let minute = *rec.get(22)?;
+    let second = *rec.get(23)?;
+    let offset = *rec.get(24)? as i8;
+    if year == 0 && month == 0 && day == 0 {
+        return None;
+    }
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let days = days_from_civil(1900 + i32::from(year), u32::from(month), u32::from(day))?;
+    let mut secs = days.checked_mul(86_400)?.checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
+    if (-48..=52).contains(&offset) {
+        secs = secs.checked_sub(i64::from(offset) * 15 * 60)?;
+    }
+    if secs < 0 {
+        return None;
+    }
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
+}
+
+/// Days since the Unix epoch. Howard Hinnant's civil-from-days, public domain.
+fn days_from_civil(mut y: i32, m: u32, d: u32) -> Option<i64> {
+    if m == 0 || m > 12 || d == 0 || d > 31 {
+        return None;
+    }
+    y -= i32::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u32;
+    let mp = if m > 2 { m as i32 - 3 } else { m as i32 + 9 };
+    let doy = ((153 * mp + 2) / 5) as u32 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(i64::from(era) * 146_097 + i64::from(doe) - 719_468)
 }
 
 /// Extract an ISO 9660 image into `dest`. Names that fail [`sanitize`] are skipped.
@@ -175,8 +222,18 @@ pub(crate) fn extract_file(
 ) -> Result<u64, ExtractError> {
     let mut file = File::open(src).map_err(|e| ExtractError::Io(e.to_string()))?;
     let tree = find_tree(&mut file)?;
-    let files = list_tree(&mut file, &tree)?;
+    let (dirs, files) = list_tree(&mut file, &tree)?;
     let mut written = 0u64;
+    let mut stamps = Vec::new();
+    for rec in dirs {
+        let Some(rel) = sanitize(&rec.rel) else { continue };
+        let path: PathBuf = dest.join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR));
+        std::fs::create_dir_all(&path).map_err(|e| ExtractError::Io(e.to_string()))?;
+        if let Some(modified) = rec.mtime {
+            let depth = rel.split('\\').filter(|p| !p.is_empty()).count();
+            stamps.push(super::extract::time_stamp(path, modified, None, true, depth));
+        }
+    }
     for rec in files {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(ExtractError::Cancelled);
@@ -198,7 +255,11 @@ pub(crate) fn extract_file(
         let mut limited = file.by_ref().take(rec.size);
         copy_limited(&mut limited, &mut out, &mut written, limit, cancel)?;
         drop(out);
+        if let Some(modified) = rec.mtime {
+            stamps.push(super::extract::time_stamp(path, modified, None, false, 0));
+        }
     }
+    super::extract::apply_stamps(&mut stamps)?;
     Ok(written)
 }
 
@@ -257,6 +318,7 @@ pub(crate) fn list_bytes(image: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Extract
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
 
     fn both32_put(buf: &mut [u8], at: usize, v: u32) {
         buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -280,6 +342,10 @@ mod tests {
         rec[18] = 126; // year 2026
         rec[19] = 11;
         rec[20] = 28;
+        rec[21] = 15;
+        rec[22] = 30;
+        rec[23] = 0;
+        rec[24] = 0; // UTC
         rec[25] = flags;
         both16_put(&mut rec, 28, 1);
         rec[32] = name.len() as u8;
@@ -412,6 +478,25 @@ mod tests {
         // Copies made out of the cache must stay editable, so no read-only bit.
         assert!(!std::fs::metadata(&hello).unwrap().permissions().readonly());
         assert!(!dest.join("secret.txt").exists());
+        let expect = recording_time_of_sample();
+        assert_time_near(&hello, expect);
+        assert_time_near(&dest.join("Sub"), expect);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn recording_time_of_sample() -> SystemTime {
+        let mut rec = [0u8; 34];
+        rec[18] = 126;
+        rec[19] = 11;
+        rec[20] = 28;
+        rec[21] = 15;
+        rec[22] = 30;
+        recording_time(&rec).unwrap()
+    }
+
+    fn assert_time_near(path: &Path, expect: SystemTime) {
+        let got = std::fs::metadata(path).unwrap().modified().unwrap();
+        let delta = got.duration_since(expect).or_else(|_| expect.duration_since(got)).unwrap();
+        assert!(delta.as_secs() <= 2, "{path:?} mtime off by {}s (got {got:?}, expect {expect:?})", delta.as_secs());
     }
 }

@@ -4,11 +4,27 @@
 //! are skipped. The running total of bytes written stops at `limit`. Files keep
 //! normal attributes so a copy taken out of the archive stays editable; the pane
 //! shows a read-only note in the status bar instead.
+//!
+//! Each file's modification time is copied from the archive entry (tar header,
+//! 7z last-modified time, ISO 9660 recording date). 7z also restores creation
+//! time when the entry has one. Directory times come from directory entries and
+//! are applied after every child is written, deepest first: writing a child
+//! updates the parent. A folder with no directory entry of its own keeps the
+//! time the filesystem assigned when it was created. That time is not replaced
+//! with the newest child.
 
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{CloseHandle, FILETIME};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, SetFileTime, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+};
 
 use super::iso;
 use super::kind::{browse_kind, BrowseKind};
@@ -81,10 +97,88 @@ fn write_file(dest: &Path, rel: &str, reader: &mut impl Read, written: &mut u64,
     Ok(())
 }
 
+/// One restored timestamp. `depth` is the number of components under the extract root.
+pub(crate) struct TimeStamp {
+    pub path: PathBuf,
+    pub modified: SystemTime,
+    pub created: Option<SystemTime>,
+    pub dir: bool,
+    pub depth: usize,
+}
+
+pub(crate) fn time_stamp(path: PathBuf, modified: SystemTime, created: Option<SystemTime>, dir: bool, depth: usize) -> TimeStamp {
+    TimeStamp { path, modified, created, dir, depth }
+}
+
+fn joined(dest: &Path, rel: &str) -> PathBuf {
+    let mut path = dest.to_path_buf();
+    for part in rel.split('\\') {
+        if !part.is_empty() {
+            path.push(part);
+        }
+    }
+    path
+}
+
+fn depth_under(root: &Path, path: &Path) -> usize {
+    path.strip_prefix(root).map(|p| p.components().count()).unwrap_or(0)
+}
+
+const FILETIME_UNIX_EPOCH: u64 = 11_644_473_600_000_0000;
+
+fn system_to_filetime(t: SystemTime) -> FILETIME {
+    let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let ticks = dur.as_secs().saturating_mul(10_000_000).saturating_add(u64::from(dur.subsec_nanos()) / 100).saturating_add(FILETIME_UNIX_EPOCH);
+    FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 }
+}
+
+fn nt_to_system(raw: u64) -> Option<SystemTime> {
+    let ticks = raw.checked_sub(FILETIME_UNIX_EPOCH)?;
+    let secs = ticks / 10_000_000;
+    let nanos = ((ticks % 10_000_000) * 100) as u32;
+    UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+}
+
+pub(crate) fn set_path_time(path: &Path, modified: SystemTime, created: Option<SystemTime>) -> Result<(), ExtractError> {
+    let wide = HSTRING::from(path);
+    let handle = unsafe {
+        CreateFileW(
+            &wide,
+            FILE_WRITE_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .map_err(|e| ExtractError::Io(e.to_string()))?
+    };
+    let modified_ft = system_to_filetime(modified);
+    let created_ft = created.map(system_to_filetime);
+    let result = unsafe { SetFileTime(handle, created_ft.as_ref().map(|t| t as *const FILETIME), None, Some(&modified_ft)) };
+    unsafe { let _ = CloseHandle(handle); }
+    result.map_err(|e| ExtractError::Io(e.to_string()))
+}
+
+/// Files first, then directories from the deepest up, so a child's write cannot
+/// leave the parent newer than its own archive entry.
+pub(crate) fn apply_stamps(stamps: &mut [TimeStamp]) -> Result<(), ExtractError> {
+    stamps.sort_by(|a, b| a.dir.cmp(&b.dir).then_with(|| b.depth.cmp(&a.depth)));
+    for stamp in stamps {
+        set_path_time(&stamp.path, stamp.modified, stamp.created)?;
+    }
+    Ok(())
+}
+
+fn unix_secs(secs: u64) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
 fn extract_tar(reader: impl Read, dest: &Path, limit: u64, cancel: &AtomicBool) -> Result<u64, ExtractError> {
     let mut archive = tar::Archive::new(reader);
     let entries = archive.entries().map_err(|e| ExtractError::Bad(e.to_string()))?;
     let mut written = 0u64;
+    let mut dirs = Vec::new();
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
             return Err(ExtractError::Cancelled);
@@ -97,8 +191,12 @@ fn extract_tar(reader: impl Read, dest: &Path, limit: u64, cancel: &AtomicBool) 
         let raw = entry.path().map_err(|e| ExtractError::Bad(e.to_string()))?;
         let raw = raw.to_string_lossy();
         let Some(rel) = sanitize(&raw) else { continue };
+        let modified = entry.header().mtime().ok().and_then(unix_secs);
         if kind.is_dir() || rel.ends_with('\\') {
-            let _ = place(dest, &rel)?;
+            let path = place(dest, &rel)?;
+            if let Some(modified) = modified {
+                dirs.push(time_stamp(path, modified, None, true, depth_under(dest, &joined(dest, &rel))));
+            }
             continue;
         }
         let declared = entry.header().size().unwrap_or(0);
@@ -106,7 +204,11 @@ fn extract_tar(reader: impl Read, dest: &Path, limit: u64, cancel: &AtomicBool) 
             return Err(ExtractError::TooLarge { bytes: written.saturating_add(declared), limit });
         }
         write_file(dest, &rel, &mut entry, &mut written, limit, cancel)?;
+        if let Some(modified) = modified {
+            set_path_time(&joined(dest, &rel), modified, None)?;
+        }
     }
+    apply_stamps(&mut dirs)?;
     Ok(written)
 }
 
@@ -124,6 +226,7 @@ fn extract_7z(src: &Path, dest: &Path, limit: u64, cancel: &AtomicBool) -> Resul
     }
     let limits = sevenz_rust2::ExtractLimits::new().max_total_size(limit).max_entries(200_000).max_memory_kb(512 * 1024);
     let file = File::open(src).map_err(|e| ExtractError::Io(e.to_string()))?;
+    let mut dirs = Vec::new();
     sevenz_rust2::decompress_with_extract_fn_and_limits(file, dest, limits, |entry, reader, path| {
         if cancel.load(Ordering::Relaxed) {
             return Err(sevenz_rust2::Error::Other("cancelled".into()));
@@ -135,10 +238,27 @@ fn extract_7z(src: &Path, dest: &Path, limit: u64, cancel: &AtomicBool) -> Resul
             return Ok(true);
         }
         let wrote = sevenz_rust2::default_entry_extract_fn(entry, reader, path)?;
+        if let Some(stamp) = stamp_7z(entry, path, dest) {
+            if stamp.dir {
+                dirs.push(stamp);
+            } else if let Err(e) = set_path_time(&stamp.path, stamp.modified, stamp.created) {
+                return Err(sevenz_rust2::Error::Other(e.to_string().into()));
+            }
+        }
         Ok(wrote)
     })
     .map_err(map_7z)?;
+    apply_stamps(&mut dirs)?;
     Ok(dir_bytes(dest))
+}
+
+fn stamp_7z(entry: &sevenz_rust2::ArchiveEntry, path: &Path, dest: &Path) -> Option<TimeStamp> {
+    if !entry.has_last_modified_date {
+        return None;
+    }
+    let modified = nt_to_system(u64::from(entry.last_modified_date))?;
+    let created = if entry.has_creation_date { nt_to_system(u64::from(entry.creation_date)) } else { None };
+    Some(time_stamp(path.to_path_buf(), modified, created, entry.is_directory(), depth_under(dest, path)))
 }
 
 fn dir_bytes(root: &Path) -> u64 {
@@ -188,6 +308,7 @@ pub(crate) fn extract(src: &Path, dest: &Path, limit: u64, cancel: &AtomicBool) 
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("maguro-arc-{}-{}", name, std::process::id()));
@@ -227,6 +348,74 @@ mod tests {
         assert!(!dest.join("dir").join("link.txt").exists());
         assert!(!dir.join("outside.txt").exists());
         assert!(!dest.join("outside.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn near(path: &Path, expect: SystemTime) {
+        let got = std::fs::metadata(path).unwrap().modified().unwrap();
+        let delta = got.duration_since(expect).or_else(|_| expect.duration_since(got)).unwrap();
+        assert!(delta.as_secs() <= 2, "{path:?} mtime off by {}s", delta.as_secs());
+    }
+
+    fn tar_with_times() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut dir = tar::Header::new_gnu();
+        dir.set_entry_type(tar::EntryType::Directory);
+        dir.set_path("nest").unwrap();
+        dir.set_size(0);
+        dir.set_mode(0o755);
+        dir.set_mtime(1_700_000_000);
+        dir.set_cksum();
+        builder.append(&dir, std::io::empty()).unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_path("nest/hello.txt").unwrap();
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_mtime(1_700_000_100);
+        header.set_cksum();
+        builder.append(&header, &b"hello"[..]).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn tar_restores_file_and_directory_mtimes() {
+        let dir = temp("times-tar");
+        let arch = dir.join("plain.tar");
+        std::fs::write(&arch, tar_with_times()).unwrap();
+        let dest = dir.join("out");
+        extract(&arch, &dest, 8 * 1024 * 1024, &AtomicBool::new(false)).unwrap();
+        let file_at = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_100);
+        let dir_at = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        near(&dest.join("nest").join("hello.txt"), file_at);
+        near(&dest.join("nest"), dir_at);
+        assert_eq!(std::fs::read(dest.join("nest").join("hello.txt")).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sevenz_restores_file_and_directory_times() {
+        let dir = temp("times-7z");
+        let src = dir.join("src");
+        let nest = src.join("nest");
+        std::fs::create_dir_all(&nest).unwrap();
+        let hello = nest.join("hello.txt");
+        std::fs::write(&hello, b"hello").unwrap();
+        let file_at = UNIX_EPOCH + std::time::Duration::from_secs(1_590_996_600);
+        let made = UNIX_EPOCH + std::time::Duration::from_secs(1_546_300_800);
+        let dir_at = UNIX_EPOCH + std::time::Duration::from_secs(1_579_089_600);
+        set_path_time(&hello, file_at, Some(made)).unwrap();
+        set_path_time(&nest, dir_at, Some(dir_at)).unwrap();
+        let arch = dir.join("pack.7z");
+        sevenz_rust2::compress_to_path(&src, &arch).unwrap();
+        let dest = dir.join("out");
+        extract(&arch, &dest, 8 * 1024 * 1024, &AtomicBool::new(false)).unwrap();
+        let out_file = dest.join("nest").join("hello.txt");
+        let out_dir = dest.join("nest");
+        near(&out_file, file_at);
+        near(&out_dir, dir_at);
+        let created = std::fs::metadata(&out_file).unwrap().created().unwrap();
+        let delta = created.duration_since(made).or_else(|_| made.duration_since(created)).unwrap();
+        assert!(delta.as_secs() <= 2, "creation off by {}s", delta.as_secs());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
