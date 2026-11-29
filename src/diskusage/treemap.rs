@@ -540,7 +540,7 @@ fn squarify_px(weights: &[u64], bounds: Px) -> Vec<Px> {
         }
         let last = (row_end..n).all(|k| areas[k] == 0);
         if w >= h {
-            let col_w = if last {
+            let col_w = if last || w <= 1 {
                 w
             } else {
                 let cw = (sum / (h as f64)).round() as i32;
@@ -550,7 +550,7 @@ fn squarify_px(weights: &[u64], bounds: Px) -> Vec<Px> {
             x += col_w;
             w -= col_w;
         } else {
-            let row_h = if last {
+            let row_h = if last || h <= 1 {
                 h
             } else {
                 let rh = (sum / (w as f64)).round() as i32;
@@ -830,6 +830,18 @@ mod tests {
                 assert!(overlap(rects[a], rects[b]) <= 0.5, "overlap {a}/{b}");
             }
         }
+    }
+
+    #[test]
+    fn squarify_px_survives_a_one_pixel_side() {
+        let tall = squarify_px(&[8, 4, 2, 1], Px { x: 0, y: 0, w: 1, h: 40 });
+        assert_eq!(tall.len(), 4);
+        assert!(tall.iter().all(|r| r.w <= 1 && r.x == 0));
+        let wide = squarify_px(&[8, 4, 2, 1], Px { x: 3, y: 5, w: 40, h: 1 });
+        assert_eq!(wide.len(), 4);
+        assert!(wide.iter().all(|r| r.h <= 1 && r.y == 5));
+        let tiny = squarify_px(&[3, 1], Px { x: 0, y: 0, w: 1, h: 1 });
+        assert_eq!(tiny.len(), 2);
     }
 
     #[test]
