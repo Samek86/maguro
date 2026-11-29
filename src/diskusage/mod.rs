@@ -6,6 +6,7 @@ mod drives;
 mod forest;
 mod kind;
 mod menu;
+mod tree;
 mod model;
 mod scan;
 mod treemap;
