@@ -208,10 +208,15 @@ fn commit(
         let mut g = live.write().unwrap_or_else(|e| e.into_inner());
         g.mark_unreadable(parent);
     }
+    // Short write-lock holds so the UI can try_read between chunks of a huge directory.
+    const COMMIT_CHUNK: usize = 512;
     let mut jobs = Vec::new();
-    {
+    for chunk in listed.items.chunks(COMMIT_CHUNK) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let mut g = live.write().unwrap_or_else(|e| e.into_inner());
-        for item in &listed.items {
+        for item in chunk {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }

@@ -158,6 +158,10 @@ struct Scan {
     started: Instant,
     done: AtomicBool,
     elapsed_ms: AtomicU64,
+    files: AtomicU64,
+    folders: AtomicU64,
+    bytes: AtomicU64,
+    partial: AtomicBool,
 }
 
 /// Committed analysis the map is showing. Staging scans live in `Ui.scan` until they finish.
@@ -207,6 +211,7 @@ struct Ui {
     listings: HashMap<String, Listing>,
     expanded_paths: HashSet<String>,
     selected_path: Option<String>,
+    live_snap: Option<model::LiveSnap>,
     opened_from_menu: Option<String>,
     reading: Arc<Mutex<String>>,
     space_cancel: Arc<AtomicBool>,
@@ -253,6 +258,7 @@ impl Ui {
             listings: HashMap::new(),
             expanded_paths: HashSet::new(),
             selected_path: None,
+            live_snap: None,
             opened_from_menu: None,
             reading: Arc::new(Mutex::new(String::new())),
             space_cancel: Arc::new(AtomicBool::new(false)),
@@ -406,7 +412,7 @@ fn display_path(u: &Ui) -> Option<String> {
     if root.is_empty() {
         return None;
     }
-    let g = live.read().unwrap_or_else(|e| e.into_inner());
+    let g = read_live(&live)?;
     Some(g.path_in(u.nav.view, &root))
 }
 
@@ -454,10 +460,7 @@ fn start_refresh(h: HWND) {
         let root = forest::refresh_root(&u.session.analyses, &selected).map(str::to_string);
         let snap = root.as_ref().and_then(|root| {
             let live = u.lives.get(root)?;
-            let g = match live.read() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
+            let g = read_live(live)?;
             Some(model::capture_restore(&g, &u.nav, u.selected, u.selected_folder, &u.expanded))
         });
         (u.pane, root, snap)
@@ -490,6 +493,10 @@ unsafe fn start_scan_with(hwnd: HWND, pane: usize, path: &str, restore: Option<m
         started: Instant::now(),
         done: AtomicBool::new(false),
         elapsed_ms: AtomicU64::new(0),
+        files: AtomicU64::new(0),
+        folders: AtomicU64::new(1),
+        bytes: AtomicU64::new(0),
+        partial: AtomicBool::new(false),
     });
     UI.with(|u| {
         u.borrow_mut().scan = Some(scan.clone());
@@ -506,6 +513,12 @@ unsafe fn start_scan_with(hwnd: HWND, pane: usize, path: &str, restore: Option<m
             if let Ok(mut g) = reading.lock() {
                 *g = dir.to_string_lossy().into_owned();
             }
+            if let Some(g) = model::try_read(&live) {
+                scan.files.store(g.root_files(), Ordering::Relaxed);
+                scan.folders.store(g.root_folders(), Ordering::Relaxed);
+                scan.bytes.store(g.root_size(), Ordering::Relaxed);
+                scan.partial.store(g.partial, Ordering::Relaxed);
+            }
         });
         let ms = started.elapsed().as_millis() as u64;
         scan.elapsed_ms.store(ms, Ordering::Relaxed);
@@ -517,6 +530,10 @@ unsafe fn start_scan_with(hwnd: HWND, pane: usize, path: &str, restore: Option<m
                 let g = e.into_inner();
                 (g.root_files(), g.root_folders(), g.root_size(), g.partial)
             });
+        scan.files.store(files, Ordering::Relaxed);
+        scan.folders.store(folders, Ordering::Relaxed);
+        scan.bytes.store(bytes, Ordering::Relaxed);
+        scan.partial.store(partial, Ordering::Relaxed);
         crate::crash::log(&scan::scan_log_line(
             &path_buf.display().to_string(),
             ms,
@@ -541,10 +558,7 @@ fn apply_pending_restore() {
         let mut u = u.borrow_mut();
         let Some(snap) = u.restore.take() else { return };
         let Some(live) = u.active.as_ref().map(|a| a.live.clone()) else { return };
-        let g = match live.read() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
+        let Some(g) = read_live(&live) else { return };
         let (nav, selected, folder, expanded) = model::apply_restore(&g, &snap);
         u.nav = nav;
         u.selected = selected;
@@ -569,7 +583,7 @@ fn bind_selected_path(u: &mut Ui) {
 fn live_path(u: &Ui, id: u32) -> Option<String> {
     let live = display_live(u)?;
     let root = display_root(u);
-    let g = live.read().unwrap_or_else(|e| e.into_inner());
+    let g = read_live(&live)?;
     Some(g.path_in(id, &root))
 }
 
@@ -665,7 +679,7 @@ fn focus_analyzed(u: &mut Ui, path: &str) {
             drop_map(u);
             u.ticket.fetch_add(1, Ordering::Relaxed);
         }
-        let g = live.read().unwrap_or_else(|e| e.into_inner());
+        let Some(g) = read_live(&live) else { return };
         if let Some(id) = node_id_for(u, &g, path) {
             drop(g);
             select_node(u, id);
@@ -716,9 +730,8 @@ fn on_scan_done(h: HWND, msg_gen: u64) {
                 if u.scan.as_ref().is_some_and(|s| s.gen == msg_gen) {
                     u.scan = None;
                 }
-                if matches!(finish, forest::Finish::Discarded) {
-                    u.session.cancel_notice = false;
-                }
+                // Keep cancel_notice after abandon: a stale WM_DISK_DONE is Discarded
+                // because gen was bumped, but the user still cancelled. begin_scan clears it.
                 u.cache = None;
                 false
             }
@@ -1118,6 +1131,7 @@ fn on_key(h: HWND, vk: u16) {
                 None
             }
             v if v == VK_RETURN.0 as u16 => u.selected,
+            // unanalyzed rows have no id; Enter is handled after this match.
             v if v == VK_BACK.0 as u16 => {
                 if !go_back(&mut u) {
                     let parent = parent_of(&u);
@@ -1136,12 +1150,23 @@ fn on_key(h: HWND, vk: u16) {
         } else {
             open_selected_file(h, id);
         }
+    } else if vk == VK_RETURN.0 as u16 {
+        let path = UI.with(|u| u.borrow().selected_path.clone());
+        if let Some(path) = path {
+            let analyzed = UI.with(|u| forest::is_analyzed(&u.borrow().session.analyses, &path));
+            if !analyzed {
+                after_tree_click(h, &path, false);
+                return;
+            }
+        }
     }
     ensure_cache(h);
     UI.with(|u| {
         let mut u = u.borrow_mut();
         if let Some(folder) = u.selected_folder {
             reveal_folder(&mut u, folder);
+        } else if let Some(path) = u.selected_path.clone() {
+            reveal_path(&mut u, &path);
         }
     });
     unsafe { let _ = InvalidateRect(Some(h), None, false); }
@@ -1157,6 +1182,10 @@ fn select_row(u: &mut Ui, index: usize) {
         u.selected = Some(id);
         u.selected_folder = Some(id);
         reveal_folder(u, id);
+    } else {
+        u.selected = None;
+        u.selected_folder = None;
+        reveal_path(u, &row.path);
     }
 }
 
@@ -1236,12 +1265,12 @@ fn reveal_folder(u: &mut Ui, folder: u32) {
 
 fn parent_of(u: &Ui) -> Option<u32> {
     let live = display_live(u)?;
-    let g = live.read().unwrap_or_else(|e| e.into_inner());
+    let g = read_live(&live)?;
     g.parent(u.nav.view)
 }
 
 fn node_is_dir(u: &Ui, id: u32) -> bool {
-    display_live(u).and_then(|s| s.read().ok().and_then(|g| g.get(id).map(|n| n.is_dir))).unwrap_or(false)
+    display_live(u).and_then(|s| read_live(&s).and_then(|g| g.get(id).map(|n| n.is_dir))).unwrap_or(false)
 }
 
 fn path_of(u: &Ui, id: u32) -> String {
@@ -1256,9 +1285,11 @@ fn node_menu(u: &Ui, id: u32) -> Option<(bool, String, String)> {
 }
 
 fn read_live(live: &RwLock<Live>) -> Option<std::sync::RwLockReadGuard<'_, Live>> {
-    // Block briefly if a scan commit holds the write lock. try_read left the window
-    // blank for the whole walk, because the UI skipped painting whenever a writer was active.
-    Some(live.read().unwrap_or_else(|e| e.into_inner()))
+    // Never block the UI thread on a scan commit. #489 reused one held guard to build
+    // the tree. MAG-22's first forest builder took a second read on the same lock while
+    // a writer was waiting, which deadlocked a write-preferring RwLock. Status and the
+    // last snapshot keep the window painting when try_read fails.
+    model::try_read(live)
 }
 
 fn select_node(u: &mut Ui, id: u32) {
@@ -1266,7 +1297,10 @@ fn select_node(u: &mut Ui, id: u32) {
         u.selected = Some(id);
         return;
     };
-    let g = scan.live.read().unwrap_or_else(|e| e.into_inner());
+    let Some(g) = read_live(&scan.live) else {
+        u.selected = Some(id);
+        return;
+    };
     let is_dir = g.get(id).is_some_and(|n| n.is_dir);
     let folder = if is_dir { id } else { g.parent(id).unwrap_or(u.nav.view) };
     u.selected = Some(id);
@@ -1827,7 +1861,7 @@ fn on_deleted(h: HWND, ok: bool) {
     let id = UI.with(|u| {
         let u = u.borrow();
         display_live(&u).and_then(|live| {
-            let g = live.read().unwrap_or_else(|e| e.into_inner());
+            let g = read_live(&live)?;
             node_id_for(&u, &g, &path)
         })
     });
@@ -1845,7 +1879,7 @@ fn on_deleted(h: HWND, ok: bool) {
     UI.with(|u| {
         let mut u = u.borrow_mut();
         let Some(live) = display_live(&u) else { return };
-        let mut g = live.write().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut g) = live.try_write() else { return };
         model::retreat_from_removed(&mut u.nav, &g, id);
         let parent = g.parent(id);
         let drop_sel = u.selected.is_some_and(|s| model::is_node_under(&g, s, id));
@@ -2011,25 +2045,47 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
     let hgt = rc.bottom - rc.top;
     let split_q = (u.split * 10_000.0).round() as i32;
     let live = display_live(u);
-    let guard = live.as_ref().and_then(|l| read_live(l));
-    if let Some(g) = guard.as_ref() {
-        if (u.nav.view as usize) >= g.len() || g.get(u.nav.view).is_none_or(|n| !n.is_dir) {
-            u.nav.view = 0;
+    // Snapshot and drop any guard before forest_tree_rows takes its own try_reads.
+    let snap = live.as_ref().and_then(|l| model::try_snap(l, u.live_snap.as_ref()));
+    if let Some(s) = snap.as_ref() {
+        u.live_snap = Some(s.clone());
+        if let Some(g) = live.as_ref().and_then(|l| read_live(l)) {
+            if (u.nav.view as usize) >= g.len() || g.get(u.nav.view).is_none_or(|n| !n.is_dir) {
+                u.nav.view = 0;
+            }
         }
     }
-    let rev = guard.as_ref().map(|g| g.rev()).unwrap_or(0);
+    let scanning = u.scan.as_ref().is_some_and(|s| !s.done.load(Ordering::Relaxed) && !s.cancel.load(Ordering::Relaxed));
+    let rev = snap.as_ref().map(|s| s.rev).unwrap_or(0);
     if u.cache.as_ref().is_some_and(|c| c.rev == rev && c.view == u.nav.view && c.w == w && c.h == hgt && c.expand_gen == u.expand_gen && c.split_q == split_q) {
+        return RenderAsk::None;
+    }
+    // During a walk, do not rebuild the forest or walk extension totals on every rev tick.
+    // Refresh counts from the snapshot so the status line can change without O(n) UI work.
+    if scanning && u.cache.as_ref().is_some_and(|c| c.view == u.nav.view && c.w == w && c.h == hgt && c.expand_gen == u.expand_gen && c.split_q == split_q) {
+        if let (Some(s), Some(c)) = (snap.as_ref(), u.cache.as_mut()) {
+            c.rev = s.rev;
+            c.files = s.files;
+            c.folders = s.folders;
+            c.bytes = s.bytes;
+            c.root_size = s.bytes;
+            c.partial = s.partial;
+        }
         return RenderAsk::None;
     }
     let prev = u.cache.as_ref().map(|c| (c.view, c.geom.map.right - c.geom.map.left, c.geom.map.bottom - c.geom.map.top, c.rev));
     let view = u.nav.view;
     let (rows, need) = forest_tree_rows(u);
-    let view_size = guard.as_ref().and_then(|g| g.get(view).map(|n| n.size)).unwrap_or(0);
-    let root_size = guard.as_ref().map(|g| g.root_size()).unwrap_or(0);
-    let exts = guard.as_ref().map(|g| g.extension_totals(view)).unwrap_or_default();
-    let files = guard.as_ref().map(|g| g.root_files()).unwrap_or(0);
-    let folders = guard.as_ref().map(|g| g.root_folders()).unwrap_or(0);
-    let partial = guard.as_ref().is_some_and(|g| g.partial);
+    let (exts, view_size, root_size, files, folders, partial) = if scanning {
+        let s = snap.as_ref();
+        (Vec::new(), s.map(|s| s.bytes).unwrap_or(0), s.map(|s| s.bytes).unwrap_or(0), s.map(|s| s.files).unwrap_or(0), s.map(|s| s.folders).unwrap_or(0), s.is_some_and(|s| s.partial))
+    } else if let Some(g) = live.as_ref().and_then(|l| read_live(l)) {
+        (g.extension_totals(view), g.get(view).map(|n| n.size).unwrap_or(0), g.root_size(), g.root_files(), g.root_folders(), g.partial)
+    } else if let Some(s) = snap.as_ref() {
+        (Vec::new(), s.bytes, s.bytes, s.files, s.folders, s.partial)
+    } else {
+        (Vec::new(), 0, 0, 0, 0, false)
+    };
     let geom = assemble_geom(h, rc, u.split, &exts, view_size);
     let map_w = geom.map.right - geom.map.left;
     let map_h = geom.map.bottom - geom.map.top;
@@ -2049,15 +2105,16 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
         split_q,
         geom,
     });
-    drop(guard);
     if !need.is_empty() {
-        // Listings are requested by ensure_cache after rebuild returns.
         u.pending_listings = need;
     }
     let view_changed = prev.map(|(v, ..)| v != view).unwrap_or(true);
     let size_changed = prev.map(|(_, mw, mh, _)| mw != map_w || mh != map_h).unwrap_or(true);
     let rev_changed = prev.map(|(.., r)| r != rev).unwrap_or(true);
-    if live.is_none() {
+    if live.is_none() && !scanning {
+        return RenderAsk::None;
+    }
+    if scanning {
         return RenderAsk::None;
     }
     if view_changed {
@@ -2083,17 +2140,8 @@ fn forest_tree_rows(u: &Ui) -> (Vec<TreeRow>, Vec<String>) {
             guards.push((root.clone(), g));
         }
     }
-    if let Some(scan) = u.scan.as_ref() {
-        if !scan.cancel.load(Ordering::Relaxed) {
-            if let Some(s) = u.session.scanning.as_ref() {
-                if !guards.iter().any(|(r, _)| r.eq_ignore_ascii_case(&s.root)) {
-                    if let Some(g) = read_live(&scan.live) {
-                        guards.push((s.root.clone(), g));
-                    }
-                }
-            }
-        }
-    }
+    // Committed analyses only. Taking scan.live here while rebuild held the same
+    // lock deadlocked the UI when a commit was waiting for write (write-preferring RwLock).
     let analyses: Vec<(&str, &Live)> = guards.iter().map(|(r, g)| (r.as_str(), &**g)).collect();
     tree::forest_rows(tree::ForestInput {
         drives: &u.drives,
@@ -2411,6 +2459,9 @@ fn node_path_size(u: &Ui, id: u32) -> Option<(String, u64)> {
 
 fn status_line(snap: &Snap, cache: &Cache) -> String {
     if snap.cancelling {
+        if snap.scan.is_none() {
+            return crate::tr(crate::Key::Cancelled).to_string();
+        }
         return crate::tr(crate::Key::DiskCanceling).to_string();
     }
     let (done, cancelled, elapsed) = snap
@@ -2425,7 +2476,7 @@ fn status_line(snap: &Snap, cache: &Cache) -> String {
     let (files, folders, bytes, partial) = if !done {
         snap.scan
             .as_ref()
-            .and_then(|s| read_live(&s.live).map(|g| (g.root_files(), g.root_folders(), g.root_size(), g.partial)))
+            .map(|s| (s.files.load(Ordering::Relaxed), s.folders.load(Ordering::Relaxed), s.bytes.load(Ordering::Relaxed), s.partial.load(Ordering::Relaxed)))
             .unwrap_or((cache.files, cache.folders, cache.bytes, cache.partial))
     } else {
         (cache.files, cache.folders, cache.bytes, cache.partial)
@@ -2922,8 +2973,12 @@ fn launch_full(h: HWND, ticket: u64) {
         if u.ticket.load(Ordering::Relaxed) != ticket {
             return None;
         }
-        let scan = u.scan.clone()?;
-        let map = u.cache.as_ref().map(|c| c.geom.map)?;
+        let live = display_live(&u);
+        let map = u.cache.as_ref().map(|c| c.geom.map);
+        let (Some(live), Some(map)) = (live, map) else {
+            u.rendering = false;
+            return None;
+        };
         let w = map.right - map.left;
         let hgt = map.bottom - map.top;
         if w < 1 || hgt < 1 {
@@ -2932,16 +2987,16 @@ fn launch_full(h: HWND, ticket: u64) {
         }
         u.last_submit = Instant::now();
         u.rendering = true;
-        Some((scan, u.nav.view, w, hgt, u.ticket.clone(), u.highlight.clone()))
+        Some((live, u.nav.view, w, hgt, u.ticket.clone(), u.highlight.clone()))
     });
-    let Some((scan, view, w, hgt, tickets, highlights)) = packed else { return };
+    let Some((live, view, w, hgt, tickets, highlights)) = packed else { return };
     let dark = crate::DARK_ON.load(Ordering::Relaxed);
     let ground = crate::pal().card;
     submit(Job::Full {
         ticket,
         tickets,
         hwnd: h.0 as isize,
-        live: scan.live.clone(),
+        live,
         view,
         w,
         h: hgt,

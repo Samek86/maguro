@@ -66,12 +66,19 @@ pub fn forest_rows(input: ForestInput<'_>) -> (Vec<ForestRow>, Vec<String>) {
     let mut rows = Vec::new();
     let mut need = Vec::new();
     let roots: Vec<String> = input.analyses.iter().map(|(r, _)| forest::canon_path(r)).collect();
-    for drive in input.drives {
+    let visible: Vec<&DriveSeed> = input
+        .drives
+        .iter()
+        .filter(|drive| drive_visible(drive, input.spaces.get(&forest::canon_path(&drive.path))))
+        .collect();
+    // All drives first, as top-level siblings, so an expanded C: cannot bury E:.
+    for drive in &visible {
         let path = forest::canon_path(&drive.path);
-        if !drive_visible(drive, input.spaces.get(&path)) {
-            continue;
-        }
-        push_path(&mut rows, &mut need, &input, &roots, &path, drive_name(drive, &path), 0, true);
+        push_path(&mut rows, &mut need, &input, &roots, &path, drive_name(drive, &path), 0, true, false, true);
+    }
+    for drive in &visible {
+        let path = forest::canon_path(&drive.path);
+        push_path(&mut rows, &mut need, &input, &roots, &path, drive_name(drive, &path), 0, true, true, false);
     }
     (rows, need)
 }
@@ -155,6 +162,8 @@ fn push_path(
     name: String,
     depth: u16,
     is_drive: bool,
+    children_only: bool,
+    row_only: bool,
 ) {
     let path = forest::canon_path(path);
     let covering = forest::covering_root(roots, &path).map(|s| s.to_string());
@@ -183,26 +192,30 @@ fn push_path(
     } else {
         (None, None)
     };
-    rows.push(ForestRow {
-        id,
-        analysis_root: covering.clone(),
-        depth,
-        name,
-        path: path.clone(),
-        size,
-        files,
-        folders,
-        partial,
-        has_sub,
-        expanded,
-        analyzed,
-        is_drive,
-        placeholder: false,
-        drive_used,
-        drive_total,
-        bar_whole,
-    });
-    if !expanded {
+    if !children_only {
+        rows.push(ForestRow {
+            id,
+            analysis_root: covering.clone(),
+            depth,
+            name,
+            path: path.clone(),
+            size,
+            files,
+            folders,
+            partial,
+            has_sub,
+            expanded,
+            analyzed,
+            is_drive,
+            placeholder: false,
+            drive_used,
+            drive_total,
+            bar_whole,
+        });
+        if row_only || !expanded {
+            return;
+        }
+    } else if !expanded {
         return;
     }
     if analyzed {
@@ -211,7 +224,7 @@ fn push_path(
                 for child in live.subfolders(id) {
                     let Some(node) = live.get(child) else { continue };
                     let child_path = join_path(&path, &node.name);
-                    push_path(rows, need, input, roots, &child_path, node.name.clone(), depth + 1, false);
+                    push_path(rows, need, input, roots, &child_path, node.name.clone(), depth + 1, false, false, false);
                 }
             }
         }
@@ -221,7 +234,7 @@ fn push_path(
         Some(Listing::Ready(names)) => {
             for name in names {
                 let child_path = join_path(&path, name);
-                push_path(rows, need, input, roots, &child_path, name.clone(), depth + 1, false);
+                push_path(rows, need, input, roots, &child_path, name.clone(), depth + 1, false, false, false);
             }
         }
         Some(Listing::Failed) => {}
@@ -355,6 +368,25 @@ mod tests {
         assert!(rows.iter().all(|r| !r.analyzed && r.is_drive && r.size == 0));
         assert_eq!(rows[0].drive_used, Some(60));
         assert_eq!(rows[0].drive_total, Some(100));
+    }
+
+    #[test]
+    fn expanded_drive_children_do_not_bury_other_drives() {
+        let drives = vec![
+            seed("C:\\", Some(b'C'), DriveKind::Fixed),
+            seed("E:\\", Some(b'E'), DriveKind::Fixed),
+        ];
+        let mut spaces = HashMap::new();
+        spaces.insert("C:\\".into(), SpaceInfo::from_query(100, 40, true, SpaceState::Ready));
+        spaces.insert("E:\\".into(), SpaceInfo::from_query(200, 50, true, SpaceState::Ready));
+        let mut listings = HashMap::new();
+        listings.insert("C:\\".into(), Listing::Ready(vec!["Windows".into(), "Users".into()]));
+        let mut expanded = HashSet::new();
+        expanded.insert("C:\\".into());
+        let input = ForestInput { drives: &drives, spaces: &spaces, listings: &listings, analyses: &[], expanded: &expanded };
+        let (rows, _) = forest_rows(input);
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["C:", "E:", "Windows", "Users"]);
     }
 
     #[test]
