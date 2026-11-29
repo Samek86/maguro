@@ -98,9 +98,39 @@ fn same_path(a: &str, b: &str) -> bool {
     a.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
 }
 
+#[derive(Clone)]
+struct Attempt {
+    pane: usize,
+    from: String,
+    archive: String,
+    inner: String,
+    gen: u64,
+}
+
+fn attempts() -> &'static Mutex<Option<Attempt>> {
+    static A: Mutex<Option<Attempt>> = Mutex::new(None);
+    &A
+}
+
+fn next_gen() -> u64 {
+    static G: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    G.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Set when the user cancels the password dialog. A late success must not navigate.
+fn drop_nav() -> &'static AtomicBool {
+    static D: AtomicBool = AtomicBool::new(false);
+    &D
+}
+
 fn spawn_extract(pane: usize, archive: &str, inner: &str) {
     let from = crate::app(|a| a.s.paths.get(pane).cloned().unwrap_or_default());
-    let hwnd = crate::app(|a| a.main.0 as isize);
+    begin_attempt(pane, from, archive.to_string(), inner.to_string(), None);
+}
+
+fn begin_attempt(pane: usize, from: String, archive: String, inner: String, mut password: Option<String>) {
+    drop_nav().store(false, Ordering::Relaxed);
+    let gen = next_gen();
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut live = lock_live();
@@ -109,22 +139,25 @@ fn spawn_extract(pane: usize, archive: &str, inner: &str) {
         }
         *live = Some(Live { pane, from: from.clone(), cancel: cancel.clone() });
     }
+    *attempts().lock().unwrap_or_else(|e| e.into_inner()) = Some(Attempt { pane, from: from.clone(), archive: archive.clone(), inner: inner.clone(), gen });
+    let hwnd = crate::app(|a| a.main.0 as isize);
     post(hwnd, UiMsg::Progress(crate::tr(crate::Key::OpeningArchive).to_string()));
-    let archive = archive.to_string();
-    let inner = inner.to_string();
     std::thread::spawn(move || {
-        let outcome = cache::open_into_cache(Path::new(&archive), &cancel, cache::MAX_EXTRACT_BYTES);
+        let had_password = password.is_some();
+        let outcome = cache::open_into_cache(Path::new(&archive), &cancel, cache::MAX_EXTRACT_BYTES, password.as_deref());
+        wipe_secret(&mut password);
         let msg = match outcome {
             Ok(hit) => {
                 let dest = cache::join_inner(&hit.files, &inner);
                 if dest.is_dir() {
-                    UiMsg::Done { pane, from, dest: dest.display().to_string() }
+                    UiMsg::Done { pane, from, dest: dest.display().to_string(), gen }
                 } else {
                     UiMsg::Fail(crate::tf(crate::Key::ArchiveOpenFailed, &[("detail", crate::tr(crate::Key::CanTOpenThisFolder))]))
                 }
             }
             Err(ExtractError::Cancelled) => UiMsg::Quiet,
-            Err(ExtractError::Encrypted) => UiMsg::Fail(crate::tr(crate::Key::ArchiveEncrypted).to_string()),
+            Err(ExtractError::NeedPassword) => UiMsg::AskPassword { pane, from, archive, wrong: had_password, gen },
+            Err(ExtractError::WrongPassword) => UiMsg::AskPassword { pane, from, archive, wrong: true, gen },
             Err(ExtractError::TooLarge { limit, .. }) => UiMsg::Fail(crate::tf(crate::Key::ArchiveTooLarge, &[("limit", &human_bytes(limit))])),
             Err(e) => UiMsg::Fail(crate::tf(crate::Key::ArchiveOpenFailed, &[("detail", &trim_detail(&e.to_string()))])),
         };
@@ -136,6 +169,40 @@ fn spawn_extract(pane: usize, archive: &str, inner: &str) {
         }
         post(hwnd, msg);
     });
+}
+
+/// The password dialog's OK. The text is moved onto the extract thread and wiped there.
+pub(crate) fn password_submitted(text: String) {
+    let job = attempts().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(job) = job else {
+        let mut held = Some(text);
+        wipe_secret(&mut held);
+        return;
+    };
+    let password = if text.is_empty() { None } else { Some(text) };
+    begin_attempt(job.pane, job.from, job.archive, job.inner, password);
+}
+
+/// The password dialog's Cancel. The pane stays where it was.
+pub(crate) fn password_cancelled() {
+    drop_nav().store(true, Ordering::Relaxed);
+    if let Some(old) = lock_live().take() {
+        old.cancel.store(true, Ordering::Relaxed);
+    }
+    clear_opening();
+}
+
+fn wipe_secret(slot: &mut Option<String>) {
+    if let Some(text) = slot.take() {
+        let mut bytes = text.into_bytes();
+        for b in &mut bytes {
+            *b = 0;
+        }
+    }
+}
+
+fn file_name_of(path: &str) -> String {
+    path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(path).to_string()
 }
 
 fn human_bytes(n: u64) -> String {
@@ -162,7 +229,8 @@ fn trim_detail(s: &str) -> String {
 
 enum UiMsg {
     Progress(String),
-    Done { pane: usize, from: String, dest: String },
+    Done { pane: usize, from: String, dest: String, gen: u64 },
+    AskPassword { pane: usize, from: String, archive: String, wrong: bool, gen: u64 },
     Fail(String),
     Quiet,
     Mounted { pane: usize, letter: char },
@@ -210,6 +278,9 @@ pub(crate) unsafe fn on_ui() {
             UiMsg::Progress(text) => note(&text, 30),
             UiMsg::Quiet => {}
             UiMsg::Fail(text) => {
+                if crate::password_dialog_open() {
+                    crate::password_dialog_close();
+                }
                 clear_opening();
                 let owner = crate::app(|a| a.main);
                 let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
@@ -219,10 +290,43 @@ pub(crate) unsafe fn on_ui() {
                     windows::Win32::UI::WindowsAndMessaging::MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
                 );
             }
-            UiMsg::Done { pane, from, dest } => {
+            UiMsg::AskPassword { pane, from, archive, wrong, gen } => {
+                let current = attempts().lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.gen);
+                if current != Some(gen) || drop_nav().load(Ordering::Relaxed) {
+                    continue;
+                }
                 let still = crate::app(|a| a.s.paths.get(pane).is_some_and(|p| same_path(p, &from)));
                 if !still {
                     continue;
+                }
+                if crate::password_dialog_open() {
+                    crate::password_dialog_wrong();
+                    continue;
+                }
+                let owner = crate::app(|a| a.main);
+                if !crate::ask_archive_password(owner, &file_name_of(&archive), wrong) {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                        Some(owner),
+                        &windows::core::HSTRING::from(crate::tr(crate::Key::ArchiveEncrypted)),
+                        windows::core::w!("Maguro"),
+                        windows::Win32::UI::WindowsAndMessaging::MB_OK | windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
+                    );
+                }
+            }
+            UiMsg::Done { pane, from, dest, gen } => {
+                if drop_nav().load(Ordering::Relaxed) {
+                    continue;
+                }
+                let current = attempts().lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.gen);
+                if current.is_some() && current != Some(gen) {
+                    continue;
+                }
+                let still = crate::app(|a| a.s.paths.get(pane).is_some_and(|p| same_path(p, &from)));
+                if !still {
+                    continue;
+                }
+                if crate::password_dialog_open() {
+                    crate::password_dialog_close();
                 }
                 clear_opening();
                 let _ = crate::navigate(pane, &dest);

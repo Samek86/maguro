@@ -34,7 +34,10 @@ use super::names::sanitize;
 pub(crate) enum ExtractError {
     Io(String),
     Bad(String),
-    Encrypted,
+    /// The archive needs a password and none was given.
+    NeedPassword,
+    /// A password was given and the archive did not open.
+    WrongPassword,
     TooLarge { bytes: u64, limit: u64 },
     Cancelled,
 }
@@ -43,7 +46,8 @@ impl std::fmt::Display for ExtractError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExtractError::Io(s) | ExtractError::Bad(s) => write!(f, "{s}"),
-            ExtractError::Encrypted => write!(f, "encrypted"),
+            ExtractError::NeedPassword => write!(f, "need password"),
+            ExtractError::WrongPassword => write!(f, "wrong password"),
             ExtractError::TooLarge { bytes, limit } => write!(f, "size {bytes} exceeds {limit}"),
             ExtractError::Cancelled => write!(f, "cancelled"),
         }
@@ -212,22 +216,31 @@ fn extract_tar(reader: impl Read, dest: &Path, limit: u64, cancel: &AtomicBool) 
     Ok(written)
 }
 
-fn map_7z(err: sevenz_rust2::Error) -> ExtractError {
+fn map_7z(err: sevenz_rust2::Error, had_password: bool) -> ExtractError {
     match err {
-        sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => ExtractError::Encrypted,
+        sevenz_rust2::Error::PasswordRequired => {
+            if had_password { ExtractError::WrongPassword } else { ExtractError::NeedPassword }
+        }
+        sevenz_rust2::Error::MaybeBadPassword(_) => ExtractError::WrongPassword,
+        sevenz_rust2::Error::ChecksumVerificationFailed if had_password => ExtractError::WrongPassword,
         sevenz_rust2::Error::TotalSizeLimitExceeded { max, actual } => ExtractError::TooLarge { bytes: actual, limit: max },
         other => ExtractError::Bad(other.to_string()),
     }
 }
 
-fn extract_7z(src: &Path, dest: &Path, limit: u64, cancel: &AtomicBool) -> Result<u64, ExtractError> {
+fn extract_7z(src: &Path, dest: &Path, limit: u64, cancel: &AtomicBool, password: Option<&str>) -> Result<u64, ExtractError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(ExtractError::Cancelled);
     }
+    let had_password = password.is_some_and(|p| !p.is_empty());
+    let pwd = match password {
+        Some(p) if !p.is_empty() => sevenz_rust2::Password::from(p),
+        _ => sevenz_rust2::Password::empty(),
+    };
     let limits = sevenz_rust2::ExtractLimits::new().max_total_size(limit).max_entries(200_000).max_memory_kb(512 * 1024);
     let file = File::open(src).map_err(|e| ExtractError::Io(e.to_string()))?;
     let mut dirs = Vec::new();
-    sevenz_rust2::decompress_with_extract_fn_and_limits(file, dest, limits, |entry, reader, path| {
+    sevenz_rust2::decompress_with_extract_fn_password_and_limits(file, dest, pwd, limits, |entry, reader, path| {
         if cancel.load(Ordering::Relaxed) {
             return Err(sevenz_rust2::Error::Other("cancelled".into()));
         }
@@ -247,7 +260,7 @@ fn extract_7z(src: &Path, dest: &Path, limit: u64, cancel: &AtomicBool) -> Resul
         }
         Ok(wrote)
     })
-    .map_err(map_7z)?;
+    .map_err(|e| map_7z(e, had_password))?;
     apply_stamps(&mut dirs)?;
     Ok(dir_bytes(dest))
 }
@@ -279,12 +292,18 @@ fn dir_bytes(root: &Path) -> u64 {
 }
 
 pub(crate) fn extract(src: &Path, dest: &Path, limit: u64, cancel: &AtomicBool) -> Result<u64, ExtractError> {
+    extract_with_password(src, dest, limit, cancel, None)
+}
+
+/// `password` is used only for an encrypted 7z. It is not written anywhere.
+/// Other archive kinds ignore it. `None` and `""` both mean no password.
+pub(crate) fn extract_with_password(src: &Path, dest: &Path, limit: u64, cancel: &AtomicBool, password: Option<&str>) -> Result<u64, ExtractError> {
     let name = src.to_string_lossy();
     let kind = browse_kind(&name).ok_or_else(|| ExtractError::Bad("unsupported archive".into()))?;
     std::fs::create_dir_all(dest).map_err(|e| ExtractError::Io(e.to_string()))?;
     match kind {
         BrowseKind::Iso => iso::extract_file(src, dest, limit, cancel),
-        BrowseKind::SevenZ => extract_7z(src, dest, limit, cancel),
+        BrowseKind::SevenZ => extract_7z(src, dest, limit, cancel, password),
         BrowseKind::Tar => {
             let file = File::open(src).map_err(|e| ExtractError::Io(e.to_string()))?;
             extract_tar(file, dest, limit, cancel)
@@ -463,8 +482,10 @@ mod tests {
         assert!(n >= 5);
         assert_eq!(std::fs::read(dest.join("dir").join("hello.txt")).unwrap(), b"hello");
         assert!(!dest.join("dir").join("hello.txt").metadata().unwrap().permissions().readonly());
-        let err = map_7z(sevenz_rust2::Error::PasswordRequired);
-        assert!(matches!(err, ExtractError::Encrypted));
+        let err = map_7z(sevenz_rust2::Error::PasswordRequired, false);
+        assert!(matches!(err, ExtractError::NeedPassword));
+        let err = map_7z(sevenz_rust2::Error::MaybeBadPassword(std::io::Error::other("x")), true);
+        assert!(matches!(err, ExtractError::WrongPassword));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -475,6 +496,26 @@ mod tests {
         std::fs::write(&arch, tar_bytes()).unwrap();
         let err = extract(&arch, &dir.join("out"), 2, &AtomicBool::new(false)).unwrap_err();
         assert!(matches!(err, ExtractError::TooLarge { .. }), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_sevenz_needs_the_right_password() {
+        let dir = temp("crypt");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("hello.txt"), b"secret-body").unwrap();
+        let arch = dir.join("pack.7z");
+        sevenz_rust2::compress_to_path_encrypted(&src, &arch, sevenz_rust2::Password::from("correct")).unwrap();
+        let dest = dir.join("out");
+        let missing = extract(&arch, &dest, 8 * 1024 * 1024, &AtomicBool::new(false)).unwrap_err();
+        assert!(matches!(missing, ExtractError::NeedPassword), "{missing}");
+        let wrong = extract_with_password(&arch, &dir.join("bad"), 8 * 1024 * 1024, &AtomicBool::new(false), Some("nope")).unwrap_err();
+        assert!(matches!(wrong, ExtractError::WrongPassword), "{wrong}");
+        assert!(!format!("{wrong}").contains("nope") && !format!("{missing}").contains("correct"));
+        let n = extract_with_password(&arch, &dest, 8 * 1024 * 1024, &AtomicBool::new(false), Some("correct")).unwrap();
+        assert!(n >= 11, "{n}");
+        assert_eq!(std::fs::read(dest.join("hello.txt")).unwrap(), b"secret-body");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

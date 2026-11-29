@@ -989,11 +989,14 @@ pub(crate) enum Key {
     MountFailed,
     MountNeedsAdmin,
     UnmountFailed,
+    ArchivePasswordTitle,
+    ArchivePasswordPrompt,
+    ArchivePasswordWrong,
 }
 
-pub(crate) const KEY_COUNT: usize = 982;
+pub(crate) const KEY_COUNT: usize = 985;
 
-const _: () = assert!((Key::UnmountFailed as usize) + 1 == KEY_COUNT);
+const _: () = assert!((Key::ArchivePasswordWrong as usize) + 1 == KEY_COUNT);
 
 pub(crate) const EN: [&str; KEY_COUNT] = [
     "About",
@@ -1978,6 +1981,9 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "Could not mount this disk image.\n{detail}",
     "Mounting this disk image needs administrator permission.",
     "Could not unmount this disk image.\n{detail}",
+    "Password required",
+    "Enter the password for {name}",
+    "Wrong password. Try again.",
 ];
 
 pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
@@ -2963,4 +2969,7 @@ pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
     "mount_failed",
     "mount_needs_admin",
     "unmount_failed",
+    "archive_password_title",
+    "archive_password_prompt",
+    "archive_password_wrong",
 ];

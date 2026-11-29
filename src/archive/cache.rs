@@ -475,7 +475,8 @@ pub(crate) fn shutdown(paths: &[String]) {
     maintain(&root, &pinned, true);
 }
 
-pub(crate) fn open_into_cache(archive: &Path, cancel: &AtomicBool, limit: u64) -> Result<CacheHit, ExtractError> {
+/// `password` is held only for this call. It is not written into `meta.json`.
+pub(crate) fn open_into_cache(archive: &Path, cancel: &AtomicBool, limit: u64, password: Option<&str>) -> Result<CacheHit, ExtractError> {
     let root = cache_root();
     std::fs::create_dir_all(&root).map_err(|e| ExtractError::Io(e.to_string()))?;
     let (size, mtime) = stamp(archive).ok_or_else(|| ExtractError::Io("archive is not a file".into()))?;
@@ -491,7 +492,7 @@ pub(crate) fn open_into_cache(archive: &Path, cancel: &AtomicBool, limit: u64) -
     let _ = std::fs::remove_dir_all(&partial);
     let partial_files = partial.join("files");
     std::fs::create_dir_all(&partial_files).map_err(|e| ExtractError::Io(e.to_string()))?;
-    let extracted = extract::extract(archive, &partial_files, limit, cancel);
+    let extracted = extract::extract_with_password(archive, &partial_files, limit, cancel, password);
     if let Err(e) = extracted {
         let _ = std::fs::remove_dir_all(&partial);
         return Err(e);
