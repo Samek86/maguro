@@ -46,12 +46,15 @@ mod tests {
         assert_eq!(crate::tr(Key::DiskUsageTitle), "Disk usage — {path}");
         assert_eq!(crate::tr(Key::DiskOpenInPane), "Open in pane");
         assert_eq!(crate::tr(Key::DiskSmallFiles), "Small files");
+        assert_eq!(crate::tr(Key::DiskRendering), "Rendering");
         assert_eq!(crate::tr(Key::DiskUseMft), "Use the NTFS MFT when running as administrator");
         crate::UI.store(1, Ordering::Relaxed);
         assert_eq!(crate::tr(Key::DiskSmallFiles), "작은 파일");
+        assert_eq!(crate::tr(Key::DiskRendering), "그리는 중");
         assert_eq!(crate::tr(Key::DiskUseMft), "관리자일 때 NTFS MFT로 검사");
         crate::UI.store(2, Ordering::Relaxed);
         assert_eq!(crate::tr(Key::DiskSmallFiles), "小さいファイル");
+        assert_eq!(crate::tr(Key::DiskRendering), "描画中");
         assert_eq!(crate::tr(Key::DiskUseMft), "管理者のとき NTFS MFT で検査");
         crate::UI.store(prev, Ordering::Relaxed);
     }

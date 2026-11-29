@@ -6,11 +6,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::kind::{self, Group};
-use super::treemap;
+use super::treemap::{MosaicSrc, NodeInfo};
 
 /// Extensions remembered on each directory. Past this, the smallest slot is dropped.
-/// A view with fewer distinct extensions stays exact.
-const EXT_KEEP: usize = 24;
+/// A view with fewer distinct extensions stays exact. 64 keeps the dominant extension
+/// of a skipped folder accurate enough to colour a sub-pixel remainder.
+const EXT_KEEP: usize = 64;
 
 /// A finished node. Used by tests and by the MFT assembler. The live scan keeps [`Live`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +36,8 @@ pub(crate) struct LNode {
     pub group: Group,
     pub partial: bool,
     pub children: Vec<u32>,
+    /// File extension id. Directories use `u32::MAX`.
+    ext: u32,
     parent: u32,
 }
 
@@ -62,13 +65,14 @@ impl Live {
                 group: Group::Folder,
                 partial: false,
                 children: Vec::new(),
+                ext: u32::MAX,
                 parent: u32::MAX,
             }],
             rev: 1,
             partial: false,
             errors: 0,
-            ext_names: Vec::new(),
-            ext_ids: HashMap::new(),
+            ext_names: vec![String::new()],
+            ext_ids: HashMap::from([(String::new(), 0)]),
             ext_slots: HashMap::new(),
         }
     }
@@ -104,7 +108,7 @@ impl Live {
 
     /// A directory that will be scanned. Its size starts at 0 and grows as children arrive.
     pub(crate) fn add_dir(&mut self, parent: u32, name: &str) -> u32 {
-        let id = self.push(parent, name, true, 0, Group::Folder, 0, 1);
+        let id = self.push(parent, name, true, 0, Group::Folder, 0, 1, u32::MAX);
         self.bubble(parent, 0, 0, 1);
         self.rev += 1;
         id
@@ -112,7 +116,7 @@ impl Live {
 
     /// A directory that must not be entered (reparse point or cloud placeholder).
     pub(crate) fn add_leaf_dir(&mut self, parent: u32, name: &str, size: u64) -> u32 {
-        let id = self.push(parent, name, true, size, Group::Folder, 0, 1);
+        let id = self.push(parent, name, true, size, Group::Folder, 0, 1, u32::MAX);
         self.bubble(parent, size, 0, 1);
         self.rev += 1;
         id
@@ -120,10 +124,10 @@ impl Live {
 
     pub(crate) fn add_file(&mut self, parent: u32, name: &str, size: u64) -> u32 {
         let group = kind::classify(name, false);
-        let id = self.push(parent, name, false, size, group, 0, 0);
+        let ext = self.intern_ext(&file_extension(name));
+        let id = self.push(parent, name, false, size, group, 0, 0, ext);
         self.bubble(parent, size, 1, 0);
         if size > 0 {
-            let ext = self.intern_ext(&file_extension(name));
             self.add_ext_ancestors(parent, ext, size);
         }
         self.rev += 1;
@@ -145,36 +149,23 @@ impl Live {
         self.rev += 1;
     }
 
-    /// Largest `limit` children, and the size of everyone left out.
-    /// The layout uses this so a directory with a huge child list is not fully sorted.
-    pub(crate) fn child_batch(&self, idx: u32, limit: usize) -> (Vec<treemap::ChildIn>, u64) {
-        let Some(node) = self.nodes.get(idx as usize) else {
-            return (Vec::new(), 0);
-        };
-        let ids = &node.children;
-        if limit == 0 {
-            let rest = ids.iter().map(|&id| self.nodes.get(id as usize).map(|n| n.size).unwrap_or(0)).sum();
-            return (Vec::new(), rest);
+    /// Extension names in id order. Index 0 is the empty extension.
+    pub(crate) fn ext_names(&self) -> &[String] {
+        &self.ext_names
+    }
+
+    pub(crate) fn file_ext(&self, idx: u32) -> u32 {
+        self.nodes.get(idx as usize).map(|n| n.ext).unwrap_or(0)
+    }
+
+    /// Type group of an extension id, for a remainder cell.
+    pub(crate) fn group_of_ext(&self, ext: u32) -> Group {
+        let name = self.ext_names.get(ext as usize).map(|s| s.as_str()).unwrap_or("");
+        if name.is_empty() {
+            Group::Other
+        } else {
+            kind::classify(&format!("f.{name}"), false)
         }
-        if ids.len() <= limit {
-            let mut items: Vec<treemap::ChildIn> = ids.iter().map(|&id| self.child_in(id)).collect();
-            items.sort_by(|a, b| b.size.cmp(&a.size).then(a.id.cmp(&b.id)));
-            return (items, 0);
-        }
-        let mut order = ids.clone();
-        order.select_nth_unstable_by(limit, |&a, &b| {
-            let sa = self.nodes.get(a as usize).map(|n| n.size).unwrap_or(0);
-            let sb = self.nodes.get(b as usize).map(|n| n.size).unwrap_or(0);
-            sb.cmp(&sa).then(a.cmp(&b))
-        });
-        let rest = order[limit..].iter().map(|&id| self.nodes.get(id as usize).map(|n| n.size).unwrap_or(0)).sum();
-        order.truncate(limit);
-        order.sort_by(|&a, &b| {
-            let sa = self.nodes.get(a as usize).map(|n| n.size).unwrap_or(0);
-            let sb = self.nodes.get(b as usize).map(|n| n.size).unwrap_or(0);
-            sb.cmp(&sa).then(a.cmp(&b))
-        });
-        (order.into_iter().map(|id| self.child_in(id)).collect(), rest)
     }
 
     /// Subfolders only, largest first. The left tree lists these, never files.
@@ -273,13 +264,6 @@ impl Live {
         current_path(root, &names)
     }
 
-    fn child_in(&self, id: u32) -> treemap::ChildIn {
-        let Some(n) = self.nodes.get(id as usize) else {
-            return treemap::ChildIn { id, size: 0, is_dir: false, files: 0 };
-        };
-        treemap::ChildIn { id, size: n.size, is_dir: n.is_dir, files: n.files }
-    }
-
     fn intern_ext(&mut self, ext: &str) -> u32 {
         if let Some(&id) = self.ext_ids.get(ext) {
             return id;
@@ -318,7 +302,7 @@ impl Live {
         }
     }
 
-    fn push(&mut self, parent: u32, name: &str, is_dir: bool, size: u64, group: Group, files: u64, folders: u64) -> u32 {
+    fn push(&mut self, parent: u32, name: &str, is_dir: bool, size: u64, group: Group, files: u64, folders: u64, ext: u32) -> u32 {
         let id = self.nodes.len() as u32;
         self.nodes.push(LNode {
             name: name.to_string(),
@@ -329,6 +313,7 @@ impl Live {
             group,
             partial: false,
             children: Vec::new(),
+            ext,
             parent,
         });
         if let Some(p) = self.nodes.get_mut(parent as usize) {
@@ -350,6 +335,33 @@ impl Live {
                 return;
             }
             idx = node.parent;
+        }
+    }
+}
+
+impl MosaicSrc for Live {
+    fn info(&self, id: u32) -> NodeInfo {
+        let Some(n) = self.nodes.get(id as usize) else {
+            return NodeInfo { size: 0, is_dir: false, ext: 0, group: Group::Other as u8, nchild: 0 };
+        };
+        NodeInfo {
+            size: n.size,
+            is_dir: n.is_dir,
+            ext: n.ext,
+            group: n.group as u8,
+            nchild: n.children.len() as u32,
+        }
+    }
+
+    fn child_at(&self, id: u32, index: u32) -> u32 {
+        self.nodes.get(id as usize).and_then(|n| n.children.get(index as usize).copied()).unwrap_or(0)
+    }
+
+    fn ext_hist(&self, id: u32) -> &[(u32, u64)] {
+        if let Some(slots) = self.ext_slots.get(&id) {
+            slots.as_slice()
+        } else {
+            &[]
         }
     }
 }
@@ -612,6 +624,7 @@ mod tests {
         assert!(root.iter().any(|(e, n)| e == "txt" && *n == 10));
         assert!(root.iter().any(|(e, n)| e.is_empty() && *n == 7));
         assert_eq!(live.extension_totals(sub), vec![("rs".into(), 35)]);
+        assert_eq!(live.file_ext(live.sorted_children(sub)[0]), live.ext_names().iter().position(|n| n == "rs").unwrap() as u32);
     }
 
     #[test]

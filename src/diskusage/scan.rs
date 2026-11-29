@@ -20,7 +20,7 @@ use std::ffi::c_void;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Storage::FileSystem::{
@@ -97,10 +97,10 @@ pub(crate) fn walk(root: &Path, cancel: &AtomicBool) -> Outcome {
 
 pub(crate) fn walk_with(root: &Path, cancel: &AtomicBool, allow_mft: bool, workers: usize, on_dir: &(dyn Fn(&Path) + Sync)) -> Outcome {
     let started = Instant::now();
-    let live = Mutex::new(Live::new(&leaf(root)));
+    let live = RwLock::new(Live::new(&leaf(root)));
     let used_mft = AtomicBool::new(false);
     fill(&live, root, cancel, allow_mft, workers.max(1), on_dir, &used_mft);
-    let g = live.lock().unwrap_or_else(|e| e.into_inner());
+    let g = live.read().unwrap_or_else(|e| e.into_inner());
     Outcome {
         files: g.root_files(),
         folders: g.root_folders(),
@@ -115,14 +115,14 @@ pub(crate) fn walk_with(root: &Path, cancel: &AtomicBool, allow_mft: bool, worke
 }
 
 /// Fill `live` for the window. `allow_mft` tries the elevated NTFS reader first.
-pub(crate) fn fill(live: &Mutex<Live>, root: &Path, cancel: &AtomicBool, allow_mft: bool, workers: usize, on_dir: &(dyn Fn(&Path) + Sync), used_mft: &AtomicBool) {
+pub(crate) fn fill(live: &RwLock<Live>, root: &Path, cancel: &AtomicBool, allow_mft: bool, workers: usize, on_dir: &(dyn Fn(&Path) + Sync), used_mft: &AtomicBool) {
     if cancel.load(Ordering::Relaxed) {
         return;
     }
     if allow_mft {
         match super::mft::try_scan(root, cancel) {
             super::mft::MftScan::Done(tree) => {
-                let mut g = live.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = live.write().unwrap_or_else(|e| e.into_inner());
                 *g = tree;
                 used_mft.store(true, Ordering::Relaxed);
                 return;
@@ -154,7 +154,7 @@ struct Queue {
 fn worker(
     queue: &Mutex<Queue>,
     cv: &Condvar,
-    live: &Mutex<Live>,
+    live: &RwLock<Live>,
     root: &Path,
     cancel: &AtomicBool,
     on_dir: &(dyn Fn(&Path) + Sync),
@@ -215,7 +215,7 @@ struct Item {
 }
 
 fn commit(
-    live: &Mutex<Live>,
+    live: &RwLock<Live>,
     queue: &Mutex<Queue>,
     root: &Path,
     cancel: &AtomicBool,
@@ -225,12 +225,12 @@ fn commit(
     seen: &Mutex<HashSet<(u32, u64)>>,
 ) {
     if listed.error {
-        let mut g = live.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = live.write().unwrap_or_else(|e| e.into_inner());
         g.mark_unreadable(parent);
     }
     let mut jobs = Vec::new();
     {
-        let mut g = live.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = live.write().unwrap_or_else(|e| e.into_inner());
         for item in &listed.items {
             if cancel.load(Ordering::Relaxed) {
                 break;
