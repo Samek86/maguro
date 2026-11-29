@@ -2151,6 +2151,7 @@ const COPY_PATH_CMD: usize = 233;
 const EXPLORER_CMD: usize = 234;
 const CLOSE_PANE_CMD: usize = 235;
 const ZOOM_CMD: usize = 236;
+const DISK_CMD: usize = 237;
 
 pub(crate) unsafe fn tint_menu(h: HWND, i: usize, at: POINT) {
     let (cur, cols, rows_here, panes, path_ready, zoomed) = app(|a| {
@@ -2212,6 +2213,8 @@ pub(crate) unsafe fn tint_menu(h: HWND, i: usize, at: POINT) {
     item(NEW_TAB_CMD, &new_tab, i < panes);
     item(COPY_PATH_CMD, tr(crate::Key::CopyCurrentPath), path_ready);
     item(EXPLORER_CMD, tr(crate::Key::OpenInExplorer), path_ready);
+    let disk_path = app(|a| a.s.paths.get(i).cloned().unwrap_or_default());
+    item(DISK_CMD, tr(crate::Key::DiskUsage), crate::diskusage::menu_scan(&disk_path));
     _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     item(CLOSE_PANE_CMD, tr(crate::Key::ClosePane), can_close);
     let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, None, h, None).0 as usize;
@@ -2245,6 +2248,7 @@ pub(crate) unsafe fn tint_menu(h: HWND, i: usize, at: POINT) {
         }
         COPY_PATH_CMD => copy_pane_path(i),
         EXPLORER_CMD => open_pane_in_explorer(i),
+        DISK_CMD => crate::diskusage::open_pane(h, i),
         CLOSE_PANE_CMD => header_close(i),
         _ => {}
     }

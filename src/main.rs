@@ -32,6 +32,7 @@ mod winpath;
 mod remote;
 mod watch;
 mod archive;
+mod diskusage;
 
 use imports::*;
 
