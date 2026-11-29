@@ -1142,8 +1142,6 @@ mod tests {
     }
 
     #[test]
-
-    #[test]
     fn bounds_of_prefers_the_folder_frame() {
         let cells = vec![
             Cell { x: 0, y: 0, w: 40, h: 30, node: 1, ext: 0, size: 10, depth: 0, kind: KIND_FRAME, group: 0 },
@@ -1164,6 +1162,7 @@ mod tests {
         assert_eq!(bounds_of(&cells, 4), Some((10, 4, 15, 11)));
     }
 
+    #[test]
     fn hit_test_remainder_is_the_parent_folder() {
         let cells = [
             Cell { x: 0, y: 0, w: 20, h: 20, node: 0, ext: 0, size: 10, depth: 0, kind: KIND_FRAME, group: 0 },
