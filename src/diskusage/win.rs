@@ -14,6 +14,7 @@
 //! Explorer items plus Open in Maguro, Recycle Bin delete, and copy path.
 //! Double-click a folder to zoom in. Double-click a file to open it. Hover uses the
 //! `WM_MOUSEMOVE` lParam. The title and the top-bar path follow `Ui.nav.view`.
+//! Refresh or F5 rescans the same root and keeps the current folder when it still exists.
 //! Esc or the close box cancels the scan and destroys the window.
 
 use std::collections::HashSet;
@@ -53,6 +54,7 @@ const CLASS: PCWSTR = w!("MaguroDiskUsage");
 enum Btn {
     Back,
     Up,
+    Refresh,
     Cancel,
 }
 
@@ -103,6 +105,7 @@ struct LegendItem {
 struct Geom {
     back: RECT,
     up: RECT,
+    refresh: RECT,
     cancel: RECT,
     path: RECT,
     status: RECT,
@@ -159,7 +162,6 @@ struct Scan {
     cancel: Arc<AtomicBool>,
     live: Arc<RwLock<Live>>,
     started: Instant,
-    used_mft: AtomicBool,
     done: AtomicBool,
     elapsed_ms: AtomicU64,
 }
@@ -184,6 +186,7 @@ struct Ui {
     last_pt: Option<(i32, i32)>,
     reveal: Option<Reveal>,
     pending_delete: Option<u32>,
+    restore: Option<model::Restore>,
     gen: u64,
     scan: Option<Arc<Scan>>,
     cache: Option<Cache>,
@@ -217,6 +220,7 @@ impl Ui {
             last_pt: None,
             reveal: None,
             pending_delete: None,
+            restore: None,
             gen: 0,
             scan: None,
             cache: None,
@@ -242,6 +246,7 @@ struct Snap {
     scroll: i32,
     no_back: bool,
     no_up: bool,
+    can_refresh: bool,
     rendering: bool,
     timings: Option<(u32, u32, u32, u32, i32, i32)>,
 }
@@ -375,15 +380,34 @@ fn leaf_name(path: &str) -> String {
 }
 
 unsafe fn start_scan(hwnd: HWND, pane: usize, path: &str) {
-    // Off unless the user opted in. No UAC prompt; an unelevated process falls back to the walk.
-    let allow_mft = crate::app(|a| a.s.disk_usage_mft);
+    start_scan_with(hwnd, pane, path, None);
+}
+
+fn start_refresh(h: HWND) {
+    let (pane, root, snap) = UI.with(|u| {
+        let u = u.borrow();
+        let snap = u.scan.as_ref().and_then(|s| {
+            let live = match s.live.read() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            Some(model::capture_restore(&live, &u.nav, u.selected, u.selected_folder, &u.expanded))
+        });
+        (u.pane, u.root.clone(), snap)
+    });
+    if root.is_empty() {
+        return;
+    }
+    unsafe { start_scan_with(h, pane, &root, snap); }
+}
+
+unsafe fn start_scan_with(hwnd: HWND, pane: usize, path: &str, restore: Option<model::Restore>) {
     let cancel = Arc::new(AtomicBool::new(false));
     let live = Arc::new(RwLock::new(Live::new(&leaf_name(path))));
     let scan = Arc::new(Scan {
         cancel: cancel.clone(),
         live: live.clone(),
         started: Instant::now(),
-        used_mft: AtomicBool::new(false),
         done: AtomicBool::new(false),
         elapsed_ms: AtomicU64::new(0),
     });
@@ -395,6 +419,7 @@ unsafe fn start_scan(hwnd: HWND, pane: usize, path: &str) {
         u.gen = u.gen.wrapping_add(1);
         u.pane = pane;
         u.root = path.to_string();
+        u.restore = restore;
         u.nav = model::ViewNav::new();
         u.expanded.clear();
         u.expanded.insert(0);
@@ -421,10 +446,8 @@ unsafe fn start_scan(hwnd: HWND, pane: usize, path: &str) {
     let hwnd_bits = hwnd.0 as isize;
     std::thread::spawn(move || {
         let started = Instant::now();
-        let used = AtomicBool::new(false);
-        scan::fill(&live, &path_buf, &cancel, allow_mft, workers, &|_| {}, &used);
+        scan::fill(&live, &path_buf, &cancel, workers, &|_| {});
         let ms = started.elapsed().as_millis() as u64;
-        scan.used_mft.store(used.load(Ordering::Relaxed), Ordering::Relaxed);
         scan.elapsed_ms.store(ms, Ordering::Relaxed);
         scan.done.store(true, Ordering::Relaxed);
         let (files, folders, bytes, partial) = live
@@ -442,7 +465,6 @@ unsafe fn start_scan(hwnd: HWND, pane: usize, path: &str) {
             bytes,
             partial,
             cancel.load(Ordering::Relaxed),
-            used.load(Ordering::Relaxed),
         ));
         unsafe {
             let hwnd = HWND(hwnd_bits as *mut std::ffi::c_void);
@@ -452,6 +474,25 @@ unsafe fn start_scan(hwnd: HWND, pane: usize, path: &str) {
         }
     });
     let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+fn apply_pending_restore() {
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        let Some(snap) = u.restore.take() else { return };
+        let Some(scan) = u.scan.clone() else { return };
+        let live = match scan.live.read() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let (nav, selected, folder, expanded) = model::apply_restore(&live, &snap);
+        u.nav = nav;
+        u.selected = selected;
+        u.selected_folder = folder;
+        u.expanded = expanded;
+        u.expand_gen = u.expand_gen.wrapping_add(1);
+        u.cache = None;
+    });
 }
 
 fn ensure_class() {
@@ -569,7 +610,20 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             LRESULT(0)
         }
         WM_DISK_DONE => {
+            let msg_gen = wp.0 as u64;
+            let ours = UI.with(|u| u.borrow().gen);
+            if msg_gen == ours {
+                apply_pending_restore();
+            }
             ensure_cache(h);
+            UI.with(|u| {
+                let mut u = u.borrow_mut();
+                if let Some(folder) = u.selected_folder {
+                    reveal_folder(&mut u, folder);
+                }
+            });
+            request_full(h, false);
+            apply_title();
             let _ = InvalidateRect(Some(h), None, false);
             LRESULT(0)
         }
@@ -616,6 +670,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 fn on_key(h: HWND, vk: u16) {
     if vk == VK_ESCAPE.0 as u16 {
         unsafe { let _ = DestroyWindow(h); }
+        return;
+    }
+    if vk == VK_F5.0 as u16 {
+        start_refresh(h);
         return;
     }
     let act = UI.with(|u| {
@@ -1041,6 +1099,7 @@ fn on_up(h: HWND, pt: (i32, i32)) {
                     let _ = go_up(&mut u.borrow_mut(), parent);
                 });
             }
+            Btn::Refresh => start_refresh(h),
             Btn::Cancel => {
                 UI.with(|u| {
                     if let Some(scan) = u.borrow().scan.clone() {
@@ -1264,7 +1323,16 @@ fn on_deleted(h: HWND, ok: bool) {
     }
     let Some(id) = id else { return };
     if id == 0 {
-        unsafe { let _ = DestroyWindow(h); }
+        let (pane, root) = UI.with(|u| {
+            let u = u.borrow();
+            (u.pane, u.root.clone())
+        });
+        if let Some(parent) = model::parent_scan_path(&root) {
+            unsafe { start_scan(h, pane, &parent); }
+            unsafe { let _ = InvalidateRect(Some(h), None, false); }
+        } else {
+            unsafe { let _ = DestroyWindow(h); }
+        }
         return;
     }
     UI.with(|u| {
@@ -1303,6 +1371,7 @@ fn button_enabled(u: &Ui, btn: Btn) -> bool {
     match btn {
         Btn::Back => !u.nav.history.is_empty(),
         Btn::Up => u.nav.view != 0,
+        Btn::Refresh => !u.root.is_empty(),
         Btn::Cancel => u.scan.as_ref().is_some_and(|s| !s.done.load(Ordering::Relaxed)),
     }
 }
@@ -1526,12 +1595,14 @@ fn shell_geom(h: HWND, rc: RECT, split: f32) -> Geom {
     let btn_h = px(dpi, 24);
     let back_w = button_w(h, dpi, &crate::tr(crate::Key::Back));
     let up_w = button_w(h, dpi, &crate::tr(crate::Key::DiskUp));
+    let refresh_w = button_w(h, dpi, &crate::tr(crate::Key::Refresh));
     let cancel_w = button_w(h, dpi, &crate::tr(crate::Key::Cancel));
     let top = rc.top + pad;
     let back = RECT { left: rc.left + pad, top, right: rc.left + pad + back_w, bottom: top + btn_h };
     let up = RECT { left: back.right + gap, top, right: back.right + gap + up_w, bottom: top + btn_h };
+    let refresh = RECT { left: up.right + gap, top, right: up.right + gap + refresh_w, bottom: top + btn_h };
     let cancel = RECT { left: rc.right - pad - cancel_w, top, right: rc.right - pad, bottom: top + btn_h };
-    let path = RECT { left: up.right + gap, top, right: cancel.left - gap, bottom: top + btn_h };
+    let path = RECT { left: refresh.right + gap, top, right: cancel.left - gap, bottom: top + btn_h };
     let status = RECT { left: rc.left + pad, top: back.bottom + px(dpi, 4), right: rc.right - pad, bottom: back.bottom + px(dpi, 4) + px(dpi, 18) };
     let body_top = status.bottom + pad;
     let body_h = (rc.bottom - pad - body_top).max(0);
@@ -1559,6 +1630,7 @@ fn shell_geom(h: HWND, rc: RECT, split: f32) -> Geom {
     Geom {
         back,
         up,
+        refresh,
         cancel,
         path,
         status,
@@ -1647,6 +1719,9 @@ fn hit(g: &Geom, rows: &[TreeRow], scroll: i32, map: Option<&Mosaic>, x: i32, y:
     if inside(g.up, x, y) {
         return Hot::Btn(Btn::Up);
     }
+    if inside(g.refresh, x, y) {
+        return Hot::Btn(Btn::Refresh);
+    }
     if inside(g.cancel, x, y) {
         return Hot::Btn(Btn::Cancel);
     }
@@ -1732,6 +1807,7 @@ fn paint(h: HWND, dc: HDC, rc: RECT) {
             scroll: u.scroll,
             no_back: u.nav.history.is_empty(),
             no_up: u.nav.view == 0,
+            can_refresh: !u.root.is_empty(),
             rendering: u.rendering,
             timings: u.map.as_ref().map(|m| (m.layout_ms, m.paint_ms, m.leaves, m.rects, m.w, m.h)),
         }
@@ -1853,6 +1929,7 @@ unsafe fn paint_buttons(dc: HDC, h: HWND, cache: &Cache, snap: &Snap, font: HFON
     };
     draw(cache.geom.back, Btn::Back, crate::tr(crate::Key::Back), !snap.no_back);
     draw(cache.geom.up, Btn::Up, crate::tr(crate::Key::DiskUp), !snap.no_up);
+    draw(cache.geom.refresh, Btn::Refresh, crate::tr(crate::Key::Refresh), snap.can_refresh);
     let cancel_on = snap.scan.as_ref().is_some_and(|s| !s.done.load(Ordering::Relaxed));
     draw(cache.geom.cancel, Btn::Cancel, crate::tr(crate::Key::Cancel), cancel_on);
 }

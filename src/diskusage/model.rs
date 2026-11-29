@@ -13,7 +13,7 @@ use super::treemap::{MosaicSrc, NodeInfo};
 /// of a skipped folder accurate enough to colour a sub-pixel remainder.
 const EXT_KEEP: usize = 64;
 
-/// A finished node. Used by tests and by the MFT assembler. The live scan keeps [`Live`].
+/// A finished node. Used by tests. The live scan keeps [`Live`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Node {
     pub name: String,
@@ -575,6 +575,147 @@ pub(crate) fn folder_to_open(path: &str, is_dir: bool) -> (String, Option<String
     (folder, name)
 }
 
+/// Parent folder to scan after the current scan root is deleted. `None` for a
+/// drive root such as `C:\` or a UNC share root, where there is no folder to open.
+pub(crate) fn parent_scan_path(root: &str) -> Option<String> {
+    let root = root.strip_prefix(r"\\?\").unwrap_or(root);
+    let parent = std::path::Path::new(root).parent()?;
+    let mut s = parent.to_string_lossy().into_owned();
+    if s.is_empty() {
+        return None;
+    }
+    if s.ends_with(':') {
+        return None;
+    }
+    // Path::parent on Windows may leave a trailing slash on a UNC share (`\\server\share\`).
+    while (s.ends_with('\\') || s.ends_with('/')) && !is_drive_root(&s) {
+        s.pop();
+    }
+    if s.is_empty() || s.ends_with(':') {
+        return None;
+    }
+    if s.starts_with(r"\\") || s.starts_with("//") {
+        let rest = s.trim_start_matches(['\\', '/']);
+        if !rest.contains('\\') && !rest.contains('/') {
+            return None;
+        }
+    }
+    Some(s)
+}
+
+fn is_drive_root(s: &str) -> bool {
+    s.len() == 3 && s.as_bytes().get(1) == Some(&b':')
+}
+
+/// Child names from the scan root down to `id`. Empty when `id` is the root.
+pub(crate) fn names_from_root(live: &Live, id: u32) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut cur = id;
+    while cur != 0 {
+        let Some(node) = live.get(cur) else { break };
+        names.push(node.name.clone());
+        match live.parent(cur) {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    names.reverse();
+    names
+}
+
+fn child_named(live: &Live, parent: u32, name: &str) -> Option<u32> {
+    let node = live.get(parent)?;
+    node.children.iter().copied().find(|&id| live.get(id).is_some_and(|n| n.name.eq_ignore_ascii_case(name)))
+}
+
+/// Deepest node along `names` that still exists. The root if the first name is gone.
+pub(crate) fn nearest_existing(live: &Live, names: &[String]) -> u32 {
+    let mut cur = 0u32;
+    for name in names {
+        let Some(child) = child_named(live, cur, name) else {
+            return cur;
+        };
+        cur = child;
+    }
+    cur
+}
+
+/// The node at `names`, or `None` if any segment is missing.
+pub(crate) fn find_by_names(live: &Live, names: &[String]) -> Option<u32> {
+    let mut cur = 0u32;
+    for name in names {
+        cur = child_named(live, cur, name)?;
+    }
+    Some(cur)
+}
+
+/// View, selection, and expanded folders, remembered as names so a rescan can rebind new ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Restore {
+    pub view: Vec<String>,
+    pub history: Vec<Vec<String>>,
+    pub selected: Option<Vec<String>>,
+    pub selected_folder: Option<Vec<String>>,
+    pub expanded: Vec<Vec<String>>,
+}
+
+pub(crate) fn capture_restore(
+    live: &Live,
+    nav: &ViewNav,
+    selected: Option<u32>,
+    selected_folder: Option<u32>,
+    expanded: &HashSet<u32>,
+) -> Restore {
+    Restore {
+        view: names_from_root(live, nav.view),
+        history: nav.history.iter().map(|&id| names_from_root(live, id)).collect(),
+        selected: selected.map(|id| names_from_root(live, id)),
+        selected_folder: selected_folder.map(|id| names_from_root(live, id)),
+        expanded: expanded.iter().copied().map(|id| names_from_root(live, id)).collect(),
+    }
+}
+
+/// Rebind a captured view onto a new tree. Missing folders retreat to the nearest existing parent.
+pub(crate) fn apply_restore(
+    live: &Live,
+    snap: &Restore,
+) -> (ViewNav, Option<u32>, Option<u32>, HashSet<u32>) {
+    let view = nearest_existing(live, &snap.view);
+    let mut history = Vec::new();
+    for path in &snap.history {
+        if let Some(id) = find_by_names(live, path) {
+            if id != view && history.last().copied() != Some(id) {
+                history.push(id);
+            }
+        }
+    }
+    let selected = snap.selected.as_ref().map(|path| nearest_existing(live, path));
+    let selected_folder = match &snap.selected_folder {
+        None => selected.filter(|&id| live.get(id).is_some_and(|n| n.is_dir)).or(Some(view)),
+        Some(path) => {
+            let id = nearest_existing(live, path);
+            if live.get(id).is_some_and(|n| n.is_dir) {
+                Some(id)
+            } else {
+                live.parent(id).or(Some(view))
+            }
+        }
+    };
+    let mut expanded = HashSet::new();
+    expanded.insert(0);
+    expanded.insert(view);
+    for path in &snap.expanded {
+        if let Some(id) = find_by_names(live, path) {
+            if live.get(id).is_some_and(|n| n.is_dir) {
+                expanded.insert(id);
+            }
+        }
+    }
+    (ViewNav { view, history }, selected, selected_folder, expanded)
+}
+
+
+
 /// One folder row in the left tree. Files are not rows. Only `expanded` folders
 /// contribute their children, so a closed branch is a single row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -881,4 +1022,90 @@ mod tests {
         assert_eq!(nav.view, other);
         assert_eq!(nav.history, vec![0]);
     }
+
+    #[test]
+    fn parent_scan_path_stops_at_a_drive_or_share_root() {
+        assert_eq!(parent_scan_path(r"C:\work\notes"), Some(r"C:\work".into()));
+        assert_eq!(parent_scan_path(r"C:\work"), Some("C:\\".into()));
+        assert_eq!(parent_scan_path("C:\\"), None);
+        assert_eq!(parent_scan_path("C:"), None);
+        assert_eq!(parent_scan_path(r"\\server\share\dir"), Some(r"\\server\share".into()));
+        assert_eq!(parent_scan_path(r"\\server\share"), None);
+        assert_eq!(parent_scan_path(r"\\?\C:\work\notes"), Some(r"C:\work".into()));
+    }
+
+    #[test]
+    fn restore_keeps_the_view_when_the_folder_still_exists() {
+        let mut a = Live::new("root");
+        let docs = a.add_dir(0, "docs");
+        let work = a.add_dir(docs, "work");
+        let _file = a.add_file(work, "notes.txt", 10);
+        let mut nav = ViewNav::new();
+        nav.zoom(docs);
+        nav.zoom(work);
+        let mut expanded = HashSet::new();
+        expanded.insert(0);
+        expanded.insert(docs);
+        expanded.insert(work);
+        let snap = capture_restore(&a, &nav, Some(_file), Some(work), &expanded);
+
+        let mut b = Live::new("root");
+        let docs2 = b.add_dir(0, "docs");
+        let work2 = b.add_dir(docs2, "work");
+        let file2 = b.add_file(work2, "notes.txt", 10);
+        let (nav2, selected, folder, expanded2) = apply_restore(&b, &snap);
+        assert_eq!(nav2.view, work2);
+        assert_eq!(nav2.history, vec![0, docs2]);
+        assert_eq!(selected, Some(file2));
+        assert_eq!(folder, Some(work2));
+        assert!(expanded2.contains(&0) && expanded2.contains(&docs2) && expanded2.contains(&work2));
+    }
+
+    #[test]
+    fn restore_retreats_to_the_nearest_existing_parent() {
+        let mut a = Live::new("root");
+        let docs = a.add_dir(0, "docs");
+        let work = a.add_dir(docs, "work");
+        let gone = a.add_dir(work, "gone");
+        let file = a.add_file(gone, "notes.txt", 10);
+        let mut nav = ViewNav::new();
+        nav.zoom(docs);
+        nav.zoom(work);
+        nav.zoom(gone);
+        let mut expanded = HashSet::new();
+        expanded.insert(0);
+        expanded.insert(docs);
+        expanded.insert(work);
+        expanded.insert(gone);
+        let snap = capture_restore(&a, &nav, Some(file), Some(gone), &expanded);
+
+        let mut b = Live::new("root");
+        let docs2 = b.add_dir(0, "docs");
+        let work2 = b.add_dir(docs2, "work");
+        let (nav2, selected, folder, expanded2) = apply_restore(&b, &snap);
+        assert_eq!(nav2.view, work2, "gone folder retreats to work");
+        assert_eq!(nav2.history, vec![0, docs2], "history keeps folders that still exist");
+        assert_eq!(selected, Some(work2), "missing file selects the nearest parent");
+        assert_eq!(folder, Some(work2));
+        assert!(expanded2.contains(&work2));
+        assert!(!expanded2.iter().any(|&id| b.get(id).is_some_and(|n| n.name == "gone")));
+    }
+
+    #[test]
+    fn restore_matches_child_names_without_regard_to_case() {
+        let mut a = Live::new("root");
+        let docs = a.add_dir(0, "Docs");
+        let mut nav = ViewNav::new();
+        nav.zoom(docs);
+        let snap = capture_restore(&a, &nav, Some(docs), Some(docs), &HashSet::from([0, docs]));
+
+        let mut b = Live::new("root");
+        let docs2 = b.add_dir(0, "docs");
+        let (nav2, selected, folder, _) = apply_restore(&b, &snap);
+        assert_eq!(nav2.view, docs2);
+        assert_eq!(selected, Some(docs2));
+        assert_eq!(folder, Some(docs2));
+    }
+
+
 }

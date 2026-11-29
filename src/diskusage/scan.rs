@@ -11,9 +11,7 @@
 //! size is counted and their contents are not enumerated. Logical size is `EndOfFile`
 //! or `nFileSize`. The walk never joins `..` and refuses a child that would leave the scan root.
 //!
-//! `--disk-usage-scan` runs this walk and exits before any window. `--mft` opts into
-//! the NTFS reader (still a silent fallback when not elevated or not NTFS). `--walk`
-//! forces the directory walk. The default is the walk. It does not read `maguro.json`.
+//! `--disk-usage-scan` runs this walk and exits before any window. It does not read `maguro.json`.
 
 use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
@@ -51,7 +49,6 @@ pub(crate) struct Outcome {
     pub cancelled: bool,
     pub errors: u32,
     pub elapsed_ms: u64,
-    pub used_mft: bool,
 }
 
 /// A name from `FindFirstFile` that is safe to join onto a directory.
@@ -92,14 +89,13 @@ pub(crate) fn should_descend(attr: u32) -> bool {
 }
 
 pub(crate) fn walk(root: &Path, cancel: &AtomicBool) -> Outcome {
-    walk_with(root, cancel, false,  worker_count(), &|_| {})
+    walk_with(root, cancel, worker_count(), &|_| {})
 }
 
-pub(crate) fn walk_with(root: &Path, cancel: &AtomicBool, allow_mft: bool, workers: usize, on_dir: &(dyn Fn(&Path) + Sync)) -> Outcome {
+pub(crate) fn walk_with(root: &Path, cancel: &AtomicBool, workers: usize, on_dir: &(dyn Fn(&Path) + Sync)) -> Outcome {
     let started = Instant::now();
     let live = RwLock::new(Live::new(&leaf(root)));
-    let used_mft = AtomicBool::new(false);
-    fill(&live, root, cancel, allow_mft, workers.max(1), on_dir, &used_mft);
+    fill(&live, root, cancel, workers.max(1), on_dir);
     let g = live.read().unwrap_or_else(|e| e.into_inner());
     Outcome {
         files: g.root_files(),
@@ -109,28 +105,12 @@ pub(crate) fn walk_with(root: &Path, cancel: &AtomicBool, allow_mft: bool, worke
         cancelled: cancel.load(Ordering::Relaxed),
         errors: g.errors,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        used_mft: used_mft.load(Ordering::Relaxed),
         root: g.to_node(0),
     }
 }
 
-/// Fill `live` for the window. `allow_mft` tries the elevated NTFS reader first.
-pub(crate) fn fill(live: &RwLock<Live>, root: &Path, cancel: &AtomicBool, allow_mft: bool, workers: usize, on_dir: &(dyn Fn(&Path) + Sync), used_mft: &AtomicBool) {
-    if cancel.load(Ordering::Relaxed) {
-        return;
-    }
-    if allow_mft {
-        match super::mft::try_scan(root, cancel) {
-            super::mft::MftScan::Done(tree) => {
-                let mut g = live.write().unwrap_or_else(|e| e.into_inner());
-                *g = tree;
-                used_mft.store(true, Ordering::Relaxed);
-                return;
-            }
-            super::mft::MftScan::Cancelled => return,
-            super::mft::MftScan::Fallback => {}
-        }
-    }
+/// Fill `live` for the window by walking the directory.
+pub(crate) fn fill(live: &RwLock<Live>, root: &Path, cancel: &AtomicBool, workers: usize, on_dir: &(dyn Fn(&Path) + Sync)) {
     if cancel.load(Ordering::Relaxed) {
         return;
     }
@@ -492,14 +472,13 @@ fn is_win32(err: &windows::core::Error, code: u32) -> bool {
 }
 
 /// One line, same shape as the window's scan log.
-pub(crate) fn scan_log_line(path: &str, ms: u64, files: u64, folders: u64, bytes: u64, partial: bool, cancelled: bool, mft: bool) -> String {
-    format!("disk-usage {path} {ms} ms files={files} folders={folders} bytes={bytes} partial={partial} cancelled={cancelled} mft={mft}")
+pub(crate) fn scan_log_line(path: &str, ms: u64, files: u64, folders: u64, bytes: u64, partial: bool, cancelled: bool) -> String {
+    format!("disk-usage {path} {ms} ms files={files} folders={folders} bytes={bytes} partial={partial} cancelled={cancelled}")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScanJob {
     pub path: PathBuf,
-    pub allow_mft: bool,
 }
 
 /// `Ok(None)` when `args` are not this helper.
@@ -508,29 +487,17 @@ pub(crate) fn parse_scan_helper(args: &[String]) -> std::result::Result<Option<S
     if args.first().map(String::as_str) != Some("--disk-usage-scan") {
         return Ok(None);
     }
-    let mut mode: Option<bool> = None;
     let mut raw: Option<&str> = None;
     for arg in &args[1..] {
-        match arg.as_str() {
-            "--walk" | "--mft" => {
-                if mode.is_some() || raw.is_some() {
-                    return Err("expected a path");
-                }
-                mode = Some(arg == "--mft");
-            }
-            other => {
-                if raw.is_some() {
-                    return Err("expected a path");
-                }
-                raw = Some(other);
-            }
+        if raw.is_some() {
+            return Err("expected a path");
         }
+        raw = Some(arg.as_str());
     }
     let Some(raw) = raw else {
         return Err("expected a path");
     };
-    // Default is the directory walk. `--mft` opts in. `--walk` is the explicit walk.
-    Ok(Some(ScanJob { path: validate_scan_dir(raw)?, allow_mft: mode.unwrap_or(false) }))
+    Ok(Some(ScanJob { path: validate_scan_dir(raw)? }))
 }
 
 fn validate_scan_dir(raw: &str) -> std::result::Result<PathBuf, &'static str> {
@@ -557,7 +524,7 @@ pub(crate) fn scan_helper(args: &[String]) -> bool {
         Ok(None) => false,
         Ok(Some(job)) => {
             let cancel = AtomicBool::new(false);
-            let out = walk_with(&job.path, &cancel, job.allow_mft, worker_count(), &|_| {});
+            let out = walk_with(&job.path, &cancel, worker_count(), &|_| {});
             let line = scan_log_line(
                 &job.path.display().to_string(),
                 out.elapsed_ms,
@@ -566,7 +533,6 @@ pub(crate) fn scan_helper(args: &[String]) -> bool {
                 out.bytes,
                 out.partial,
                 out.cancelled,
-                out.used_mft,
             );
             emit_scan_line(&line);
             crate::crash::log(&line);
@@ -663,7 +629,6 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let out = walk(&root, &cancel);
         assert!(!out.cancelled);
-        assert!(!out.used_mft);
         assert!(out.elapsed_ms < 60_000);
         assert_eq!(out.bytes, 14);
         assert_eq!(out.files, 3);
@@ -705,7 +670,7 @@ mod tests {
         std::fs::write(root.join("sub").join("deep.bin"), vec![2u8; 100]).unwrap();
         let cancel = AtomicBool::new(false);
         let root_buf = root.clone();
-        let out = walk_with(&root, &cancel, false, 1, &|path| {
+        let out = walk_with(&root, &cancel, 1, &|path| {
             if path != &root_buf {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -746,8 +711,8 @@ mod tests {
     #[test]
     fn scan_log_line_matches_the_window() {
         assert_eq!(
-            scan_log_line(r"C:\Windows\assembly", 12, 3, 4, 5, true, false, true),
-            "disk-usage C:\\Windows\\assembly 12 ms files=3 folders=4 bytes=5 partial=true cancelled=false mft=true"
+            scan_log_line(r"C:\Windows\assembly", 12, 3, 4, 5, true, false),
+            "disk-usage C:\\Windows\\assembly 12 ms files=3 folders=4 bytes=5 partial=true cancelled=false"
         );
     }
 
@@ -761,23 +726,11 @@ mod tests {
         let file = base.join("note.txt");
         std::fs::write(&file, b"x").unwrap();
         let job = parse_scan_helper(&["--disk-usage-scan".into(), nested.display().to_string()]).unwrap().unwrap();
-        assert!(!job.allow_mft);
         assert_eq!(job.path, nested);
-        let forced = parse_scan_helper(&["--disk-usage-scan".into(), "--walk".into(), nested.display().to_string()]).unwrap().unwrap();
-        assert!(!forced.allow_mft);
-        assert_eq!(forced.path, nested);
-        let mft = parse_scan_helper(&["--disk-usage-scan".into(), "--mft".into(), nested.display().to_string()]).unwrap().unwrap();
-        assert!(mft.allow_mft);
-        assert_eq!(mft.path, nested);
-        assert!(parse_scan_helper(&["--disk-usage-scan".into(), "--mft".into()]).is_err());
-        assert!(parse_scan_helper(&["--disk-usage-scan".into(), "--mft".into(), "--walk".into(), nested.display().to_string()]).is_err());
-        assert!(parse_scan_helper(&["--disk-usage-scan".into(), nested.display().to_string(), "--mft".into()]).is_err());
         assert!(parse_scan_helper(&["--disk-usage-scan".into()]).is_err());
-        assert!(parse_scan_helper(&["--disk-usage-scan".into(), "--walk".into()]).is_err());
+        assert!(parse_scan_helper(&["--disk-usage-scan".into(), "--nope".into()]).is_err());
         assert!(parse_scan_helper(&["--disk-usage-scan".into(), nested.display().to_string(), "extra".into()]).is_err());
-        assert!(parse_scan_helper(&["--disk-usage-scan".into(), "--walk".into(), nested.display().to_string(), "extra".into()]).is_err());
         assert!(parse_scan_helper(&["--disk-usage-scan".into(), file.display().to_string()]).is_err());
-        assert!(parse_scan_helper(&["--disk-usage-scan".into(), "--walk".into(), file.display().to_string()]).is_err());
         assert!(parse_scan_helper(&["--disk-usage-scan".into(), "relative".into()]).is_err());
         assert!(parse_scan_helper(&["--disk-usage-scan".into(), "C:".into()]).is_err());
         assert!(parse_scan_helper(&["--disk-usage-scan".into(), r"\not-absolute".into()]).is_err());
@@ -792,7 +745,7 @@ mod tests {
 
     /// `root\file.bin` (100) has two extra names: `file-link.bin` beside it and
     /// `sub\file-again.bin`. `sub\other.bin` (40) is a different file.
-    /// MFT is off. Expected: files=2, folders=2 (root + sub), bytes=140.
+    /// Expected: files=2, folders=2 (root + sub), bytes=140.
     /// The extra names are omitted. 100 and 40 still add.
     #[test]
     fn hard_links_are_counted_once_on_the_walk() {
@@ -813,8 +766,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let out = walk(&root, &cancel);
         assert_eq!(
-            (out.files, out.folders, out.bytes, out.used_mft, out.partial),
-            (2, 2, 140, false, false),
+            (out.files, out.folders, out.bytes, out.partial),
+            (2, 2, 140, false),
             "hard links must count once; tree={:?}",
             out.root
         );
