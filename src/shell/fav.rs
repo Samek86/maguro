@@ -1171,7 +1171,7 @@ pub(crate) unsafe fn show_paths_ctx(i: usize, items: &[(String, bool)], pt: POIN
     popup_ctx(owner, cm, &paths, items, false, false, "", pt, i, std::time::Instant::now())
 }
 
-unsafe fn menu_for_paths(paths: &[String]) -> Option<IContextMenu> {
+pub(crate) unsafe fn menu_for_paths(paths: &[String]) -> Option<IContextMenu> {
     let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
     for p in paths {
         let mut pidl = std::ptr::null_mut();

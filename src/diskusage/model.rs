@@ -337,6 +337,92 @@ impl Live {
             idx = node.parent;
         }
     }
+
+    /// Unlink `id` from its parent and subtract its size and counts from ancestors.
+    /// The slot in `nodes` stays so other indices stay valid. The scan root (0) is left alone.
+    pub(crate) fn remove_node(&mut self, id: u32) -> bool {
+        if id == 0 {
+            return false;
+        }
+        let Some(node) = self.nodes.get(id as usize) else {
+            return false;
+        };
+        let parent = node.parent;
+        if parent == u32::MAX {
+            return false;
+        }
+        let linked = self.nodes.get(parent as usize).is_some_and(|p| p.children.contains(&id));
+        if !linked {
+            return false;
+        }
+        let size = node.size;
+        let files = if node.is_dir { node.files } else { 1 };
+        let folders = if node.is_dir { node.folders } else { 0 };
+        let is_dir = node.is_dir;
+        let ext = node.ext;
+        let slots = if is_dir { self.ext_slots.get(&id).cloned() } else { None };
+        if let Some(p) = self.nodes.get_mut(parent as usize) {
+            p.children.retain(|&c| c != id);
+        }
+        self.unbubble(parent, size, files, folders);
+        if is_dir {
+            if let Some(slots) = slots {
+                for (e, s) in slots {
+                    self.sub_ext_ancestors(parent, e, s);
+                }
+            }
+        } else if size > 0 {
+            self.sub_ext_ancestors(parent, ext, size);
+        }
+        self.rev += 1;
+        true
+    }
+
+    fn unbubble(&mut self, mut idx: u32, size: u64, files: u64, folders: u64) {
+        if size == 0 && files == 0 && folders == 0 {
+            return;
+        }
+        loop {
+            let Some(node) = self.nodes.get_mut(idx as usize) else { return };
+            node.size = node.size.saturating_sub(size);
+            node.files = node.files.saturating_sub(files);
+            node.folders = node.folders.saturating_sub(folders);
+            if node.parent == u32::MAX {
+                return;
+            }
+            idx = node.parent;
+        }
+    }
+
+    fn sub_ext_ancestors(&mut self, mut idx: u32, ext: u32, size: u64) {
+        if size == 0 {
+            return;
+        }
+        loop {
+            self.sub_ext_one(idx, ext, size);
+            let Some(node) = self.nodes.get(idx as usize) else { return };
+            if node.parent == u32::MAX {
+                return;
+            }
+            idx = node.parent;
+        }
+    }
+
+    fn sub_ext_one(&mut self, id: u32, ext: u32, size: u64) {
+        let empty = {
+            let Some(slots) = self.ext_slots.get_mut(&id) else { return };
+            if let Some(i) = slots.iter().position(|(e, _)| *e == ext) {
+                slots[i].1 = slots[i].1.saturating_sub(size);
+                if slots[i].1 == 0 {
+                    slots.remove(i);
+                }
+            }
+            slots.is_empty()
+        };
+        if empty {
+            self.ext_slots.remove(&id);
+        }
+    }
 }
 
 impl MosaicSrc for Live {
@@ -441,6 +527,52 @@ impl ViewNav {
         self.view = parent;
         true
     }
+}
+
+/// True when `id` is `ancestor` or a descendant of it.
+pub(crate) fn is_node_under(live: &Live, id: u32, ancestor: u32) -> bool {
+    let mut cur = id;
+    loop {
+        if cur == ancestor {
+            return true;
+        }
+        match live.parent(cur) {
+            Some(p) => cur = p,
+            None => return false,
+        }
+    }
+}
+
+/// If the current view is the removed node or inside it, move up to the removed node's parent
+/// and drop now-stale history entries. Does not push the removed view onto the stack.
+pub(crate) fn retreat_from_removed(nav: &mut ViewNav, live: &Live, removed: u32) {
+    if !is_node_under(live, nav.view, removed) {
+        return;
+    }
+    let dest = live.parent(removed).unwrap_or(0);
+    nav.history.retain(|&id| !is_node_under(live, id, removed));
+    nav.view = dest;
+}
+
+/// Folder the main pane should open, and a file name to select when `path` is a file.
+pub(crate) fn folder_to_open(path: &str, is_dir: bool) -> (String, Option<String>) {
+    if is_dir {
+        return (path.to_string(), None);
+    }
+    let p = std::path::Path::new(path);
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+    let folder = match p.parent() {
+        Some(dir) => {
+            let s = dir.to_string_lossy().into_owned();
+            if s.ends_with(':') {
+                format!("{s}\\")
+            } else {
+                s
+            }
+        }
+        None => String::new(),
+    };
+    (folder, name)
 }
 
 /// One folder row in the left tree. Files are not rows. Only `expanded` folders
@@ -686,5 +818,67 @@ mod tests {
         assert_eq!(elapsed_text(1500), "0:01");
         assert_eq!(elapsed_text(65_000), "1:05");
         assert_eq!(elapsed_text(3_661_000), "1:01:01");
+    }
+
+    #[test]
+    fn folder_to_open_uses_the_parent_for_a_file() {
+        assert_eq!(folder_to_open(r"C:\work\notes.txt", false), (r"C:\work".into(), Some("notes.txt".into())));
+        assert_eq!(folder_to_open(r"C:\work", true), (r"C:\work".into(), None));
+        let (folder, name) = folder_to_open(r"C:\notes.txt", false);
+        assert_eq!(name.as_deref(), Some("notes.txt"));
+        assert!(folder == "C:\\" || folder == "C:", "parent of C:\\notes.txt was {folder:?}");
+    }
+
+    #[test]
+    fn remove_node_updates_ancestor_sizes_and_counts() {
+        let mut live = Live::new("root");
+        let sub = live.add_dir(0, "sub");
+        let deep = live.add_dir(sub, "deep");
+        let txt = live.add_file(deep, "a.txt", 10);
+        live.add_file(0, "b.log", 5);
+        assert_eq!(live.root_size(), 15);
+        assert_eq!(live.root_files(), 2);
+        assert_eq!(live.root_folders(), 3);
+        assert!(live.extension_totals(0).iter().any(|(n, s)| n == "txt" && *s == 10));
+        assert!(live.remove_node(txt));
+        assert_eq!(live.root_size(), 5);
+        assert_eq!(live.root_files(), 1);
+        assert_eq!(live.root_folders(), 3);
+        assert_eq!(live.get(deep).map(|n| n.size), Some(0));
+        assert!(live.sorted_children(deep).is_empty());
+        assert!(!live.extension_totals(0).iter().any(|(n, _)| n == "txt"));
+        assert!(live.extension_totals(0).iter().any(|(n, s)| n == "log" && *s == 5));
+        assert!(live.remove_node(sub));
+        assert_eq!(live.root_size(), 5);
+        assert_eq!(live.root_files(), 1);
+        assert_eq!(live.root_folders(), 1);
+        assert!(live.subfolders(0).is_empty());
+        assert!(!live.remove_node(sub));
+        assert!(!live.remove_node(0));
+        assert_eq!(live.root_size(), 5);
+    }
+
+    #[test]
+    fn retreat_from_removed_moves_the_view_to_the_parent() {
+        let mut live = Live::new("root");
+        let sub = live.add_dir(0, "sub");
+        let deep = live.add_dir(sub, "deep");
+        live.add_file(deep, "a.txt", 4);
+        let other = live.add_dir(0, "other");
+        let mut nav = ViewNav::new();
+        nav.zoom(sub);
+        nav.zoom(deep);
+        retreat_from_removed(&mut nav, &live, deep);
+        assert_eq!(nav.view, sub);
+        assert_eq!(nav.history, vec![0, sub]);
+        nav.zoom(deep);
+        retreat_from_removed(&mut nav, &live, sub);
+        assert_eq!(nav.view, 0);
+        assert_eq!(nav.history, vec![0]);
+        let mut nav = ViewNav::new();
+        nav.zoom(other);
+        retreat_from_removed(&mut nav, &live, sub);
+        assert_eq!(nav.view, other);
+        assert_eq!(nav.history, vec![0]);
     }
 }

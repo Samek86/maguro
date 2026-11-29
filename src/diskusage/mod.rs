@@ -51,6 +51,7 @@ mod tests {
         crate::UI.store(1, Ordering::Relaxed);
         assert_eq!(crate::tr(Key::DiskSmallFiles), "작은 파일");
         assert_eq!(crate::tr(Key::DiskRendering), "그리는 중");
+        assert_eq!(crate::tr(Key::DiskOpenInMaguro), "Maguro에서 폴더 열기");
         assert_eq!(crate::tr(Key::DiskUseMft), "관리자일 때 NTFS MFT로 검사");
         crate::UI.store(2, Ordering::Relaxed);
         assert_eq!(crate::tr(Key::DiskSmallFiles), "小さいファイル");

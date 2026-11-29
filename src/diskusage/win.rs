@@ -10,6 +10,8 @@
 //!
 //! Click a leaf or a folder frame to select it, expand the left tree to its folder,
 //! and dim the rest of the map around that folder. A file click names the file in the status line.
+//! Right-click a map item or a tree row to select it the same way, then open a menu of
+//! Explorer items plus Open in Maguro, Recycle Bin delete, and copy path.
 //! Double-click a folder to zoom in. Double-click a file to open it. Hover uses the
 //! `WM_MOUSEMOVE` lParam. The title and the top-bar path follow `Ui.nav.view`.
 //! Esc or the close box cancels the scan and destroys the window.
@@ -34,6 +36,11 @@ use crate::imports::*;
 
 const WM_DISK_DONE: u32 = WM_APP + 120;
 const WM_DISK_MAP: u32 = WM_APP + 121;
+const WM_DISK_DELETED: u32 = WM_APP + 122;
+const ID_DISK_OPEN: usize = 0x8101;
+const ID_DISK_DELETE: usize = 0x8102;
+const ID_DISK_COPY: usize = 0x8103;
+const ID_DISK_EXPLORER: usize = 0x8104;
 const TIMER_POLL: usize = 1;
 const TIMER_REVEAL: usize = 3;
 const TIMER_RENDER: usize = 4;
@@ -176,6 +183,7 @@ struct Ui {
     track: bool,
     last_pt: Option<(i32, i32)>,
     reveal: Option<Reveal>,
+    pending_delete: Option<u32>,
     gen: u64,
     scan: Option<Arc<Scan>>,
     cache: Option<Cache>,
@@ -208,6 +216,7 @@ impl Ui {
             track: false,
             last_pt: None,
             reveal: None,
+            pending_delete: None,
             gen: 0,
             scan: None,
             cache: None,
@@ -567,6 +576,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_DISK_MAP => {
             take_map(h);
             let _ = InvalidateRect(Some(h), None, false);
+            LRESULT(0)
+        }
+        WM_DISK_DELETED => {
+            on_deleted(h, wp.0 != 0);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1066,43 +1079,224 @@ fn on_double(h: HWND, pt: (i32, i32)) {
 }
 
 fn on_right(h: HWND, pt: (i32, i32)) {
+    unsafe { let _ = SetFocus(Some(h)); }
     ensure_cache(h);
     let target = UI.with(|u| {
         let mut u = u.borrow_mut();
         let hot = hot_at(&u, pt.0, pt.1);
-        let found = match hot {
-            Hot::Row(id) | Hot::Expand(id) => {
+        match hot {
+            Hot::Row(id) | Hot::Expand(id) | Hot::File { id, .. } | Hot::Folder { id, .. } => {
                 select_node(&mut u, id);
-                u.cache.as_ref().and_then(|c| c.rows.iter().find(|r| r.id == id).map(|r| (true, r.path.clone(), r.name.clone())))
-            }
-            Hot::File { id, .. } | Hot::Folder { id, .. } => {
-                select_node(&mut u, id);
-                node_menu(&u, id)
+                node_menu(&u, id).map(|(is_dir, path, name)| (id, is_dir, path, name))
             }
             _ => None,
-        };
-        found
+        }
     });
-    let Some((is_dir, path, name)) = target else { return };
+    ensure_cache(h);
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        if let Some(folder) = u.selected_folder {
+            reveal_folder(&mut u, folder);
+        }
+    });
+    unsafe {
+        let _ = InvalidateRect(Some(h), None, false);
+        let _ = UpdateWindow(h);
+    }
+    let Some((id, is_dir, path, name)) = target else { return };
     if path.is_empty() {
         return;
     }
+    let size = UI.with(|u| {
+        u.borrow().scan.as_ref().and_then(|s| read_live(&s.live).and_then(|g| g.get(id).map(|n| n.size))).unwrap_or(0)
+    });
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, 1, &HSTRING::from(crate::tr(crate::Key::DiskOpenInPane)));
-        let _ = AppendMenuW(menu, MF_STRING, 2, &HSTRING::from(crate::tr(crate::Key::DiskShowInExplorer)));
         let mut at = POINT { x: pt.0, y: pt.1 };
         let _ = ClientToScreen(h, &mut at);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, None, h, None).0;
-        let _ = DestroyMenu(menu);
-        match cmd {
-            1 if is_dir => open_folder(h, &path),
-            1 => open_file_in_pane(h, &path, &name),
-            2 => show_explorer(&path, is_dir),
-            _ => {}
-        }
+        popup_disk_item(h, at, is_dir, &path, &name, id, size);
         let _ = InvalidateRect(Some(h), None, false);
     }
+}
+
+fn is_shell_delete_verb(verb: &str) -> bool {
+    matches!(verb.to_ascii_lowercase().as_str(), "delete" | "windows.delete" | "recycle")
+}
+
+unsafe fn strip_shell_delete(menu: HMENU, cm: &IContextMenu) {
+    let n = GetMenuItemCount(Some(menu));
+    if n <= 0 {
+        return;
+    }
+    for i in (0..n).rev() {
+        let id = GetMenuItemID(menu, i);
+        if id == 0 || id >= 0x8000 {
+            continue;
+        }
+        let verb = crate::shell::cmd_verb(cm, (id - 1) as usize);
+        if is_shell_delete_verb(&verb) {
+            let _ = DeleteMenu(menu, i as u32, MF_BYPOSITION);
+        }
+    }
+}
+
+unsafe fn invoke_shell_item(owner: HWND, cm: &IContextMenu, offset: usize) {
+    let mut ici = CMINVOKECOMMANDINFOEX {
+        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        hwnd: owner,
+        lpVerb: PCSTR(offset as *const u8),
+        lpVerbW: PCWSTR(offset as *const u16),
+        nShow: SW_SHOWNORMAL.0 as i32,
+        ..Default::default()
+    };
+    if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+        ici.fMask |= CMIC_MASK_SHIFT_DOWN;
+    }
+    if GetKeyState(VK_CONTROL.0 as i32) < 0 {
+        ici.fMask |= CMIC_MASK_CONTROL_DOWN;
+    }
+    let _ = cm.InvokeCommand(&ici as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO);
+}
+
+unsafe fn popup_disk_item(h: HWND, at: POINT, is_dir: bool, path: &str, name: &str, id: u32, size: u64) {
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let cm = crate::shell::menu_for_paths(&[path.to_string()]);
+    if let Some(cm) = cm.as_ref() {
+        let mut flags = CMF_EXPLORE | CMF_ITEMMENU;
+        if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+            flags |= CMF_EXTENDEDVERBS;
+        }
+        let hr = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, flags);
+        if hr.is_ok() {
+            strip_shell_delete(menu, cm);
+            crate::shell::ctxmenu::normalize_menu(menu);
+        }
+    }
+    let n = GetMenuItemCount(Some(menu)).max(0);
+    if n > 0 {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+    let _ = AppendMenuW(menu, MF_STRING, ID_DISK_OPEN, &HSTRING::from(crate::tr(crate::Key::DiskOpenInMaguro)));
+    let _ = AppendMenuW(menu, MF_STRING, ID_DISK_DELETE, &HSTRING::from(crate::tr(crate::Key::Delete)));
+    let _ = AppendMenuW(menu, MF_STRING, ID_DISK_COPY, &HSTRING::from(crate::tr(crate::Key::ToolbarCopyPath)));
+    let _ = AppendMenuW(menu, MF_STRING, ID_DISK_EXPLORER, &HSTRING::from(crate::tr(crate::Key::DiskShowInExplorer)));
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, None, h, None).0;
+    match cmd {
+        c if c == ID_DISK_OPEN as i32 => {
+            if is_dir {
+                open_folder(h, path);
+            } else {
+                open_file_in_pane(h, path, name);
+            }
+        }
+        c if c == ID_DISK_DELETE as i32 => confirm_and_delete(h, id, path, size),
+        c if c == ID_DISK_COPY as i32 => copy_path_text(h, path),
+        c if c == ID_DISK_EXPLORER as i32 => show_explorer(path, is_dir),
+        c if c > 0 && (c as u32) < 0x8000 => {
+            if let Some(cm) = cm.as_ref() {
+                let offset = (c as u32 - 1) as usize;
+                let verb = crate::shell::cmd_verb(cm, offset);
+                if !is_shell_delete_verb(&verb) {
+                    invoke_shell_item(h, cm, offset);
+                }
+            }
+        }
+        _ => {}
+    }
+    let _ = DestroyMenu(menu);
+}
+
+fn confirm_and_delete(h: HWND, id: u32, path: &str, size: u64) {
+    let busy = UI.with(|u| u.borrow().pending_delete.is_some());
+    if busy {
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    }
+    let message = format!("{path}\n{}", crate::human(size));
+    let ask = crate::Confirm::danger("Maguro", message)
+        .detail(crate::tr(crate::Key::ItWillGoRecycleBin))
+        .affirm_label(crate::tr(crate::Key::Delete))
+        .default_cancel();
+    if !unsafe { crate::ask_confirm(h, ask) } {
+        return;
+    }
+    UI.with(|u| u.borrow_mut().pending_delete = Some(id));
+    let started = unsafe { crate::shell::start_delete_notify(vec![path.to_string()], false, 0, h, WM_DISK_DELETED) };
+    if !started {
+        UI.with(|u| u.borrow_mut().pending_delete = None);
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+    }
+}
+
+fn copy_path_text(owner: HWND, path: &str) {
+    let text: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let mut ok = false;
+    unsafe {
+        if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2) {
+            let p = GlobalLock(mem) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len());
+                let _ = GlobalUnlock(mem);
+                if OpenClipboard(Some(owner)).is_ok() {
+                    ok = EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).is_ok();
+                    let _ = CloseClipboard();
+                }
+            }
+            if !ok {
+                let _ = GlobalFree(Some(mem));
+            }
+        }
+        if !ok {
+            let _ = MessageBeep(MB_ICONWARNING);
+        }
+    }
+}
+
+fn raise_main() {
+    let main = crate::app(|a| a.main);
+    unsafe { crate::activate_main(main); }
+}
+
+fn on_deleted(h: HWND, ok: bool) {
+    let id = UI.with(|u| u.borrow_mut().pending_delete.take());
+    if !ok {
+        unsafe { let _ = InvalidateRect(Some(h), None, false); }
+        return;
+    }
+    let Some(id) = id else { return };
+    if id == 0 {
+        unsafe { let _ = DestroyWindow(h); }
+        return;
+    }
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        let Some(scan) = u.scan.clone() else { return };
+        let mut live = scan.live.write().unwrap_or_else(|e| e.into_inner());
+        model::retreat_from_removed(&mut u.nav, &live, id);
+        let parent = live.parent(id);
+        let drop_sel = u.selected.is_some_and(|s| model::is_node_under(&live, s, id));
+        let drop_folder = u.selected_folder.is_some_and(|s| model::is_node_under(&live, s, id));
+        let _ = live.remove_node(id);
+        drop(live);
+        if drop_sel {
+            u.selected = parent;
+        }
+        if drop_folder {
+            u.selected_folder = parent.or(Some(u.nav.view));
+        }
+        let view = u.nav.view;
+        u.expanded.insert(view);
+        u.expand_gen = u.expand_gen.wrapping_add(1);
+        u.cache = None;
+    });
+    ensure_cache(h);
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        if let Some(folder) = u.selected_folder {
+            reveal_folder(&mut u, folder);
+        }
+    });
+    request_full(h, false);
+    unsafe { let _ = InvalidateRect(Some(h), None, false); }
 }
 
 fn button_enabled(u: &Ui, btn: Btn) -> bool {
@@ -1132,6 +1326,7 @@ fn open_folder(owner: HWND, path: &str) {
         crate::set_active(i);
         if crate::navigate(i, path) {
             crate::focus_view(i);
+            raise_main();
         } else {
             let _ = MessageBeep(MB_ICONWARNING);
         }
@@ -1152,6 +1347,7 @@ fn open_file_in_pane(owner: HWND, path: &str, name: &str) {
             crate::focus_view(i);
             UI.with(|u| u.borrow_mut().reveal = Some(Reveal { pane: i, name: name.to_string(), left: 25 }));
             let _ = SetTimer(Some(owner), TIMER_REVEAL, 80, None);
+            raise_main();
         } else {
             let _ = MessageBeep(MB_ICONWARNING);
         }

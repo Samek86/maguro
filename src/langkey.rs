@@ -1019,11 +1019,12 @@ pub(crate) enum Key {
     DiskUseMft,
     DiskUseMftDesc,
     DiskRendering,
+    DiskOpenInMaguro,
 }
 
-pub(crate) const KEY_COUNT: usize = 1012;
+pub(crate) const KEY_COUNT: usize = 1013;
 
-const _: () = assert!((Key::DiskRendering as usize) + 1 == KEY_COUNT);
+const _: () = assert!((Key::DiskOpenInMaguro as usize) + 1 == KEY_COUNT);
 
 pub(crate) const EN: [&str; KEY_COUNT] = [
     "About",
@@ -2038,6 +2039,7 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "Use the NTFS MFT when running as administrator",
     "Off unless this is on. Maguro does not ask for administrator permission.",
     "Rendering",
+    "Open folder in Maguro",
 ];
 
 pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
@@ -3053,4 +3055,5 @@ pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
     "disk_use_mft",
     "disk_use_mft_desc",
     "disk_rendering",
+    "disk_open_in_maguro",
 ];
