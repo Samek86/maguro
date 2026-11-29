@@ -8,7 +8,8 @@
 //! are a 1 px darker outline, not a solid fill. The legend sits to the right of the
 //! map, or under it when the window is narrow.
 //!
-//! Click a leaf or a folder frame to select it and reveal its folder in the tree.
+//! Click a leaf or a folder frame to select it, expand the left tree to its folder,
+//! and dim the rest of the map around that folder. A file click names the file in the status line.
 //! Double-click a folder to zoom in. Double-click a file to open it. Hover uses the
 //! `WM_MOUSEMOVE` lParam. The title and the top-bar path follow `Ui.nav.view`.
 //! Esc or the close box cancels the scan and destroys the window.
@@ -1555,7 +1556,7 @@ fn paint(h: HWND, dc: HDC, rc: RECT) {
         paint_buttons(dc, h, cache, &snap, font);
         crate::text_path(dc, cache.geom.path, show_path(&snap.path), font, p.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         let scan_status = status_line(&snap.scan, cache.files, cache.folders, cache.bytes, cache.partial, snap.rendering, snap.timings);
-        let status = hover_line(cache, snap.hot, &scan_status, cache.view_size);
+        let status = hover_line(cache, snap.hot, snap.selected, &scan_status, cache.view_size);
         crate::text_path(dc, cache.geom.status, &status, small, p.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         paint_tree(dc, cache, snap.folder, snap.scroll, font, small, p, dark);
         blit_map(dc, cache.geom.map);
@@ -1565,7 +1566,21 @@ fn paint(h: HWND, dc: HDC, rc: RECT) {
     let _ = h;
 }
 
-fn hover_line(cache: &Cache, hot: Hot, fallback: &str, view_size: u64) -> String {
+fn hover_line(cache: &Cache, hot: Hot, selected: Option<u32>, fallback: &str, view_size: u64) -> String {
+    if let Some(line) = path_size_line(cache, hot, view_size) {
+        return line;
+    }
+    if let Some(id) = selected {
+        if let Some((path, size)) = UI.with(|u| node_path_size(&u.borrow(), id)) {
+            if !path.is_empty() {
+                return format!("{path}   {}   {}", crate::human(size), model::percent_text(size, view_size));
+            }
+        }
+    }
+    fallback.to_string()
+}
+
+fn path_size_line(cache: &Cache, hot: Hot, view_size: u64) -> Option<String> {
     let pair = match hot {
         Hot::Row(id) => cache.rows.iter().find(|r| r.id == id).map(|r| (r.path.clone(), r.size)),
         Hot::File { id, size, .. } | Hot::Folder { id, size, .. } => {
@@ -1583,9 +1598,16 @@ fn hover_line(cache: &Cache, hot: Hot, fallback: &str, view_size: u64) -> String
         _ => pair,
     };
     match pair {
-        Some((path, size)) if !path.is_empty() => format!("{path}   {}   {}", crate::human(size), model::percent_text(size, view_size)),
-        _ => fallback.to_string(),
+        Some((path, size)) if !path.is_empty() => Some(format!("{path}   {}   {}", crate::human(size), model::percent_text(size, view_size))),
+        _ => None,
     }
+}
+
+fn node_path_size(u: &Ui, id: u32) -> Option<(String, u64)> {
+    let scan = u.scan.as_ref()?;
+    let g = read_live(&scan.live)?;
+    let n = g.get(id)?;
+    Some((g.path_in(id, &u.root), n.size))
 }
 
 fn status_line(scan: &Option<Arc<Scan>>, files: u64, folders: u64, bytes: u64, partial: bool, rendering: bool, timings: Option<(u32, u32, u32, u32, i32, i32)>) -> String {
@@ -1700,26 +1722,39 @@ unsafe fn blit_map(dc: HDC, map: RECT) {
 }
 
 unsafe fn paint_marks(dc: HDC, map: RECT, selected: Option<u32>, folder: Option<u32>, hot: Hot, p: &crate::Palette) {
-    let accent = crate::live_accent();
-    let rect_of = |id: u32, folder_shape: bool| -> Option<RECT> {
+    let map_of = |x: i32, y: i32, w: i32, h: i32| RECT {
+        left: map.left + x,
+        top: map.top + y,
+        right: map.left + x + w,
+        bottom: map.top + y + h,
+    };
+    let bounds = |id: u32| -> Option<RECT> {
         UI.with(|u| {
             let u = u.borrow();
             let pic = u.map.as_ref()?;
-            let cell = pic.mosaic.cells.iter().find(|c| {
-                c.node == id && if folder_shape { c.kind == treemap::KIND_FRAME || c.kind == treemap::KIND_REST } else { c.kind == treemap::KIND_FILE }
-            })?;
-            Some(RECT {
-                left: map.left + cell.x,
-                top: map.top + cell.y,
-                right: map.left + cell.x + cell.w,
-                bottom: map.top + cell.y + cell.h,
-            })
+            let (x, y, w, h) = treemap::bounds_of(&pic.mosaic.cells, id)?;
+            Some(map_of(x, y, w, h))
         })
     };
+    let file_rect = |id: u32| -> Option<RECT> {
+        UI.with(|u| {
+            let u = u.borrow();
+            let pic = u.map.as_ref()?;
+            let cell = pic.mosaic.cells.iter().find(|c| c.node == id && c.kind == treemap::KIND_FILE)?;
+            Some(map_of(cell.x, cell.y, cell.w, cell.h))
+        })
+    };
+    // Dim everything around the selected folder so the region is obvious at a glance.
+    let region = folder.and_then(bounds).or_else(|| selected.and_then(bounds));
+    if let Some(hole) = region {
+        dim_outside(dc, map, hole);
+        contrast_frame(dc, hole, 3);
+    }
     if let Some(id) = selected {
-        let folder_shape = folder == Some(id);
-        if let Some(rect) = rect_of(id, folder_shape).or_else(|| rect_of(id, !folder_shape)) {
-            crate::frame(dc, rect, 2, accent);
+        if folder != Some(id) {
+            if let Some(rect) = file_rect(id).or_else(|| bounds(id)) {
+                contrast_frame(dc, rect, 2);
+            }
         }
     }
     let hover = match hot {
@@ -1729,6 +1764,45 @@ unsafe fn paint_marks(dc: HDC, map: RECT, selected: Option<u32>, folder: Option<
     if let Some(rect) = hover {
         crate::frame(dc, rect, 1, p.text);
     }
+}
+
+unsafe fn dim_outside(dc: HDC, map: RECT, hole: RECT) {
+    let mw = map.right - map.left;
+    let mh = map.bottom - map.top;
+    if mw < 2 || mh < 2 {
+        return;
+    }
+    let hole = RECT {
+        left: hole.left.max(map.left),
+        top: hole.top.max(map.top),
+        right: hole.right.min(map.right),
+        bottom: hole.bottom.min(map.bottom),
+    };
+    if hole.right - hole.left >= mw && hole.bottom - hole.top >= mh {
+        return;
+    }
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, map.left, map.top, map.right, map.bottom);
+    if hole.right > hole.left && hole.bottom > hole.top {
+        ExcludeClipRect(dc, hole.left, hole.top, hole.right, hole.bottom);
+    }
+    // Premultiplied ~55% black veil; the selected region stays full colour.
+    crate::blit_bgra(dc, map, 1, 1, &[0, 0, 0, 140]);
+    if saved != 0 {
+        let _ = RestoreDC(dc, saved);
+    }
+}
+
+unsafe fn contrast_frame(dc: HDC, rect: RECT, w: i32) {
+    let w = w.max(2);
+    let outer = RECT {
+        left: rect.left - 1,
+        top: rect.top - 1,
+        right: rect.right + 1,
+        bottom: rect.bottom + 1,
+    };
+    crate::frame(dc, outer, w, 0xFFFFFF);
+    crate::frame(dc, rect, w, 0x000000);
 }
 
 unsafe fn paint_legend(dc: HDC, cache: &Cache, filter: Option<&Highlight>, font: HFONT, p: &crate::Palette, _dark: bool) {

@@ -241,6 +241,28 @@ impl Mosaic {
     }
 }
 
+/// Pixel bounds of a node already on the map: the folder frame if we drew one,
+/// otherwise the union of that node's cells.
+pub(crate) fn bounds_of(cells: &[Cell], id: u32) -> Option<(i32, i32, i32, i32)> {
+    if let Some(c) = cells.iter().find(|c| c.node == id && c.kind == KIND_FRAME) {
+        return Some((c.x, c.y, c.w, c.h));
+    }
+    let mut acc: Option<(i32, i32, i32, i32)> = None;
+    for c in cells.iter().filter(|c| c.node == id) {
+        acc = Some(match acc {
+            None => (c.x, c.y, c.w, c.h),
+            Some((x, y, w, h)) => {
+                let l = x.min(c.x);
+                let t = y.min(c.y);
+                let r = (x + w).max(c.x + c.w);
+                let b = (y + h).max(c.y + c.h);
+                (l, t, r - l, b - t)
+            }
+        });
+    }
+    acc
+}
+
 /// What [`layout_mosaic`] needs from the scan tree. It never clones that tree.
 pub(crate) trait MosaicSrc {
     fn info(&self, id: u32) -> NodeInfo;
@@ -1120,6 +1142,28 @@ mod tests {
     }
 
     #[test]
+
+    #[test]
+    fn bounds_of_prefers_the_folder_frame() {
+        let cells = vec![
+            Cell { x: 0, y: 0, w: 40, h: 30, node: 1, ext: 0, size: 10, depth: 0, kind: KIND_FRAME, group: 0 },
+            Cell { x: 2, y: 2, w: 10, h: 8, node: 2, ext: 1, size: 6, depth: 1, kind: KIND_FILE, group: 0 },
+            Cell { x: 20, y: 2, w: 8, h: 8, node: 1, ext: 3, size: 2, depth: 0, kind: KIND_REST, group: 0 },
+        ];
+        assert_eq!(bounds_of(&cells, 1), Some((0, 0, 40, 30)));
+        assert_eq!(bounds_of(&cells, 2), Some((2, 2, 10, 8)));
+        assert_eq!(bounds_of(&cells, 9), None);
+    }
+
+    #[test]
+    fn bounds_of_unions_cells_when_there_is_no_frame() {
+        let cells = vec![
+            Cell { x: 10, y: 4, w: 6, h: 6, node: 4, ext: 1, size: 3, depth: 1, kind: KIND_FILE, group: 0 },
+            Cell { x: 20, y: 8, w: 5, h: 7, node: 4, ext: 2, size: 2, depth: 1, kind: KIND_REST, group: 0 },
+        ];
+        assert_eq!(bounds_of(&cells, 4), Some((10, 4, 15, 11)));
+    }
+
     fn hit_test_remainder_is_the_parent_folder() {
         let cells = [
             Cell { x: 0, y: 0, w: 20, h: 20, node: 0, ext: 0, size: 10, depth: 0, kind: KIND_FRAME, group: 0 },
