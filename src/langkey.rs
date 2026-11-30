@@ -2044,7 +2044,7 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "Small files",
     "Extensions",
     "Rendering",
-    "Open folder in Maguro",
+    "Open in Maguro",
     "Analyze this folder?",
     "A network folder may take a long time.",
     "Cancelling…",
