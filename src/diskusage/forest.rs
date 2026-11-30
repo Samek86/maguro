@@ -32,7 +32,7 @@ fn is_drive_only(s: &str) -> bool {
     t.len() == 2 && t.as_bytes()[1] == b':' && t.as_bytes()[0].is_ascii_alphabetic()
 }
 
-fn is_drive_root(s: &str) -> bool {
+pub(crate) fn is_drive_root(s: &str) -> bool {
     s.len() == 3 && s.as_bytes()[1] == b':' && s.as_bytes()[2] == b'\\' && s.as_bytes()[0].is_ascii_alphabetic()
 }
 

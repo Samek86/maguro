@@ -148,6 +148,8 @@ struct Cache {
     folders: u64,
     bytes: u64,
     partial: bool,
+    errors: u32,
+    unmeasured: Option<u64>,
     split_q: i32,
     geom: Geom,
 }
@@ -527,12 +529,12 @@ unsafe fn start_scan_with(hwnd: HWND, pane: usize, path: &str, restore: Option<m
         let ms = started.elapsed().as_millis() as u64;
         scan.elapsed_ms.store(ms, Ordering::Relaxed);
         scan.done.store(true, Ordering::Relaxed);
-        let (files, folders, bytes, partial) = live
+        let (files, folders, bytes, partial, errors) = live
             .read()
-            .map(|g| (g.root_files(), g.root_folders(), g.root_size(), g.partial))
+            .map(|g| (g.root_files(), g.root_folders(), g.root_size(), g.partial, g.errors))
             .unwrap_or_else(|e| {
                 let g = e.into_inner();
-                (g.root_files(), g.root_folders(), g.root_size(), g.partial)
+                (g.root_files(), g.root_folders(), g.root_size(), g.partial, g.errors)
             });
         scan.files.store(files, Ordering::Relaxed);
         scan.folders.store(folders, Ordering::Relaxed);
@@ -546,6 +548,7 @@ unsafe fn start_scan_with(hwnd: HWND, pane: usize, path: &str, restore: Option<m
             bytes,
             partial,
             cancel.load(Ordering::Relaxed),
+            errors,
         ));
         unsafe {
             let hwnd = HWND(hwnd_bits as *mut std::ffi::c_void);
@@ -1425,21 +1428,77 @@ fn on_move(h: HWND, pt: (i32, i32), from_send: bool) {
 fn tip_for(u: &Ui, hot: Hot) -> Option<(String, RECT, u64)> {
     let cache = u.cache.as_ref()?;
     match hot {
-        Hot::Row(id) => {
-            let row = cache.rows.iter().find(|r| r.id == Some(id))?;
-            let rect = row_rect(cache, u.scroll, id)?;
-            Some((tip_folder(row.path.clone(), row.size, row.files, row.folders, row.partial, cache.view_size, cache.root_size, &u.root), rect, tip_key(id, row.size)))
+        Hot::Row(idx) => {
+            let row = cache.rows.get(idx as usize)?;
+            let rect = row_rect(cache, u.scroll, idx)?;
+            Some((tip_row(row, cache), rect, tip_key(idx, row.size)))
         }
         Hot::File { id, rect, size } => {
             let (path, name, is_dir, files, folders, partial) = node_fields(u, id)?;
-            Some((tip_node(&path, &name, size, is_dir, files, folders, partial, cache.view_size, cache.root_size, &u.root), rect, tip_key(id, size)))
+            let (share, parent) = share_of_node(u, id, size);
+            Some((tip_node(&path, &name, size, is_dir, files, folders, partial, share, parent.as_deref()), rect, tip_key(id, size)))
         }
         Hot::Folder { id, rect, size } => {
             let (path, _, _, files, folders, partial) = node_fields(u, id)?;
-            Some((tip_folder(path, size, files, folders, partial, cache.view_size, cache.root_size, &u.root), rect, tip_key(id, size)))
+            let (share, parent) = share_of_node(u, id, size);
+            Some((tip_folder(path, size, files, folders, partial, share, parent.as_deref(), false), rect, tip_key(id, size)))
         }
         _ => None,
     }
+}
+
+fn share_of_node(u: &Ui, id: u32, fallback: u64) -> (u64, Option<String>) {
+    let Some(live) = display_live(u) else {
+        return (fallback, None);
+    };
+    let Some(g) = read_live(&live) else {
+        return (fallback, None);
+    };
+    let share = g.share_base(id);
+    let parent = g.parent(id).map(|p| g.path_in(p, &display_root(u)));
+    (if share > 0 { share } else { fallback }, parent)
+}
+
+fn tip_share_line(size: u64, share: u64, parent_path: Option<&str>) -> String {
+    let pct = model::percent_text(size, share);
+    if let Some(path) = parent_path.filter(|p| !p.is_empty()) {
+        crate::tf(crate::Key::DiskTipRoot, &[("pct", &pct), ("path", show_path(path))])
+    } else {
+        crate::tf(crate::Key::DiskTipHere, &[("pct", &pct)])
+    }
+}
+
+fn tip_row(row: &ForestRow, cache: &Cache) -> String {
+    let mut lines = vec![row.path.clone()];
+    if row.analyzed {
+        lines.push(crate::human(row.size));
+        if !row.is_drive {
+            let share = if row.bar_whole > 0 { row.bar_whole } else { row.size };
+            lines.push(tip_share_line(row.size, share, tree::parent_folder(&row.path).as_deref()));
+        }
+        lines.push(crate::tf(
+            crate::Key::DiskProgress,
+            &[("files", &row.files.to_string()), ("folders", &row.folders.to_string()), ("size", &crate::human(row.size))],
+        ));
+        if row.partial {
+            lines.push(crate::tr(crate::Key::DiskPartial).to_string());
+        }
+    } else if let Some(used) = row.drive_used {
+        lines.push(crate::human(used));
+    }
+    if row.is_drive {
+        if let (Some(used), Some(total)) = (row.drive_used, row.drive_total) {
+            lines.push(tip_share_line(used, total, Some(row.path.as_str())));
+        }
+        if row.analyzed && cache.errors > 0 {
+            lines.push(crate::tf(crate::Key::DiskUnreadFolders, &[("count", &cache.errors.to_string())]));
+        }
+        if let Some(n) = cache.unmeasured.filter(|_| row.analyzed) {
+            lines.push(crate::tf(crate::Key::DiskUnmeasured, &[("size", &crate::human(n))]));
+            lines.push(crate::tr(crate::Key::DiskUnmeasuredHint).to_string());
+        }
+    }
+    lines.join("\n")
 }
 
 fn node_fields(u: &Ui, id: u32) -> Option<(String, String, bool, u64, u64, bool)> {
@@ -1453,32 +1512,27 @@ fn tip_key(id: u32, size: u64) -> u64 {
     ((id as u64) << 32) ^ size.max(1)
 }
 
-fn tip_node(path: &str, name: &str, size: u64, is_dir: bool, files: u64, folders: u64, partial: bool, view_size: u64, root_size: u64, root: &str) -> String {
+fn tip_node(path: &str, name: &str, size: u64, is_dir: bool, files: u64, folders: u64, partial: bool, share: u64, parent_path: Option<&str>) -> String {
     let _ = name;
     if is_dir {
-        tip_folder(path.to_string(), size, files, folders, partial, view_size, root_size, root)
+        tip_folder(path.to_string(), size, files, folders, partial, share, parent_path, false)
     } else {
-        let mut lines = vec![path.to_string(), crate::human(size)];
-        lines.push(crate::tf(crate::Key::DiskTipHere, &[("pct", &model::percent_text(size, view_size))]));
-        if view_size != root_size {
-            lines.push(crate::tf(crate::Key::DiskTipRoot, &[("pct", &model::percent_text(size, root_size)), ("path", show_path(root))]));
-        }
+        let lines = vec![path.to_string(), crate::human(size), tip_share_line(size, share, parent_path)];
         lines.join("\n")
     }
 }
 
-fn tip_folder(path: String, size: u64, files: u64, folders: u64, partial: bool, view_size: u64, root_size: u64, root: &str) -> String {
-    let mut lines = vec![path, crate::human(size)];
-    lines.push(crate::tf(crate::Key::DiskTipHere, &[("pct", &model::percent_text(size, view_size))]));
-    if view_size != root_size {
-        lines.push(crate::tf(crate::Key::DiskTipRoot, &[("pct", &model::percent_text(size, root_size)), ("path", show_path(root))]));
-    }
+fn tip_folder(path: String, size: u64, files: u64, folders: u64, partial: bool, share: u64, parent_path: Option<&str>, hint: bool) -> String {
+    let mut lines = vec![path, crate::human(size), tip_share_line(size, share, parent_path)];
     lines.push(crate::tf(
         crate::Key::DiskProgress,
         &[("files", &files.to_string()), ("folders", &folders.to_string()), ("size", &crate::human(size))],
     ));
     if partial {
         lines.push(crate::tr(crate::Key::DiskPartial).to_string());
+    }
+    if hint {
+        lines.push(crate::tr(crate::Key::DiskUnmeasuredHint).to_string());
     }
     lines.join("\n")
 }
@@ -2082,6 +2136,8 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
             c.bytes = s.bytes;
             c.root_size = s.bytes;
             c.partial = s.partial;
+            c.errors = s.errors;
+            c.unmeasured = None;
         }
         if scan_map_due(u.rendering, u.map.is_none(), u.last_submit.elapsed().as_millis()) {
             return RenderAsk::Now;
@@ -2091,15 +2147,23 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
     let prev = u.cache.as_ref().map(|c| (c.view, c.geom.map.right - c.geom.map.left, c.geom.map.bottom - c.geom.map.top, c.rev));
     let view = u.nav.view;
     let (rows, need) = forest_tree_rows(u);
-    let (exts, view_size, root_size, files, folders, partial) = if scanning {
+    let (exts, view_size, root_size, files, folders, partial, errors) = if scanning {
         let s = snap.as_ref();
-        (Vec::new(), s.map(|s| s.bytes).unwrap_or(0), s.map(|s| s.bytes).unwrap_or(0), s.map(|s| s.files).unwrap_or(0), s.map(|s| s.folders).unwrap_or(0), s.is_some_and(|s| s.partial))
+        (Vec::new(), s.map(|s| s.bytes).unwrap_or(0), s.map(|s| s.bytes).unwrap_or(0), s.map(|s| s.files).unwrap_or(0), s.map(|s| s.folders).unwrap_or(0), s.is_some_and(|s| s.partial), s.map(|s| s.errors).unwrap_or(0))
     } else if let Some(g) = live.as_ref().and_then(|l| read_live(l)) {
-        (g.extension_totals(view), g.get(view).map(|n| n.size).unwrap_or(0), g.root_size(), g.root_files(), g.root_folders(), g.partial)
+        (g.extension_totals(view), g.get(view).map(|n| n.size).unwrap_or(0), g.root_size(), g.root_files(), g.root_folders(), g.partial, g.errors)
     } else if let Some(s) = snap.as_ref() {
-        (Vec::new(), s.bytes, s.bytes, s.files, s.folders, s.partial)
+        (Vec::new(), s.bytes, s.bytes, s.files, s.folders, s.partial, s.errors)
     } else {
-        (Vec::new(), 0, 0, 0, 0, false)
+        (Vec::new(), 0, 0, 0, 0, false, 0)
+    };
+    let unmeasured = if scanning {
+        None
+    } else {
+        let used = u.spaces.get(&forest::canon_path(&u.root)).or_else(|| u.spaces.get(&u.root)).and_then(|s| {
+            (s.state == SpaceState::Ready).then_some(s.used)
+        });
+        model::unmeasured_space(forest::is_drive_root(&forest::canon_path(&u.root)), used, root_size)
     };
     let geom = assemble_geom(h, rc, u.split, &exts, view_size);
     let map_w = geom.map.right - geom.map.left;
@@ -2117,6 +2181,8 @@ fn rebuild(u: &mut Ui, h: HWND, rc: RECT) -> RenderAsk {
         folders,
         bytes: root_size,
         partial,
+        errors,
+        unmeasured,
         split_q,
         geom,
     });
@@ -2375,8 +2441,8 @@ fn inside(r: RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
-fn row_rect(cache: &Cache, scroll: i32, id: u32) -> Option<RECT> {
-    let idx = cache.rows.iter().position(|r| r.id == Some(id))?;
+fn row_rect(cache: &Cache, scroll: i32, idx: u32) -> Option<RECT> {
+    let _ = cache.rows.get(idx as usize)?;
     let y = cache.geom.rows.top + idx as i32 * cache.geom.row_h - scroll;
     Some(RECT { left: cache.geom.rows.left, top: y, right: cache.geom.rows.right, bottom: y + cache.geom.row_h })
 }
@@ -2421,7 +2487,7 @@ fn paint(h: HWND, dc: HDC, rc: RECT) {
         paint_buttons(dc, h, cache, &snap, font);
         crate::text_path(dc, cache.geom.path, show_path(&snap.path), font, p.text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         let scan_status = status_line(&snap, cache);
-        let status = hover_line(cache, snap.hot, snap.selected, &scan_status, cache.view_size);
+        let status = hover_line(cache, snap.hot, snap.selected, &scan_status);
         crate::text_path(dc, cache.geom.status, &status, small, p.sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         paint_tree(dc, cache, snap.selected_path.as_deref(), snap.scroll, font, small, p, dark);
         let mid_scan = snap.scan.as_ref().is_some_and(|s| !s.done.load(Ordering::Relaxed) && !s.cancel.load(Ordering::Relaxed));
@@ -2436,48 +2502,93 @@ fn paint(h: HWND, dc: HDC, rc: RECT) {
     let _ = h;
 }
 
-fn hover_line(cache: &Cache, hot: Hot, selected: Option<u32>, fallback: &str, view_size: u64) -> String {
-    if let Some(line) = path_size_line(cache, hot, view_size) {
-        return line;
+fn result_extras(cache: &Cache) -> String {
+    let mut parts = Vec::new();
+    if cache.errors > 0 {
+        parts.push(crate::tf(crate::Key::DiskUnreadFolders, &[("count", &cache.errors.to_string())]));
+    }
+    if let Some(n) = cache.unmeasured {
+        parts.push(crate::tf(crate::Key::DiskUnmeasured, &[("size", &crate::human(n))]));
+    }
+    parts.join("  ")
+}
+
+fn with_extras(line: String, cache: &Cache) -> String {
+    let extra = result_extras(cache);
+    if extra.is_empty() || line.contains(&extra) {
+        line
+    } else {
+        format!("{line}  {extra}")
+    }
+}
+
+fn hover_line(cache: &Cache, hot: Hot, selected: Option<u32>, fallback: &str) -> String {
+    if let Some(line) = path_size_line(cache, hot) {
+        return with_extras(line, cache);
     }
     if let Some(id) = selected {
-        if let Some((path, size)) = UI.with(|u| node_path_size(&u.borrow(), id)) {
+        if let Some((path, size, share)) = UI.with(|u| node_path_share(&u.borrow(), id)) {
             if !path.is_empty() {
-                return format!("{path}   {}   {}", crate::human(size), model::percent_text(size, view_size));
+                return with_extras(
+                    format!("{path}   {}   {}", crate::human(size), model::percent_text(size, share)),
+                    cache,
+                );
             }
         }
     }
     fallback.to_string()
 }
 
-fn path_size_line(cache: &Cache, hot: Hot, view_size: u64) -> Option<String> {
-    let pair = match hot {
-        Hot::Row(idx) => cache.rows.get(idx as usize).map(|r| (r.path.clone(), r.size)),
+fn path_size_line(cache: &Cache, hot: Hot) -> Option<String> {
+    match hot {
+        Hot::Row(idx) => {
+            let row = cache.rows.get(idx as usize)?;
+            Some(row_hover_line(row))
+        }
         Hot::File { id, size, .. } | Hot::Folder { id, size, .. } => {
-            let path = cache.rows.iter().find(|r| r.id == Some(id)).map(|r| r.path.clone());
-            Some((path.unwrap_or_default(), size))
+            if let Some(row) = cache.rows.iter().find(|r| r.id == Some(id)) {
+                return Some(format!("{}   {}   {}", row.path, crate::human(size), model::percent_text(size, if row.bar_whole > 0 { row.bar_whole } else { size })));
+            }
+            let (path, share) = UI.with(|u| {
+                let u = u.borrow();
+                (path_of(&u, id), share_base_of(&u, id).unwrap_or(size))
+            });
+            if path.is_empty() {
+                None
+            } else {
+                Some(format!("{path}   {}   {}", crate::human(size), model::percent_text(size, share)))
+            }
         }
-        _ => None,
-    };
-    // File rows are not in the folder tree. Resolve the path when the row lookup missed.
-    let pair = match hot {
-        Hot::File { id, size, .. } | Hot::Folder { id, size, .. } if pair.as_ref().is_some_and(|(p, _)| p.is_empty()) => {
-            let path = UI.with(|u| path_of(&u.borrow(), id));
-            Some((path, size))
-        }
-        _ => pair,
-    };
-    match pair {
-        Some((path, size)) if !path.is_empty() => Some(format!("{path}   {}   {}", crate::human(size), model::percent_text(size, view_size))),
         _ => None,
     }
 }
 
-fn node_path_size(u: &Ui, id: u32) -> Option<(String, u64)> {
-    let scan = u.scan.as_ref()?;
-    let g = read_live(&scan.live)?;
+fn row_hover_line(row: &ForestRow) -> String {
+    let (shown, part, whole) = if row.is_drive {
+        let used = row.drive_used.unwrap_or(row.size);
+        (used, used, row.drive_total.unwrap_or(0))
+    } else {
+        let whole = if row.bar_whole > 0 { row.bar_whole } else { row.size };
+        (row.size, row.size, whole)
+    };
+    if whole > 0 {
+        format!("{}   {}   {}", row.path, crate::human(shown), model::percent_text(part, whole))
+    } else {
+        format!("{}   {}", row.path, crate::human(shown))
+    }
+}
+
+fn share_base_of(u: &Ui, id: u32) -> Option<u64> {
+    let live = display_live(u)?;
+    let g = read_live(&live)?;
+    Some(g.share_base(id))
+}
+
+fn node_path_share(u: &Ui, id: u32) -> Option<(String, u64, u64)> {
+    let live = display_live(u)?;
+    let g = read_live(&live)?;
     let n = g.get(id)?;
-    Some((g.path_in(id, &u.root), n.size))
+    Some((g.path_in(id, &display_root(u)), n.size, g.share_base(id)))
 }
 
 fn status_line(snap: &Snap, cache: &Cache) -> String {
@@ -2525,6 +2636,12 @@ fn status_line(snap: &Snap, cache: &Cache) -> String {
     let mut base = format!("{state}  {progress}  {}", model::elapsed_text(elapsed));
     if !done && !snap.reading.is_empty() {
         base = format!("{base}  {}", crate::tf(crate::Key::DiskReading, &[("path", show_path(&snap.reading))]));
+    }
+    if done && !cancelled {
+        let extra = result_extras(cache);
+        if !extra.is_empty() {
+            base = format!("{base}  {extra}");
+        }
     }
     if snap.rendering {
         return format!("{base}  {}", crate::tr(crate::Key::DiskRendering));

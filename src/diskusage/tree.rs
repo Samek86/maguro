@@ -48,6 +48,7 @@ pub struct ForestRow {
     pub placeholder: bool,
     pub drive_used: Option<u64>,
     pub drive_total: Option<u64>,
+    /// Size of this row's parent in the scanned tree (the row itself when it is the scan root).
     pub bar_whole: u64,
 }
 
@@ -96,7 +97,7 @@ pub fn expand_chain(path: &str) -> Vec<String> {
     chain
 }
 
-pub fn parent_folder(path: &str) -> Option<String> {
+pub(crate) fn parent_folder(path: &str) -> Option<String> {
     let path = forest::canon_path(path);
     if is_top(&path) {
         return None;
@@ -303,7 +304,7 @@ fn lookup_live(analyses: &[(&str, &Live)], root: &str, path: &str) -> Option<Liv
         folders: n.folders,
         partial: n.partial,
         has_sub: live.has_subfolder(id),
-        root_size: live.root_size(),
+        root_size: live.share_base(id),
     })
 }
 
@@ -451,6 +452,30 @@ mod tests {
         let other = rows.iter().find(|r| r.path.eq_ignore_ascii_case(r"C:\other")).unwrap();
         assert!(!other.analyzed);
         assert_eq!(other.size, 0);
+    }
+
+    #[test]
+    fn bar_whole_is_the_parent_in_the_scanned_tree() {
+        let mut live = Live::new(r"C:\");
+        let docs = live.add_dir(0, "docs");
+        live.add_file(docs, "x.txt", 100);
+        live.add_file(0, "root.txt", 50);
+        let drives = vec![seed(r"C:\", Some(b'C'), DriveKind::Fixed)];
+        let spaces = HashMap::new();
+        let listings = HashMap::new();
+        let mut expanded = HashSet::new();
+        expanded.insert(r"C:\".into());
+        expanded.insert(r"C:\docs".into());
+        let analyses = [(r"C:\", &live)];
+        let input = ForestInput { drives: &drives, spaces: &spaces, listings: &listings, analyses: &analyses, expanded: &expanded };
+        let (rows, _) = forest_rows(input);
+        let drive = rows.iter().find(|r| r.path.eq_ignore_ascii_case(r"C:\")).unwrap();
+        assert_eq!(drive.size, 150);
+        assert_eq!(drive.bar_whole, 150);
+        let docs = rows.iter().find(|r| r.path.eq_ignore_ascii_case(r"C:\docs")).unwrap();
+        assert_eq!(docs.size, 100);
+        assert_eq!(docs.bar_whole, 150);
+        assert_eq!(model::percent_text(docs.size, docs.bar_whole), "67%");
     }
 
     #[test]
