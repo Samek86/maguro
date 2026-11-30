@@ -211,6 +211,7 @@ fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             // A network drive or subst sends no device message. Look again when Maguro comes forward.
             WM_ACTIVATEAPP => {
+                crate::pane::dark_sel::on_front();
                 // The chord hold ends when its vk is already up. The key-up may belong to another app.
                 crate::keys::release_global_on_activate();
                 if wp.0 != 0 {
@@ -271,7 +272,9 @@ fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             WM_TIMER if wp.0 == TIMER_SHELL => on_shell_timer(h),
             WM_TIMER if wp.0 == TIMER_TAB_SWITCH => on_tab_switch_timer(h),
             WM_TIMER if crate::pane::marks_overlay::on_timer(h, wp.0) => {}
+            WM_TIMER if crate::pane::dark_sel::on_timer(h, wp.0) => {}
             crate::pane::marks_overlay::WM_STAR => crate::pane::marks_overlay::on_snapshot(h),
+            crate::pane::dark_sel::WM_DARKSEL => crate::pane::dark_sel::on_ready(h),
             WM_SETCURSOR if wp.0 == h.0 as usize && (lp.0 & 0xffff) as u32 == HTCLIENT => {
                 let Some(d) = app(|a| a.drag).or_else(|| cursor_for(h)) else {
                     return DefWindowProcW(h, msg, wp, lp);
@@ -598,6 +601,7 @@ fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return LRESULT(1);
             }
             WM_ACTIVATE => {
+                crate::pane::dark_sel::on_front();
                 // Back in front: refresh Explorer pins and favourite files if either group is open.
                 // Debounced in request_pins. One read fills both lists.
                 let (state, min) = ((wp.0 & 0xffff) as u32, (wp.0 >> 16) & 0xffff != 0);
@@ -671,6 +675,7 @@ fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 let r = &*(lp.0 as *const RECT);
                 _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 crate::pane::marks_overlay::on_dpi();
+                crate::pane::dark_sel::on_dpi();
             }
             // Restart or sign-out does not send WM_CLOSE. Saving here keeps the last folders.
             WM_ENDSESSION if wp.0 != 0 => {
@@ -793,8 +798,10 @@ fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     let handles = drop_current_desk();
                     release_desk_handles(handles.0, handles.1, handles.2, handles.3, handles.4);
                 }
+                crate::pane::dark_sel::drop_window(h);
                 if window_count() == 0 {
                     crate::pane::marks_overlay::shutdown();
+                    crate::pane::dark_sel::shutdown();
                     crate::watch::shutdown();
                     crate::basket::close();
                     crate::marks::close_list();

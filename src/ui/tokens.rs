@@ -139,6 +139,50 @@ pub(crate) const ICON_PRESSED_DARK: f32 = 0.18;
 pub(crate) const MIST_LIGHT: f32 = 0.16;
 pub(crate) const MIST_DARK: f32 = 0.22;
 
+/// Dark Explorer list background. The folder pane's DirectUIHWND paints this.
+pub(crate) const DARK_LIST_BG: u32 = 0x202020;
+/// Accent mixed into [`DARK_LIST_BG`] for the focused selection fill.
+pub(crate) const DARK_LIST_SEL_MIX: f32 = 0.45;
+/// Unfocused selection fill `#45484E`.
+pub(crate) const DARK_LIST_SEL_IDLE: u32 = 0x45484E;
+/// Unfocused selection bar `#9AA0A8`.
+pub(crate) const DARK_LIST_SEL_IDLE_BAR: u32 = 0x9AA0A8;
+/// Focused selection under the pointer `#146484`.
+pub(crate) const DARK_LIST_SEL_HOVER: u32 = 0x146484;
+/// Unfocused selection under the pointer `#4C4F56`.
+pub(crate) const DARK_LIST_SEL_IDLE_HOVER: u32 = 0x4C4F56;
+
+/// Focused dark-list fill: [`DARK_LIST_BG`] mixed with `accent` at [`DARK_LIST_SEL_MIX`].
+pub(crate) fn dark_list_sel_fill(accent: u32) -> u32 {
+    crate::blend(DARK_LIST_BG, accent, DARK_LIST_SEL_MIX)
+}
+
+/// Focused bar follows the live accent. Unfocused bar stays grey.
+pub(crate) fn dark_list_sel_bar(accent: u32) -> u32 {
+    accent
+}
+
+/// Fill and bar for one dark folder-list selection. `hover` only changes the fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DarkListSel {
+    pub fill: u32,
+    pub bar: u32,
+}
+
+pub(crate) fn dark_list_sel(focused: bool, hover: bool, accent: u32) -> DarkListSel {
+    if focused {
+        DarkListSel {
+            fill: if hover { DARK_LIST_SEL_HOVER } else { dark_list_sel_fill(accent) },
+            bar: dark_list_sel_bar(accent),
+        }
+    } else {
+        DarkListSel {
+            fill: if hover { DARK_LIST_SEL_IDLE_HOVER } else { DARK_LIST_SEL_IDLE },
+            bar: DARK_LIST_SEL_IDLE_BAR,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Tokens {
     pub bg: u32,
@@ -292,5 +336,28 @@ mod tests {
         assert_eq!(tier_heights(-12, 192), (-14, -12));
         assert_eq!(bump_lf_height(12, 96), 13);
         assert_eq!(bump_lf_height(0, 96), 0);
+    }
+
+    #[test]
+    fn dark_list_selection_follows_the_accent_and_keeps_idle_colours() {
+        assert_eq!(DARK_LIST_BG, 0x202020);
+        assert_eq!(dark_list_sel_fill(ACCENT), 0x165772);
+        assert_eq!(dark_list_sel_fill(ACCENT), crate::blend(DARK_LIST_BG, ACCENT, 0.45));
+        let live = crate::live_accent();
+        let focused = dark_list_sel(true, false, live);
+        assert_eq!(focused.bar, live);
+        assert_eq!(dark_list_sel(true, false, ACCENT).fill, 0x165772);
+        assert_eq!(dark_list_sel(true, false, ACCENT).bar, 0x0A9BD6);
+        assert_eq!(dark_list_sel(false, false, ACCENT).fill, 0x45484E);
+        assert_eq!(dark_list_sel(false, false, ACCENT).bar, 0x9AA0A8);
+        assert_eq!(dark_list_sel(true, true, ACCENT).fill, 0x146484);
+        assert_eq!(dark_list_sel(true, true, ACCENT).bar, ACCENT);
+        assert_eq!(dark_list_sel(false, true, ACCENT).fill, 0x4C4F56);
+        assert_eq!(dark_list_sel(false, true, 0xC42B1C).bar, 0x9AA0A8);
+        let custom = 0xC42B1Cu32;
+        assert_eq!(dark_list_sel(true, false, custom).fill, crate::blend(DARK_LIST_BG, custom, DARK_LIST_SEL_MIX));
+        assert_eq!(dark_list_sel(true, false, custom).bar, custom);
+        assert_ne!(DARK_TOKENS.sel_mist(), dark_list_sel_fill(ACCENT));
+        assert_ne!(LIGHT_TOKENS.sel_mist(), dark_list_sel_fill(ACCENT));
     }
 }

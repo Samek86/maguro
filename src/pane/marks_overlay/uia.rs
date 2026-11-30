@@ -342,7 +342,7 @@ fn is_image_class(class_name: &str) -> bool {
     lower.contains("image") || lower.contains("thumb") || lower == "icon"
 }
 
-fn item_condition(auto: &IUIAutomation) -> windows::core::Result<windows::Win32::UI::Accessibility::IUIAutomationCondition> {
+pub(crate) fn item_condition(auto: &IUIAutomation) -> windows::core::Result<windows::Win32::UI::Accessibility::IUIAutomationCondition> {
     let mut class_var = variant_bstr("UIItem");
     let class_cond = unsafe { auto.CreatePropertyCondition(UIA_ClassNamePropertyId, &class_var)? };
     clear_variant(&mut class_var);
@@ -352,7 +352,7 @@ fn item_condition(auto: &IUIAutomation) -> windows::core::Result<windows::Win32:
     unsafe { auto.CreateOrCondition(&class_cond, &type_cond) }
 }
 
-fn refine_viewport(auto: &IUIAutomation, list: &IUIAutomationElement) -> IRect {
+pub(crate) fn refine_viewport(auto: &IUIAutomation, list: &IUIAutomationElement) -> IRect {
     let mut viewport = unsafe { list.CurrentBoundingRectangle() }.map(rect_of).unwrap_or(IRect::EMPTY);
     if viewport.is_degenerate() {
         return viewport;
@@ -401,7 +401,7 @@ fn items_class(class_name: &str) -> bool {
     lower.contains("itemsview") || lower == "directuihwnd" || lower == "syslistview32"
 }
 
-fn find_items_view(auto: &IUIAutomation, hwnd: HWND) -> windows::core::Result<(IUIAutomationElement, String)> {
+pub(crate) fn find_items_view(auto: &IUIAutomation, hwnd: HWND) -> windows::core::Result<(IUIAutomationElement, String)> {
     let root = unsafe { auto.ElementFromHandle(hwnd)? };
     let own = unsafe { root.CurrentClassName() }.map(|v| v.to_string()).unwrap_or_default();
     if items_class(&own) {

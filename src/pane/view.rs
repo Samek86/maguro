@@ -1007,6 +1007,7 @@ pub(crate) unsafe fn set_active(i: usize) {
         for h in hs.into_iter().flatten() {
             repaint_header(h);
         }
+        super::dark_sel::on_active(old, i);
         if let Some(item) = view_of::<IFolderView2>(i).and_then(|fv| fv.GetFolder::<IShellItem>().ok()) {
             sync_tree(&item);
         }
@@ -1131,6 +1132,7 @@ pub(crate) unsafe fn set_accent(c: u32) {
     }
     drop_group_brushes();
     settings::redraw();
+    super::dark_sel::on_accent();
 }
 
 // The hosted Explorer list ignores the app-wide dark mode, so its (new, per folder) list view is dyed here.
@@ -1164,6 +1166,7 @@ pub(crate) unsafe fn dark_list(pane: HWND) {
         theme_tip(tip, true);
         _ = InvalidateRect(Some(*lv), None, true);
     }
+    super::dark_sel::on_dark(pane);
 }
 
 /// Puts a list back to the light-theme colours. Subclasses stay, and they do nothing while dark mode is off.
@@ -1186,6 +1189,7 @@ pub(crate) unsafe fn light_list(pane: HWND) {
         theme_tip(tip, false);
         _ = InvalidateRect(Some(*lv), None, true);
     }
+    super::dark_sel::on_light(pane);
 }
 
 /// DefView, its list, the items-view surface, and the column header under one pane.
@@ -1344,7 +1348,14 @@ unsafe fn dark_view_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _a1: u
             return LRESULT(r.0 | CDRF_NOTIFYITEMDRAW as isize);
         }
         if stage & CDDS_ITEMPREPAINT.0 == CDDS_ITEMPREPAINT.0 {
-            (cd.clrText, cd.clrTextBk) = (cref(pal().text), cref(pal().card));
+            let selected = cd.nmcd.uItemState.0 & CDIS_SELECTED.0 != 0
+                || super::dark_sel::list_row_selected(cd.nmcd.hdr.hwndFrom, cd.nmcd.dwItemSpec);
+            let bk = if selected {
+                super::dark_sel::list_text_bk(cd.nmcd.hdr.hwndFrom)
+            } else {
+                cref(pal().card)
+            };
+            (cd.clrText, cd.clrTextBk) = (cref(pal().text), bk);
             if stage & CDDS_SUBITEM.0 == 0 {
                 return LRESULT(r.0 | CDRF_NOTIFYSUBITEMDRAW as isize);
             }
