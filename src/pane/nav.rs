@@ -2394,6 +2394,7 @@ pub(crate) unsafe fn commit_pane_view(i: usize, mode: i32, icon: i32) {
         note_save();
         ensure_show_sel(&fv);
         super::marks_overlay::on_view_mode(i);
+        super::dark_sel::on_view_mode(i);
         return;
     };
     let mut snap = app(|a| {
@@ -2445,6 +2446,7 @@ pub(crate) unsafe fn commit_pane_view(i: usize, mode: i32, icon: i32) {
     });
     ensure_show_sel(&fv);
     super::marks_overlay::on_view_mode(i);
+    super::dark_sel::on_view_mode(i);
 }
 
 /// Put Name, Date modified, Size on the view once. A later timer may fix a floored width.
@@ -3603,6 +3605,7 @@ unsafe fn on_nav_impl(i: usize, pidl: *const ITEMIDLIST) {
     super::recent::on_arrived(i, &parse);
     crate::shell::listsync::retarget(app(|a| a.main));
     super::marks_overlay::on_arrived(i);
+    super::dark_sel::on_arrived(i);
     crate::marks::follow::on_folder_shown(&here);
 }
 
@@ -3663,6 +3666,7 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
         }
         mark_nav_busy(i, NavBusyStep::Start);
         unsafe { super::marks_overlay::on_leaving(i) };
+        unsafe { super::dark_sel::on_leaving(i) };
         pane_left(i);
         unsafe {
             // The shell is browsing. A share resolve still out for this pane is stale.
@@ -3712,6 +3716,7 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
             forget_pane_list(i);
             schedule_pane_drop(i);
             super::marks_overlay::on_view_mode(i);
+            super::dark_sel::on_view_mode(i);
             // Born hidden when this switch created the browser, so the view cannot
             // copy the previous tab's list. `note_shell_ready` shows it.
             if let Some(sv) = sv.as_ref() {
@@ -4832,6 +4837,7 @@ impl ICommDlgBrowser_Impl for Host_Impl {
             let slot = self.0.load(Ordering::SeqCst);
             SEL_REV[slot].fetch_add(1, Ordering::Relaxed); // same count, other items: the status line still updates
             unsafe { note_preview(slot) };
+            super::dark_sel::on_selection(slot);
         }
         Ok(())
     }

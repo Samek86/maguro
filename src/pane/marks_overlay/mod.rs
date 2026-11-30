@@ -4,10 +4,10 @@
 //! and only after this folder's mark index is non-empty. Scrolling hides the stars
 //! at once; one read runs 130 ms after the last scroll event.
 
-mod geom;
+pub(crate) mod geom;
 mod overlay;
 mod star_draw;
-mod uia;
+pub(crate) mod uia;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -858,8 +858,14 @@ unsafe fn star_sub_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, pane: usize)
     let main = GetAncestor(h, GA_ROOT);
     if !main.0.is_null() && pane < MAXP {
         match msg {
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_VSCROLL | WM_HSCROLL => on_scroll(main, pane),
-            WM_KEYDOWN if scroll_key(wp.0 as u16) && !rename_open(main, pane) => on_scroll(main, pane),
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_VSCROLL | WM_HSCROLL => {
+                super::dark_sel::note_scroll(main, pane);
+                on_scroll(main, pane);
+            }
+            WM_KEYDOWN if scroll_key(wp.0 as u16) && !rename_open(main, pane) => {
+                super::dark_sel::note_scroll(main, pane);
+                on_scroll(main, pane);
+            }
             WM_SIZE | WM_MOVE => {
                 let sizing = with_ctl(|ctl| ctl.wins.get(&hwnd_bits(main)).is_some_and(|w| w.sizing));
                 if !sizing {
