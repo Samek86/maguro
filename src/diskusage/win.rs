@@ -10,9 +10,9 @@
 //!
 //! Click a leaf or a folder frame to select it, expand the left tree to its folder,
 //! and dim the rest of the map around that folder. A file click names the file in the status line.
-//! Right-click a map item or a tree row to select it the same way, then open a menu with
-//! Open in Maguro, Show in Explorer, and copy path, then Explorer file ops and our Recycle Bin
-//! delete, then Properties.
+//! Right-click a map item or a tree row to select it the same way, then open a short menu of
+//! our own commands only (Open on a file, Open in Maguro, Show in Explorer, copy path,
+//! Recycle Bin delete, and Properties). Explorer shell items are not included.
 //! Double-click a folder to zoom in. Double-click a file to open it. Hover uses the
 //! `WM_MOUSEMOVE` lParam. The title and the top-bar path follow `Ui.nav.view`.
 //! Refresh or F5 rescans the covering analysis root and keeps the current folder when it still exists.
@@ -26,7 +26,9 @@ use std::time::Instant;
 
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, ShellExecuteW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
+};
 
 use crate::px;
 use super::drives::{self, DriveSeed};
@@ -48,6 +50,8 @@ const ID_DISK_OPEN: usize = 0x8101;
 const ID_DISK_DELETE: usize = 0x8102;
 const ID_DISK_COPY: usize = 0x8103;
 const ID_DISK_EXPLORER: usize = 0x8104;
+const ID_DISK_OPEN_DEFAULT: usize = 0x8105;
+const ID_DISK_PROPS: usize = 0x8106;
 const TIMER_POLL: usize = 1;
 const TIMER_REVEAL: usize = 3;
 const TIMER_RENDER: usize = 4;
@@ -1768,166 +1772,13 @@ fn on_right(h: HWND, pt: (i32, i32)) {
     }
 }
 
-fn is_shell_delete_verb(verb: &str) -> bool {
-    super::ctxorder::is_shell_delete_verb(verb)
-}
-
-unsafe fn strip_shell_delete(menu: HMENU, cm: &IContextMenu) {
-    let n = GetMenuItemCount(Some(menu));
-    if n <= 0 {
-        return;
-    }
-    for i in (0..n).rev() {
-        let id = GetMenuItemID(menu, i);
-        if id == 0 || id >= 0x8000 {
-            continue;
-        }
-        let verb = crate::shell::cmd_verb(cm, (id - 1) as usize);
-        if is_shell_delete_verb(&verb) {
-            let _ = DeleteMenu(menu, i as u32, MF_BYPOSITION);
-        }
-    }
-}
-
-unsafe fn invoke_shell_item(owner: HWND, cm: &IContextMenu, offset: usize) {
-    let mut ici = CMINVOKECOMMANDINFOEX {
-        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-        hwnd: owner,
-        lpVerb: PCSTR(offset as *const u8),
-        lpVerbW: PCWSTR(offset as *const u16),
-        nShow: SW_SHOWNORMAL.0 as i32,
-        ..Default::default()
-    };
-    if GetKeyState(VK_SHIFT.0 as i32) < 0 {
-        ici.fMask |= CMIC_MASK_SHIFT_DOWN;
-    }
-    if GetKeyState(VK_CONTROL.0 as i32) < 0 {
-        ici.fMask |= CMIC_MASK_CONTROL_DOWN;
-    }
-    let _ = cm.InvokeCommand(&ici as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO);
-}
-
-unsafe fn menu_sep(menu: HMENU, pos: u32) -> bool {
-    let mut info = MENUITEMINFOW {
-        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-        fMask: MIIM_FTYPE,
-        ..Default::default()
-    };
-    GetMenuItemInfoW(menu, pos, true, &mut info).is_ok() && info.fType.0 & MFT_SEPARATOR.0 != 0
-}
-
-struct SavedItem {
-    ftype: MENU_ITEM_TYPE,
-    fstate: MENU_ITEM_STATE,
-    id: u32,
-    submenu: HMENU,
-    checked: HBITMAP,
-    unchecked: HBITMAP,
-    data: usize,
-    bmp: HBITMAP,
-    text: Vec<u16>,
-}
-
-unsafe fn snapshot_item(menu: HMENU, pos: u32) -> Option<SavedItem> {
-    let mut buf = [0u16; 512];
-    let mut info = MENUITEMINFOW {
-        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-        fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_DATA | MIIM_BITMAP | MIIM_CHECKMARKS | MIIM_STRING,
-        dwTypeData: PWSTR(buf.as_mut_ptr()),
-        cch: (buf.len() - 1) as u32,
-        ..Default::default()
-    };
-    if GetMenuItemInfoW(menu, pos, true, &mut info).is_err() {
-        info.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_DATA | MIIM_BITMAP | MIIM_CHECKMARKS;
-        info.dwTypeData = PWSTR(std::ptr::null_mut());
-        info.cch = 0;
-        if GetMenuItemInfoW(menu, pos, true, &mut info).is_err() {
-            return None;
-        }
-    }
-    let n = (info.cch as usize).min(buf.len());
-    let mut text: Vec<u16> = buf[..n].iter().copied().take_while(|&c| c != 0).collect();
-    if info.fMask.0 & MIIM_STRING.0 != 0 && !text.is_empty() {
-        text.push(0);
-    } else {
-        text.clear();
-    }
-    Some(SavedItem {
-        ftype: info.fType,
-        fstate: info.fState,
-        id: info.wID,
-        submenu: info.hSubMenu,
-        checked: info.hbmpChecked,
-        unchecked: info.hbmpUnchecked,
-        data: info.dwItemData,
-        bmp: info.hbmpItem,
-        text,
-    })
-}
-
-unsafe fn append_saved(menu: HMENU, item: &SavedItem) {
-    let string_item = item.ftype.0 & (MFT_SEPARATOR.0 | MFT_OWNERDRAW.0 | MFT_BITMAP.0) == 0;
-    let mut text = if item.text.is_empty() { vec![0u16] } else { item.text.clone() };
-    let mut mask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_DATA | MIIM_BITMAP | MIIM_CHECKMARKS;
-    if !item.submenu.0.is_null() {
-        mask |= MIIM_SUBMENU;
-    }
-    if string_item || item.text.len() > 1 {
-        mask |= MIIM_STRING;
-    }
-    let info = MENUITEMINFOW {
-        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-        fMask: mask,
-        fType: item.ftype,
-        fState: item.fstate,
-        wID: item.id,
-        hSubMenu: item.submenu,
-        hbmpChecked: item.checked,
-        hbmpUnchecked: item.unchecked,
-        dwItemData: item.data,
-        dwTypeData: PWSTR(text.as_mut_ptr()),
-        cch: text.len().saturating_sub(1) as u32,
-        hbmpItem: item.bmp,
-    };
-    let pos = GetMenuItemCount(Some(menu)).max(0) as u32;
-    let _ = InsertMenuItemW(menu, pos, true, &info);
-}
-
-fn shell_verb_at(menu: HMENU, pos: i32, cm: Option<&IContextMenu>) -> String {
-    let Some(cm) = cm else { return String::new() };
-    let id = unsafe { GetMenuItemID(menu, pos) };
-    if id == 0 || id == u32::MAX || id >= 0x8000 {
-        return String::new();
-    }
-    unsafe { crate::shell::cmd_verb(cm, (id - 1) as usize) }
-}
-
-/// Rebuild the popup: app open/show/copy-path, then Explorer file ops plus leftover
-/// shell items and our Recycle Bin delete, then Properties. Shell items are found by
-/// verb, not by the position QueryContextMenu happened to use.
-unsafe fn arrange_disk_ctx_menu(menu: HMENU, cm: Option<&IContextMenu>) {
-    use super::ctxorder::{order_disk_ctx, classify_shell_item, ShellKind, Row};
-    let n = GetMenuItemCount(Some(menu)).max(0);
-    let mut kinds = Vec::new();
-    let mut items = Vec::new();
-    for i in 0..n {
-        if menu_sep(menu, i as u32) {
-            continue;
-        }
-        let Some(item) = snapshot_item(menu, i as u32) else { continue };
-        let label = String::from_utf16_lossy(&item.text).trim_end_matches('\0').to_string();
-        let kind = classify_shell_item(&shell_verb_at(menu, i, cm), &label);
-        if kind == ShellKind::Delete {
-            continue;
-        }
-        kinds.push(kind);
-        items.push(item);
-    }
-    for i in (0..n).rev() {
-        let _ = RemoveMenu(menu, i as u32, MF_BYPOSITION);
-    }
-    for row in order_disk_ctx(&kinds) {
+unsafe fn fill_disk_item_menu(menu: HMENU, is_dir: bool) {
+    use super::ctxorder::{disk_item_menu, Row};
+    for row in disk_item_menu(is_dir) {
         match row {
+            Row::OpenDefault => {
+                let _ = AppendMenuW(menu, MF_STRING, ID_DISK_OPEN_DEFAULT, &HSTRING::from(crate::tr(crate::Key::Open)));
+            }
             Row::OpenInMaguro => {
                 let _ = AppendMenuW(menu, MF_STRING, ID_DISK_OPEN, &HSTRING::from(crate::tr(crate::Key::DiskOpenInMaguro)));
             }
@@ -1940,26 +1791,11 @@ unsafe fn arrange_disk_ctx_menu(menu: HMENU, cm: Option<&IContextMenu>) {
             Row::Delete => {
                 let _ = AppendMenuW(menu, MF_STRING, ID_DISK_DELETE, &HSTRING::from(crate::tr(crate::Key::Delete)));
             }
+            Row::Properties => {
+                let _ = AppendMenuW(menu, MF_STRING, ID_DISK_PROPS, &HSTRING::from(crate::tr(crate::Key::Properties)));
+            }
             Row::Sep => {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            }
-            Row::SendTo | Row::Cut | Row::Copy | Row::Shortcut | Row::Properties => {
-                let want = match row {
-                    Row::SendTo => ShellKind::SendTo,
-                    Row::Cut => ShellKind::Cut,
-                    Row::Copy => ShellKind::Copy,
-                    Row::Shortcut => ShellKind::Shortcut,
-                    Row::Properties => ShellKind::Properties,
-                    _ => unreachable!(),
-                };
-                if let Some(i) = kinds.iter().position(|k| *k == want) {
-                    append_saved(menu, &items[i]);
-                }
-            }
-            Row::Other(i) => {
-                if let Some(item) = items.get(i) {
-                    append_saved(menu, item);
-                }
             }
         }
     }
@@ -1967,21 +1803,10 @@ unsafe fn arrange_disk_ctx_menu(menu: HMENU, cm: Option<&IContextMenu>) {
 
 unsafe fn popup_disk_item(h: HWND, at: POINT, is_dir: bool, path: &str, name: &str, _id: u32, size: u64) {
     let Ok(menu) = CreatePopupMenu() else { return };
-    let cm = crate::shell::menu_for_paths(&[path.to_string()]);
-    if let Some(cm) = cm.as_ref() {
-        let mut flags = CMF_EXPLORE | CMF_ITEMMENU;
-        if GetKeyState(VK_SHIFT.0 as i32) < 0 {
-            flags |= CMF_EXTENDEDVERBS;
-        }
-        let hr = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, flags);
-        if hr.is_ok() {
-            strip_shell_delete(menu, cm);
-            crate::shell::ctxmenu::normalize_menu(menu);
-        }
-    }
-    arrange_disk_ctx_menu(menu, cm.as_ref());
+    fill_disk_item_menu(menu, is_dir);
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, None, h, None).0;
     match cmd {
+        c if c == ID_DISK_OPEN_DEFAULT as i32 => open_default(h, path),
         c if c == ID_DISK_OPEN as i32 => {
             if is_dir {
                 open_folder(h, path);
@@ -1992,15 +1817,7 @@ unsafe fn popup_disk_item(h: HWND, at: POINT, is_dir: bool, path: &str, name: &s
         c if c == ID_DISK_DELETE as i32 => confirm_and_delete(h, path, size),
         c if c == ID_DISK_COPY as i32 => copy_path_text(h, path),
         c if c == ID_DISK_EXPLORER as i32 => show_explorer(path, is_dir),
-        c if c > 0 && (c as u32) < 0x8000 => {
-            if let Some(cm) = cm.as_ref() {
-                let offset = (c as u32 - 1) as usize;
-                let verb = crate::shell::cmd_verb(cm, offset);
-                if !is_shell_delete_verb(&verb) {
-                    invoke_shell_item(h, cm, offset);
-                }
-            }
-        }
+        c if c == ID_DISK_PROPS as i32 => show_properties(h, path),
         _ => {}
     }
     let _ = DestroyMenu(menu);
@@ -2189,6 +2006,21 @@ fn show_explorer(path: &str, is_dir: bool) {
     let param = format!("/select,\"{}\"", path.replace('"', ""));
     let param = HSTRING::from(param);
     unsafe { let _ = ShellExecuteW(None, w!("open"), w!("explorer.exe"), &param, PCWSTR::null(), SW_SHOWNORMAL); }
+}
+
+
+fn show_properties(owner: HWND, path: &str) {
+    let file = HSTRING::from(path);
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd: owner,
+        lpVerb: w!("properties"),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { let _ = ShellExecuteExW(&mut sei); }
 }
 
 fn resolve_pane(origin: usize) -> usize {
