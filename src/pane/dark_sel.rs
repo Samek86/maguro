@@ -49,9 +49,9 @@ pub(crate) fn bar_px(dpi: i32) -> i32 {
     crate::px(dpi, BAR_DIP).max(1)
 }
 
-/// The app is in front and keyboard focus is inside this list.
-pub(crate) fn focus_state(app_active: bool, focus_in_list: bool) -> bool {
-    app_active && focus_in_list
+/// The app is in front and this list belongs to the active pane.
+pub(crate) fn focus_state(app_active: bool, active_pane: bool) -> bool {
+    app_active && active_pane
 }
 
 pub(crate) fn list_focused(list: HWND) -> bool {
@@ -64,9 +64,8 @@ pub(crate) fn list_focused(list: HWND) -> bool {
             return false;
         }
         let front = GetForegroundWindow() == main || GetActiveWindow() == main;
-        let focus = GetFocus();
-        let inside = focus == list || IsChild(list, focus).as_bool();
-        focus_state(front, inside)
+        let _ = crate::bind_hwnd(main);
+        focus_state(front, crate::app(|a| crate::pane_at(a, list) == Some(a.s.active)))
     }
 }
 
@@ -450,7 +449,8 @@ fn enqueue(main: HWND, pane: usize, dui: HWND) {
     }
     let (mode, icon, dpi) = unsafe { mode_icon_dpi(pane, dui) };
     let view = unsafe { shell_view(pane) };
-    let target = if view.0.is_null() { dui } else { view };
+    // UIA reads the items view from the list window itself, as the mark stars do.
+    let target = if dui.0.is_null() { view } else { dui };
     let bits = hwnd_bits(dui);
     let epoch = with_state(bits, |state| {
         state.main = hwnd_bits(main);
@@ -473,6 +473,21 @@ fn enqueue(main: HWND, pane: usize, dui: HWND) {
 fn schedule(main: HWND, pane: usize) {
     if dark_on() && pane < crate::MAXP {
         arm(main, TIMER_SEL + pane, SEL_MS);
+    }
+}
+
+/// The active pane moved. Both panes repaint their stored rows in the new focus colours.
+pub(crate) unsafe fn on_active(old: usize, new: usize) {
+    if !dark_on() {
+        return;
+    }
+    for pane in [old, new] {
+        if pane >= crate::MAXP {
+            continue;
+        }
+        let Some(dui) = items_dui(pane) else { continue };
+        let rows = with_state(hwnd_bits(dui), |state| state.rows.clone());
+        invalidate_rows(dui, &rows);
     }
 }
 
@@ -1357,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_is_the_active_app_and_the_list() {
+    fn focus_is_the_active_app_and_the_active_pane() {
         assert!(focus_state(true, true));
         assert!(!focus_state(false, true));
         assert!(!focus_state(true, false));

@@ -1007,6 +1007,7 @@ pub(crate) unsafe fn set_active(i: usize) {
         for h in hs.into_iter().flatten() {
             repaint_header(h);
         }
+        super::dark_sel::on_active(old, i);
         if let Some(item) = view_of::<IFolderView2>(i).and_then(|fv| fv.GetFolder::<IShellItem>().ok()) {
             sync_tree(&item);
         }
