@@ -477,8 +477,8 @@ fn is_win32(err: &windows::core::Error, code: u32) -> bool {
 }
 
 /// One line, same shape as the window's scan log.
-pub(crate) fn scan_log_line(path: &str, ms: u64, files: u64, folders: u64, bytes: u64, partial: bool, cancelled: bool) -> String {
-    format!("disk-usage {path} {ms} ms files={files} folders={folders} bytes={bytes} partial={partial} cancelled={cancelled}")
+pub(crate) fn scan_log_line(path: &str, ms: u64, files: u64, folders: u64, bytes: u64, partial: bool, cancelled: bool, errors: u32) -> String {
+    format!("disk-usage {path} {ms} ms files={files} folders={folders} bytes={bytes} partial={partial} cancelled={cancelled} errors={errors}")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -538,6 +538,7 @@ pub(crate) fn scan_helper(args: &[String]) -> bool {
                 out.bytes,
                 out.partial,
                 out.cancelled,
+                out.errors,
             );
             emit_scan_line(&line);
             crate::crash::log(&line);
@@ -716,8 +717,8 @@ mod tests {
     #[test]
     fn scan_log_line_matches_the_window() {
         assert_eq!(
-            scan_log_line(r"C:\Windows\assembly", 12, 3, 4, 5, true, false),
-            "disk-usage C:\\Windows\\assembly 12 ms files=3 folders=4 bytes=5 partial=true cancelled=false"
+            scan_log_line(r"C:\Windows\assembly", 12, 3, 4, 5, true, false, 7),
+            "disk-usage C:\\Windows\\assembly 12 ms files=3 folders=4 bytes=5 partial=true cancelled=false errors=7"
         );
     }
 

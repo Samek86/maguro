@@ -95,6 +95,17 @@ impl Live {
         (parent != u32::MAX).then_some(parent)
     }
 
+    /// Denominator for this node's share of its parent. The scan root is 100% of itself.
+    pub(crate) fn share_base(&self, idx: u32) -> u64 {
+        let Some(node) = self.nodes.get(idx as usize) else {
+            return 0;
+        };
+        match self.parent(idx) {
+            Some(parent) => self.nodes.get(parent as usize).map(|p| p.size).unwrap_or(node.size),
+            None => node.size,
+        }
+    }
+
     pub(crate) fn root_size(&self) -> u64 {
         self.nodes.first().map(|n| n.size).unwrap_or(0)
     }
@@ -114,6 +125,7 @@ impl Live {
             folders: self.root_folders(),
             bytes: self.root_size(),
             partial: self.partial,
+            errors: self.errors,
         }
     }
 
@@ -444,6 +456,7 @@ pub(crate) struct LiveSnap {
     pub folders: u64,
     pub bytes: u64,
     pub partial: bool,
+    pub errors: u32,
 }
 
 /// Read `live` without blocking. A commit that holds the write lock must not stall the UI.
@@ -810,17 +823,26 @@ pub(crate) fn current_path(root: &str, names: &[&str]) -> String {
     out
 }
 
-/// `part` of `whole` as a short percent. Zero whole is `0%`.
+/// `part` of `whole` as a short percent. Zero whole is `0%`. Values above 100% cap at `100%`.
 pub(crate) fn percent_text(part: u64, whole: u64) -> String {
     if whole == 0 || part == 0 {
         return "0%".to_string();
     }
-    let pct = (part as f64) * 100.0 / (whole as f64);
+    let pct = ((part as f64) * 100.0 / (whole as f64)).min(100.0);
     if pct >= 10.0 {
         format!("{pct:.0}%")
     } else {
         format!("{pct:.1}%")
     }
+}
+
+/// Used space minus scanned total, only for a whole-volume analysis when used is larger.
+pub(crate) fn unmeasured_space(is_volume: bool, used: Option<u64>, scanned: u64) -> Option<u64> {
+    if !is_volume {
+        return None;
+    }
+    let used = used?;
+    (used > scanned).then(|| used - scanned)
 }
 
 /// Elapsed scan time as `m:ss` or `h:mm:ss`.
@@ -993,11 +1015,37 @@ mod tests {
         assert_eq!(percent_text(5, 0), "0%");
         assert_eq!(percent_text(5, 10), "50%");
         assert_eq!(percent_text(1, 1000), "0.1%");
+        assert_eq!(percent_text(10, 10), "100%");
+        assert_eq!(percent_text(200, 10), "100%");
         assert_eq!(elapsed_text(0), "0.0 s");
         assert_eq!(elapsed_text(400), "0.4 s");
         assert_eq!(elapsed_text(1500), "1.5 s");
         assert_eq!(elapsed_text(65_000), "1:05");
         assert_eq!(elapsed_text(3_661_000), "1:01:01");
+    }
+
+    #[test]
+    fn share_base_is_the_parent_size_and_the_root_is_itself() {
+        let mut live = Live::new(r"C:\");
+        let docs = live.add_dir(0, "docs");
+        live.add_file(docs, "x.txt", 100);
+        live.add_file(0, "pagefile.sys", 50);
+        assert_eq!(live.root_size(), 150);
+        assert_eq!(live.share_base(0), 150);
+        assert_eq!(live.share_base(docs), 150);
+        let x = live.get(docs).unwrap().children[0];
+        assert_eq!(live.share_base(x), 100);
+        assert_eq!(percent_text(100, live.share_base(docs)), "67%");
+        assert_eq!(percent_text(150, live.share_base(0)), "100%");
+    }
+
+    #[test]
+    fn unmeasured_space_only_for_a_volume_when_used_is_larger() {
+        assert_eq!(unmeasured_space(false, Some(100), 40), None);
+        assert_eq!(unmeasured_space(true, None, 40), None);
+        assert_eq!(unmeasured_space(true, Some(40), 40), None);
+        assert_eq!(unmeasured_space(true, Some(30), 40), None);
+        assert_eq!(unmeasured_space(true, Some(100), 40), Some(60));
     }
 
     #[test]

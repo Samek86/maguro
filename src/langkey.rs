@@ -1023,12 +1023,15 @@ pub(crate) enum Key {
     DiskCanceling,
     DiskReading,
     DiskAnalyzing,
+    DiskUnreadFolders,
+    DiskUnmeasured,
+    DiskUnmeasuredHint,
 }
 
 
-pub(crate) const KEY_COUNT: usize = 1016;
+pub(crate) const KEY_COUNT: usize = 1019;
 
-const _: () = assert!((Key::DiskAnalyzing as usize) + 1 == KEY_COUNT);
+const _: () = assert!((Key::DiskUnmeasuredHint as usize) + 1 == KEY_COUNT);
 
 pub(crate) const EN: [&str; KEY_COUNT] = [
     "About",
@@ -2047,6 +2050,9 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "Cancelling…",
     "Reading {path}",
     "Analyzing…",
+    "{count} folders could not be read",
+    "About {size} of used space was not measured",
+    "Protected system folders, the page file, and similar items may not be included.",
 ];
 
 pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
@@ -3066,4 +3072,7 @@ pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
     "disk_canceling",
     "disk_reading",
     "disk_analyzing",
+    "disk_unread_folders",
+    "disk_unmeasured",
+    "disk_unmeasured_hint",
 ];
