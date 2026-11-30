@@ -2415,10 +2415,33 @@ fn hit(g: &Geom, rows: &[TreeRow], scroll: i32, map: Option<&Mosaic>, x: i32, y:
     Hot::None
 }
 
+/// Hit and paint box for a tree expander: `glyph` wide, the full row tall, so the
+/// mark shares the same vertical cell as the folder name.
+fn expander_rect(row: RECT, depth: u16, indent: i32, glyph: i32) -> RECT {
+    let x = row.left + 4 + depth as i32 * indent;
+    let w = glyph.max(1);
+    RECT { left: x, top: row.top, right: x + w, bottom: row.bottom }
+}
+
 fn glyph_at(g: &Geom, depth: u16, row: RECT) -> RECT {
-    let x = row.left + 4 + depth as i32 * g.indent;
-    let top = row.top + (g.row_h - g.glyph) / 2;
-    RECT { left: x, top, right: x + g.glyph, bottom: top + g.glyph }
+    expander_rect(row, depth, g.indent, g.glyph)
+}
+
+/// DrawText top that puts + / − on the same typographic line as `name`.
+fn expander_text_top(row_top: i32, row_h: i32, metrics: crate::LineMetrics, name: &str) -> i32 {
+    crate::ink_line_top(row_top, row_h, metrics, crate::ink_kind(name))
+}
+
+unsafe fn paint_expander(dc: HDC, glyph: RECT, row: RECT, expanded: bool, font: HFONT, ink: u32, name: &str) {
+    let m = crate::line_metrics(dc, font);
+    let top = expander_text_top(row.top, row.bottom - row.top, m, name);
+    let dest = RECT {
+        left: glyph.left,
+        top,
+        right: glyph.right,
+        bottom: top.saturating_add(m.height().max(1)),
+    };
+    crate::paint_text_flags(dc, dest, if expanded { "−" } else { "+" }, font, ink, DT_CENTER | DT_TOP | DT_SINGLELINE);
 }
 
 fn inside(r: RECT, x: i32, y: i32) -> bool {
@@ -2680,7 +2703,7 @@ unsafe fn paint_tree(dc: HDC, cache: &Cache, folder_path: Option<&str>, scroll: 
         let ink = if row.analyzed { p.text } else { p.sub };
         let glyph = glyph_at(g, row.depth, rect);
         if row.has_sub {
-            crate::text(dc, glyph, if row.expanded { "−" } else { "+" }, small, ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            paint_expander(dc, glyph, rect, row.expanded, font, ink, &row.name);
         }
         let name_r = RECT { left: glyph.right + 4, right: rect.right - g.size_w - g.bar_w, ..rect };
         crate::text(dc, name_r, &row.name, font, ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -3219,5 +3242,51 @@ mod tests {
     fn sent_mouse_move_does_not_arm_leave_tracking() {
         assert!(track_leave(false));
         assert!(!track_leave(true));
+    }
+
+    #[test]
+    fn expander_rect_is_full_row_tall_and_follows_indent_at_100_and_higher_dpi() {
+        for dpi in [96, 120, 144, 192] {
+            let row_h = crate::px(dpi, 22);
+            let indent = crate::px(dpi, 14).max(10);
+            let glyph = crate::px(dpi, 12).max(10);
+            let row = RECT { left: 8, top: 40, right: 240, bottom: 40 + row_h };
+            let r0 = expander_rect(row, 0, indent, glyph);
+            assert_eq!(r0.top, row.top, "dpi={dpi}");
+            assert_eq!(r0.bottom, row.bottom, "dpi={dpi}");
+            assert_eq!(r0.left, 12, "dpi={dpi}");
+            assert_eq!(r0.right - r0.left, glyph, "dpi={dpi}");
+            let r2 = expander_rect(row, 2, indent, glyph);
+            assert_eq!(r2.left, 12 + 2 * indent, "dpi={dpi}");
+            assert_eq!(r2.top, r0.top);
+            assert_eq!(r2.bottom, r0.bottom);
+        }
+    }
+
+    #[test]
+    fn expander_text_top_matches_the_row_name_at_100_and_higher_dpi() {
+        // Measured-style TEXTMETRIC values from the shared ink_line_top tests.
+        let cases: [(i32, crate::LineMetrics, &str); 6] = [
+            (22, crate::LineMetrics { ascent: 10, descent: 3, internal_leading: 2 }, "Windows"),
+            (27, crate::LineMetrics { ascent: 13, descent: 4, internal_leading: 3 }, "Windows"),
+            (33, crate::LineMetrics { ascent: 15, descent: 5, internal_leading: 3 }, "Windows"),
+            (44, crate::LineMetrics { ascent: 20, descent: 6, internal_leading: 4 }, "Windows"),
+            (22, crate::LineMetrics { ascent: 10, descent: 3, internal_leading: 2 }, "C:"),
+            (33, crate::LineMetrics { ascent: 15, descent: 5, internal_leading: 3 }, "로컬 디스크"),
+        ];
+        for (row_h, metrics, name) in cases {
+            let top = expander_text_top(40, row_h, metrics, name);
+            assert_eq!(top, crate::ink_line_top(40, row_h, metrics, crate::ink_kind(name)), "name={name} row_h={row_h}");
+            let plus = crate::ink_line_top(40, row_h, metrics, crate::ink_kind("+"));
+            if crate::ink_kind(name) == crate::InkKind::Latin {
+                assert!(
+                    top <= plus,
+                    "latin/drive name must not sit below a raw plus em box: name={name} top={top} plus={plus}"
+                );
+                if metrics.internal_leading / 2 > 0 {
+                    assert!(top < plus, "latin name should lift by leading/2: name={name}");
+                }
+            }
+        }
     }
 }
