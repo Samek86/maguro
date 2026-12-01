@@ -85,14 +85,80 @@ pub(crate) struct Renderer {
     h: u32,
 }
 
+/// Factories and text formats, once per process. Called on the UI thread before
+/// the first folder so the first paint does not create them.
+pub(crate) fn warm(dpi: i32) {
+    let _ = d2d_factory();
+    let _ = dw_factory();
+    let _ = text_formats(dpi.max(96));
+}
+
+struct TextFormats {
+    dpi: i32,
+    body: IDWriteTextFormat,
+    meta: IDWriteTextFormat,
+    head: IDWriteTextFormat,
+    size_meta: IDWriteTextFormat,
+    size_head: IDWriteTextFormat,
+}
+
+impl Clone for TextFormats {
+    fn clone(&self) -> Self {
+        Self {
+            dpi: self.dpi,
+            body: self.body.clone(),
+            meta: self.meta.clone(),
+            head: self.head.clone(),
+            size_meta: self.size_meta.clone(),
+            size_head: self.size_head.clone(),
+        }
+    }
+}
+
+fn text_formats(dpi: i32) -> windows::core::Result<TextFormats> {
+    static CACHE: OnceLock<std::sync::Mutex<Option<TextFormats>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(hit) = guard.as_ref().filter(|formats| formats.dpi == dpi) {
+        return Ok(hit.clone());
+    }
+    let built = build_formats(dpi)?;
+    *guard = Some(built.clone());
+    Ok(built)
+}
+
+fn build_formats(dpi: i32) -> windows::core::Result<TextFormats> {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let body_px = LIST_FONT_BODY as f32 * scale;
+    let meta_px = LIST_FONT_META as f32 * scale;
+    Ok(TextFormats {
+        dpi,
+        body: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, body_px)?,
+        meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, meta_px)?,
+        head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, false, body_px)?,
+        size_meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, true, meta_px)?,
+        size_head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, true, body_px)?,
+    })
+}
+
 fn d2d_factory() -> &'static ID2D1Factory {
     static F: OnceLock<ID2D1Factory> = OnceLock::new();
-    F.get_or_init(|| unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("d2d factory") })
+    F.get_or_init(|| {
+        super::timing::mark("d2d_factory_begin");
+        let factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("d2d factory") };
+        super::timing::mark("d2d_factory_end");
+        factory
+    })
 }
 
 fn dw_factory() -> &'static IDWriteFactory {
     static F: OnceLock<IDWriteFactory> = OnceLock::new();
-    F.get_or_init(|| unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("dwrite factory") })
+    F.get_or_init(|| {
+        super::timing::mark("dwrite_factory_begin");
+        let factory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("dwrite factory") };
+        super::timing::mark("dwrite_factory_end");
+        factory
+    })
 }
 
 fn color(rgb: u32) -> D2D1_COLOR_F {
@@ -145,12 +211,14 @@ impl Renderer {
             pixelSize: D2D_SIZE_U { width: w.max(1), height: h.max(1) },
             presentOptions: D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
         };
+        super::timing::mark("hwnd_target_begin");
         let target = unsafe { d2d_factory().CreateHwndRenderTarget(&props, &hwnd_props)? };
+        super::timing::mark("hwnd_target_end");
         // 96 DPI makes one unit one physical pixel, the same space as InvalidateRect.
         unsafe { target.SetDpi(96.0, 96.0) };
-        let scale = dpi.max(96) as f32 / 96.0;
-        let body_px = LIST_FONT_BODY as f32 * scale;
-        let meta_px = LIST_FONT_META as f32 * scale;
+        super::timing::mark("text_formats_begin");
+        let formats = text_formats(dpi.max(96))?;
+        super::timing::mark("text_formats_end");
         let bg = solid(&target, colors.bg)?;
         let header = solid(&target, colors.header)?;
         let text = solid(&target, colors.text)?;
@@ -162,15 +230,17 @@ impl Renderer {
         let bar_idle = solid(&target, colors.bar_idle)?;
         let accent = solid(&target, colors.accent)?;
         let icon_px = crate::ui::px(dpi, 16).max(1) as u32;
+        super::timing::mark("stock_icons_begin");
         let folder = stock_bitmap(&target, SIID_FOLDER, icon_px);
         let file = stock_bitmap(&target, SIID_DOCNOASSOC, icon_px);
+        super::timing::mark("stock_icons_end");
         Ok(Self {
             target,
-            body: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, body_px)?,
-            meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, meta_px)?,
-            head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, false, body_px)?,
-            size_meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, true, meta_px)?,
-            size_head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, true, body_px)?,
+            body: formats.body,
+            meta: formats.meta,
+            head: formats.head,
+            size_meta: formats.size_meta,
+            size_head: formats.size_head,
             bg,
             header,
             text,

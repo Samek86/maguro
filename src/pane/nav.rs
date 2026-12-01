@@ -1243,6 +1243,7 @@ pub(crate) unsafe fn net_done(h: HWND, id: usize) {
 }
 
 pub(crate) unsafe fn navigate(i: usize, path: &str) -> bool {
+    crate::pane::native::timing::enter(path);
     go_near(i, path)
 }
 
@@ -1331,13 +1332,20 @@ pub(crate) unsafe fn try_nav(i: usize, path: &str) -> Result<()> {
     // extracted cache, or start the extract and leave this pane where it is.
     match crate::archive::plan(path) {
         crate::archive::Plan::Normal => {}
-        crate::archive::Plan::Browse(dest) => return try_nav(i, &dest),
+        crate::archive::Plan::Browse(dest) => {
+            crate::pane::native::timing::mark("plan_done");
+            return try_nav(i, &dest);
+        }
         crate::archive::Plan::Extract { .. } => {
             crate::archive::begin_open(i, path);
             return Ok(());
         }
-        crate::archive::Plan::Missing(parent) => return try_nav(i, &parent),
+        crate::archive::Plan::Missing(parent) => {
+            crate::pane::native::timing::mark("plan_done");
+            return try_nav(i, &parent);
+        }
     }
+    crate::pane::native::timing::mark("plan_done");
     if super::native::wants_native(path) {
         return super::native::open_folder(i, path);
     }
@@ -1944,6 +1952,8 @@ pub(crate) unsafe fn go_edit(i: usize) {
     crate::shell::openlog::trace("input", || "source=address".into());
     let Some(e) = pane_ctl(i, ID_EDIT) else { return };
     let raw = text_of(e);
+    crate::pane::native::timing::arm(raw.trim());
+    let _hold = crate::pane::native::timing::HoldRelease;
     if let Some(parsed) = crate::remote::parse_remote_url(raw.trim()) {
         open_typed_remote(parsed);
         return;
@@ -1957,6 +1967,7 @@ pub(crate) unsafe fn go_edit(i: usize) {
     let cur_raw = app(|a| a.s.paths[i].clone());
     let cur_share = share_path(&cur_raw);
     let is_dir = (is_fs(&cur_raw) && !cur_share).then(|| std::fs::metadata(&cur_raw).is_ok_and(|m| m.is_dir()));
+    crate::pane::native::timing::mark("addr_meta");
     let cur = edit_cur_ok(is_fs(&cur_raw), cur_share, is_dir).then_some(cur_raw);
     // ShellExecute's working directory. A share is left out here: a dead one would freeze the window.
     // The share is passed only after an off-thread resolve has already returned.
@@ -2033,7 +2044,9 @@ pub(crate) unsafe fn go_edit(i: usize) {
             }
             let (mut pidl, mut sfgao) = (std::ptr::null_mut(), 0u32);
             crate::shell::openlog::trace("resolve-start", || format!("source=address target={target}"));
+            crate::pane::native::timing::mark("addr_parse_begin");
             let parsed = SHParseDisplayName(&HSTRING::from(&target), None, &mut pidl, SFGAO_FOLDER.0, Some(&mut sfgao)).is_ok() && !pidl.is_null();
+            crate::pane::native::timing::mark("addr_parse_end");
             if parsed {
                 // SFGAO_FOLDER can still be 0 while the path is a local directory, junction, or symlink.
                 let folder = sfgao & SFGAO_FOLDER.0 != 0 || local_directory(&target) || local_symlink_dir(&target);

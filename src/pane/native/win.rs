@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::UI::Controls::SetScrollInfo;
 
 use crate::imports::*;
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
 use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, ListingRequest, Phase, ReadLimits, StreamTiming};
 use crate::pane::native::format::{format_filetime, format_size};
 use crate::pane::native::kind::{self, list_kind, ListKind};
@@ -66,8 +67,12 @@ struct State {
     wheel: i32,
     failed: bool,
     complete: bool,
+    /// A complete snapshot has arrived. `complete` waits until that snapshot is applied.
+    listing_done: bool,
     saw_first: bool,
     timed_complete: bool,
+    timed_draw: bool,
+    painted_rows: bool,
     t0: u64,
     inflight: Option<Inflight>,
     pending: bool,
@@ -105,8 +110,11 @@ impl State {
             wheel: 0,
             failed: false,
             complete: false,
+            listing_done: false,
             saw_first: false,
             timed_complete: false,
+            timed_draw: false,
+            painted_rows: false,
             t0: 0,
             inflight: None,
             pending: false,
@@ -288,7 +296,11 @@ fn note_arrival(pane: usize, path: &str) {
 }
 
 pub(crate) unsafe fn open_folder(pane: usize, path: &str) -> windows::core::Result<()> {
+    if timing::origin() == 0 {
+        timing::begin(path);
+    }
     note_arrival(pane, path);
+    timing::mark("arrival_done");
     let parent = crate::app(|a| a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.hwnd).unwrap_or_default());
     if parent.0.is_null() {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
@@ -297,13 +309,76 @@ pub(crate) unsafe fn open_folder(pane: usize, path: &str) -> windows::core::Resu
     if hwnd.0.is_null() {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
     }
+    timing::mark("window_ready");
     publish_folder(pane, path, hwnd);
+    timing::mark("publish_done");
+    // The worker starts before focus and before the shell browser is touched.
+    // A cold SetFocus was about 50 ms, and the browser query is not on this path.
+    defer_shell(true);
+    let _release_shell = ShellDefer;
     crate::layout_pane(parent);
-    let _ = SetFocus(Some(hwnd));
+    timing::mark("layout_done");
     start_listing(hwnd, path);
+    ensure_renderer(hwnd);
+    pump_first_paint(hwnd);
+    defer_shell(false);
+    if client_box(hwnd).is_some() {
+        crate::layout_pane(parent);
+        let _ = SetFocus(Some(hwnd));
+        timing::mark("focus_done");
+    }
     unsafe { crate::marks_overlay::on_leaving(pane) };
     unsafe { crate::dark_sel::on_leaving(pane) };
+    timing::mark("nav_return");
     Ok(())
+}
+
+thread_local! {
+    static DEFER_SHELL: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn defer_shell(on: bool) {
+    DEFER_SHELL.with(|cell| cell.set(on));
+}
+
+pub(crate) fn shell_deferred() -> bool {
+    DEFER_SHELL.with(|cell| cell.get())
+}
+
+/// Create the drawn-list child and mark the pane native before the pane is sized.
+/// The listing itself starts in [`open_folder`], once the rectangle exists.
+pub(crate) unsafe fn prime_native(pane: usize) {
+    let parent = crate::app(|a| a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.hwnd).unwrap_or_default());
+    if parent.0.is_null() {
+        return;
+    }
+    let hwnd = ensure_window(parent, pane);
+    if hwnd.0.is_null() {
+        return;
+    }
+    crate::app(|a| {
+        if let Some(p) = a.panes.get_mut(pane).and_then(|p| p.as_mut()) {
+            p.native_hwnd = hwnd;
+            p.list.set_native(true);
+        }
+    });
+}
+
+struct ShellDefer;
+
+impl Drop for ShellDefer {
+    fn drop(&mut self) {
+        defer_shell(false);
+    }
+}
+
+/// The pane is often given its real size after `open_folder` returns. Paint then,
+/// so the first sized layout does not wait for the rest of startup.
+pub(crate) fn paint_if_pending(hwnd: HWND) {
+    let ready = with_state(hwnd, |st| st.saw_first && !st.painted_rows).unwrap_or(false);
+    if ready {
+        unsafe { let _ = UpdateWindow(hwnd); }
+    }
 }
 
 unsafe fn ensure_window(parent: HWND, pane: usize) -> HWND {
@@ -392,6 +467,7 @@ fn publish_folder(pane: usize, path: &str, list: HWND) {
 }
 
 fn start_listing(hwnd: HWND, path: &str) {
+    timing::mark("listing_start");
     let mut job = None;
     with_state(hwnd, |st| {
         let same = st.path.eq_ignore_ascii_case(path);
@@ -403,21 +479,21 @@ fn start_listing(hwnd: HWND, path: &str) {
             st.hover = None;
             st.rows.clear();
             st.model = None;
-            st.saw_first = false;
-            st.timed_complete = false;
         }
         st.path = path.to_string();
         st.failed = false;
         st.complete = false;
+        st.listing_done = false;
+        st.saw_first = false;
+        st.timed_complete = false;
+        st.timed_draw = false;
+        st.painted_rows = false;
         st.show_hidden = unsafe { crate::hidden() };
         st.filter = crate::filter_of(st.pane);
         st.inflight = None;
         st.pending = false;
         let generation = st.generation.bump();
-        if timing::enabled() {
-            st.t0 = timing::now();
-            timing::write_line(st.t0, "navigate");
-        }
+        st.t0 = timing::origin();
         job = Some(ListingRequest {
             dir: PathBuf::from(path),
             generation,
@@ -427,14 +503,62 @@ fn start_listing(hwnd: HWND, path: &str) {
             slot: Arc::clone(&st.enum_slot),
             timing: StreamTiming::standard(),
             limits: ReadLimits::standard(),
+            t0: st.t0,
             #[cfg(test)]
             on_item: None,
         });
     });
     if let Some(job) = job {
         let _ = crate::pane::native::enumerate::request_listing(job);
+        timing::mark("worker_spawned");
     }
     invalidate_full(hwnd, "data");
+}
+
+fn ensure_renderer(hwnd: HWND) {
+    let Some(rc) = client_box(hwnd) else { return };
+    with_state(hwnd, |st| {
+        if st.renderer.is_some() {
+            return;
+        }
+        let colors = list_colors(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed));
+        timing::mark("render_target_begin");
+        st.renderer = Renderer::new(hwnd, st.dpi, &colors, rc.right as u32, rc.bottom as u32).ok();
+        timing::mark("render_target_end");
+    });
+}
+
+/// Dispatch only this list's enum, model, and paint messages until the first
+/// sorted batch is applied, or until 200 ms. Other window messages stay queued.
+unsafe fn pump_first_paint(hwnd: HWND) {
+    let start = timing::now();
+    loop {
+        if with_state(hwnd, |st| st.saw_first).unwrap_or(true) {
+            // UpdateWindow skips a window that was shown with SWP_NOREDRAW.
+            // Invalidate and paint here, while this navigate is still on the clock.
+            let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                windows::Win32::Graphics::Gdi::RDW_INVALIDATE | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
+            );
+            timing::mark("first_pump_done");
+            return;
+        }
+        if timing::elapsed_us(start, timing::now()) >= 200_000 {
+            timing::mark("first_pump_timeout");
+            return;
+        }
+        let mut msg = MSG::default();
+        let got = PeekMessageW(&mut msg, Some(hwnd), WM_NATIVE_ENUM, WM_NATIVE_MODEL, PM_REMOVE).as_bool()
+            || PeekMessageW(&mut msg, Some(hwnd), WM_PAINT, WM_PAINT, PM_REMOVE).as_bool();
+        if got {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            continue;
+        }
+        let _ = MsgWaitForMultipleObjects(None, false, 10, QS_POSTMESSAGE | QS_PAINT);
+    }
 }
 
 pub(crate) fn set_filter(pane: usize, spec: &str) {
@@ -466,7 +590,10 @@ pub(crate) unsafe fn reload(pane: usize) {
     if hwnd.0.is_null() || path.is_empty() {
         return;
     }
+    timing::begin(&path);
     start_listing(hwnd, &path);
+    ensure_renderer(hwnd);
+    pump_first_paint(hwnd);
 }
 
 pub(crate) unsafe fn on_hidden_changed() {
@@ -811,27 +938,66 @@ fn scale_widths(widths: &[i32; 4], from: i32, to: i32) -> [i32; 4] {
     widths.map(|width| (width * to / from).max(1))
 }
 
+/// Which snapshot to sort for the screen that is up, and which to sort after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchPlan {
+    now: Option<usize>,
+    follow: Option<usize>,
+}
+
+/// Before the first paint, sort the earliest partial and keep a later snapshot
+/// for the pass after that. Once a screen is up, the newest snapshot wins.
+fn batch_plan(saw_first: bool, phases: &[Phase]) -> BatchPlan {
+    let mut first_partial = None;
+    let mut last = None;
+    for (i, phase) in phases.iter().enumerate() {
+        match phase {
+            Phase::Partial => {
+                if first_partial.is_none() {
+                    first_partial = Some(i);
+                }
+                last = Some(i);
+            }
+            Phase::Complete => last = Some(i),
+            Phase::Failed => {}
+        }
+    }
+    if !saw_first {
+        if let Some(partial) = first_partial {
+            if last != Some(partial) {
+                return BatchPlan { now: Some(partial), follow: last };
+            }
+        }
+    }
+    BatchPlan { now: last, follow: None }
+}
+
 fn on_enum(hwnd: HWND) {
+    timing::mark("ui_enum");
     let notes = with_state(hwnd, |st| st.enum_slot.drain()).unwrap_or_default();
     let mut kick = false;
+    let mut follow = None;
     let mut up: Option<(usize, String)> = None;
     with_state(hwnd, |st| {
+        let mut matched = Vec::new();
         for note in notes {
             if note.generation != st.generation.current() {
                 continue;
             }
             match note.phase {
                 Phase::Partial | Phase::Complete => {
-                    if let Some(listing) = note.listing {
-                        st.complete = note.phase == Phase::Complete;
+                    if note.phase == Phase::Complete {
+                        st.listing_done = true;
+                    }
+                    if note.listing.is_some() {
                         st.failed = false;
-                        st.queued = Some(listing);
-                        kick = true;
+                        matched.push(note);
                     }
                 }
                 Phase::Failed => {
                     st.failed = true;
                     st.complete = true;
+                    st.listing_done = true;
                     st.rows.clear();
                     st.model = None;
                     if note_not_found(note.error) {
@@ -843,9 +1009,22 @@ fn on_enum(hwnd: HWND) {
                 }
             }
         }
+        let phases: Vec<Phase> = matched.iter().map(|note| note.phase).collect();
+        let plan = batch_plan(st.saw_first, &phases);
+        if let Some(listing) = plan.now.and_then(|index| matched[index].listing.clone()) {
+            st.queued = Some(listing);
+            kick = true;
+        }
+        follow = plan.follow.and_then(|index| matched[index].listing.clone());
     });
     if kick {
         kick_model(hwnd);
+    }
+    if let Some(follow) = follow {
+        with_state(hwnd, |st| {
+            st.queued = Some(follow);
+            st.pending = true;
+        });
     }
     sync_bars(hwnd);
     invalidate_full(hwnd, "data");
@@ -859,6 +1038,7 @@ fn note_not_found(error: Option<EnumError>) -> bool {
 }
 
 fn on_model(hwnd: HWND) {
+    timing::mark("ui_model");
     let notes = with_state(hwnd, |st| st.model_slot.drain()).unwrap_or_default();
     with_state(hwnd, |st| {
         for note in notes {
@@ -878,6 +1058,14 @@ fn on_model(hwnd: HWND) {
     if again {
         with_state(hwnd, |st| st.pending = false);
         kick_model(hwnd);
+    } else {
+        let fill = with_state(hwnd, |st| {
+            st.saw_first && st.model.as_ref().is_some_and(|model| !model.types_ready() && model.spec().column != Column::Type)
+        })
+        .unwrap_or(false);
+        if fill {
+            kick_model(hwnd);
+        }
     }
     sync_bars(hwnd);
     invalidate_full(hwnd, "data");
@@ -890,6 +1078,9 @@ fn apply_model(hwnd: HWND, st: &mut State, model: ListModel) {
         st.queued = None;
     } else if st.queued.is_some() {
         st.pending = true;
+    }
+    if st.listing_done && st.queued.is_none() {
+        st.complete = true;
     }
     st.model = Some(model);
     rebuild_rows(st);
@@ -961,6 +1152,8 @@ fn kick_model(hwnd: HWND) {
             hwnd: hwnd.0 as isize,
             msg: WM_NATIVE_MODEL,
             slot: Arc::clone(&st.model_slot),
+            t0: st.t0,
+            defer_types: !st.saw_first && st.sort.column != Column::Type,
         });
     });
     if let Some(req) = req {
@@ -1430,7 +1623,23 @@ fn paint(hwnd: HWND) {
         if !ready {
             st.renderer = Renderer::new(hwnd, dpi, &colors, rc.right as u32, rc.bottom as u32).ok();
         }
-        st.renderer.as_mut().is_some_and(|renderer| renderer.paint(&frame, &clips, header, full))
+        let first = !st.timed_draw;
+        if first {
+            timing::mark("begin_draw");
+        }
+        let painted = st.renderer.as_mut().is_some_and(|renderer| renderer.paint(&frame, &clips, header, full));
+        if first {
+            timing::mark_extra("end_draw", &format!("rows={drawn}"));
+            if drawn > 0 {
+                st.timed_draw = true;
+                st.painted_rows = true;
+            } else if st.failed || (st.complete && st.rows.is_empty()) {
+                st.timed_draw = true;
+            }
+        } else if drawn > 0 {
+            st.painted_rows = true;
+        }
+        painted
     });
     if timing::enabled() {
         timing::write_paint(why, drawn, timing::elapsed_us(started, timing::now()));
@@ -1518,5 +1727,24 @@ fn header_texts() -> [String; 4] {
         crate::tr(crate::Key::ListColType).to_string(),
         crate::tr(crate::Key::Size).to_string(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{batch_plan, BatchPlan};
+    use crate::pane::native::enumerate::Phase;
+
+    #[test]
+    fn the_first_screen_uses_the_earliest_partial() {
+        let phases = [Phase::Partial, Phase::Partial, Phase::Complete];
+        assert_eq!(batch_plan(false, &phases), BatchPlan { now: Some(0), follow: Some(2) });
+        assert_eq!(batch_plan(true, &phases), BatchPlan { now: Some(2), follow: None });
+    }
+
+    #[test]
+    fn one_complete_batch_is_the_screen() {
+        assert_eq!(batch_plan(false, &[Phase::Complete]), BatchPlan { now: Some(0), follow: None });
+        assert_eq!(batch_plan(false, &[Phase::Failed, Phase::Partial]), BatchPlan { now: Some(1), follow: None });
+    }
 }
 
