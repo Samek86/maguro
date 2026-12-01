@@ -1,6 +1,6 @@
 //! Open archives as folders, and mount disk images.
 //!
-//! A pane is a real Explorer view (`IExplorerBrowser`). A shell namespace
+//! A pane shows the real Explorer file list. A shell namespace
 //! extension that pretends an archive is a folder would have to reimplement
 //! icons, thumbnails, drag, copy, and "open with". That is a second file
 //! manager. Instead the archive is extracted, once, into a cache directory

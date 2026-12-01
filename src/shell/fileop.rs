@@ -112,14 +112,14 @@ pub(crate) unsafe fn copy_plain(text: &str) -> bool {
 
 /// Selected file or folder paths, or the open folder when nothing is selected. Not quoted.
 pub(crate) unsafe fn copy_location(a: usize) {
-    let Some(fv) = view_of::<IFolderView2>(a) else { return };
+    let Some(fv) = rows_at(a) else { return };
     let path = |it: IShellItem| it.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p));
     let mut paths: Vec<String> = Vec::new();
-    if let Ok(arr) = fv.GetSelection(false) {
+    if let Ok(arr) = fv.selected_items() {
         paths = (0..arr.GetCount().unwrap_or(0)).filter_map(|k| path(arr.GetItemAt(k).ok()?)).collect();
     }
-    if fv.ItemCount(SVGIO_SELECTION).unwrap_or(0) == 0 {
-        paths = fv.GetFolder::<IShellItem>().ok().and_then(path).into_iter().collect();
+    if fv.count_selected().unwrap_or(0) == 0 {
+        paths = fv.parent_item().ok().and_then(path).into_iter().collect();
     }
     if paths.is_empty() {
         _ = MessageBeep(MB_ICONWARNING);
@@ -153,14 +153,14 @@ pub(crate) unsafe fn copy_location(a: usize) {
 // Ctrl+Shift+C in a file list: the selected items' paths (or the folder's), quoted, one per line.
 // Virtual items without a file path are skipped. The clipboard is only touched once the text is ready.
 pub(crate) unsafe fn copy_paths(a: usize) {
-    let Some(fv) = view_of::<IFolderView2>(a) else { return };
+    let Some(fv) = rows_at(a) else { return };
     let path = |it: IShellItem| it.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p));
     let mut paths: Vec<String> = Vec::new();
-    if let Ok(arr) = fv.GetSelection(false) {
+    if let Ok(arr) = fv.selected_items() {
         paths = (0..arr.GetCount().unwrap_or(0)).filter_map(|k| path(arr.GetItemAt(k).ok()?)).collect();
     }
-    if fv.ItemCount(SVGIO_SELECTION).unwrap_or(0) == 0 {
-        paths = fv.GetFolder::<IShellItem>().ok().and_then(path).into_iter().collect();
+    if fv.count_selected().unwrap_or(0) == 0 {
+        paths = fv.parent_item().ok().and_then(path).into_iter().collect();
     }
     if paths.is_empty() {
         _ = MessageBeep(MB_ICONWARNING);
@@ -847,17 +847,17 @@ unsafe fn copy_once(srcs: &[String], dst: &str, rename: bool, mv: bool, pass: Pa
 
 /// Shell Properties for the active pane's selection.
 pub(crate) unsafe fn show_selection_properties(i: usize) {
-    let Some(sv) = view_of::<IShellView>(i) else {
+    let Some(sv) = shell_at(i) else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     };
-    let Ok(cm) = sv.GetItemObject::<IContextMenu>(SVGIO_SELECTION) else {
+    let Ok(cm) = sv.selection_menu() else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     };
     let Ok(menu) = CreatePopupMenu() else { return };
     let verb = b"properties\0";
-    let hwnd = sv.GetWindow().unwrap_or_else(|_| app(|a| a.main));
+    let hwnd = sv.window().unwrap_or_else(|_| app(|a| a.main));
     if cm.QueryContextMenu(menu, 0, 1, 0x7fff, CMF_NORMAL).is_ok() {
         let ci = CMINVOKECOMMANDINFO {
             cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
@@ -880,7 +880,7 @@ pub(crate) unsafe fn delete_selection(i: usize, shift: bool) {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
-    let arr = view_of::<IFolderView2>(i).and_then(|fv| fv.GetSelection(false).ok());
+    let arr = rows_at(i).and_then(|fv| fv.selected_items().ok());
     let count = arr.as_ref().and_then(|a| a.GetCount().ok()).unwrap_or(0);
     let Ok(paths) = collect_all(count, |k| unsafe { arr.as_ref()?.GetItemAt(k).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)) }) else {
         _ = MessageBeep(MB_ICONWARNING);

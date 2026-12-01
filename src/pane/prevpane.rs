@@ -305,12 +305,12 @@ fn in_rect(r: RECT, x: i32, y: i32) -> bool {
 }
 
 unsafe fn focused_file(i: usize) -> (String, String) {
-    let Some(fv) = view_of::<IFolderView2>(i) else { return (String::new(), String::new()) };
-    let idx = fv.GetFocusedItem().unwrap_or(-1);
+    let Some(fv) = super::filelist::rows_at(i) else { return (String::new(), String::new()) };
+    let idx = fv.focused().unwrap_or(-1);
     if idx < 0 {
         return (String::new(), String::new());
     }
-    let Ok(it) = fv.GetItem::<IShellItem>(idx) else { return (String::new(), String::new()) };
+    let Ok(it) = fv.item_at(idx) else { return (String::new(), String::new()) };
     let name = it.GetDisplayName(SIGDN_NORMALDISPLAY).ok().map(|p| pwstr(p)).unwrap_or_default();
     let path = it.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)).unwrap_or_default();
     let title = if name.is_empty() { path.rsplit(['\\', '/']).next().unwrap_or("").to_string() } else { name };

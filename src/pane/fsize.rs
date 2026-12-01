@@ -591,9 +591,9 @@ pub(crate) struct FolderPick {
     pub extra_partial: bool,
 }
 
-pub(crate) unsafe fn pick_selection(fv: &IFolderView2, network: bool) -> FolderPick {
+pub(crate) unsafe fn pick_selection(fv: &super::filelist::FolderRows, network: bool) -> FolderPick {
     let mut pick = FolderPick { folders: Vec::new(), request: Vec::new(), file_bytes: 0, file_count: 0, extra_partial: false };
-    let Ok(arr) = fv.GetSelection(false) else {
+    let Ok(arr) = fv.selected_items() else {
         pick.extra_partial = true;
         return pick;
     };

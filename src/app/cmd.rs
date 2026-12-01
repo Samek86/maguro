@@ -57,11 +57,11 @@ pub(crate) unsafe fn new_file(i: usize) {
     }
     let wide: Vec<u16> = full.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
     SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, Some(wide.as_ptr() as _), None);
-    if let Some(sv) = view_of::<IShellView>(i) {
+    if let Some(sv) = shell_at(i) {
         // The shell can echo this Refresh as SHCNE_UPDATEDIR about two seconds later.
         // Mark it first so that echo does not arm another Refresh over the rename box.
         crate::shell::listsync::note_own_refresh(&dir);
-        _ = sv.Refresh();
+        _ = sv.refresh();
     }
     if let Ok(mut p) = PENDING_FILE.lock() {
         *p = Some(PendingFile { pane: i, name, left: 8 });
@@ -74,21 +74,21 @@ pub(crate) unsafe fn new_file(i: usize) {
 
 // The view lists the new file a moment after Refresh. Select it and start the shell rename.
 pub(crate) unsafe fn select_new_file(i: usize, name: &str) -> bool {
-    let Some(fv) = view_of::<IFolderView2>(i) else { return false };
-    let Ok(folder) = fv.GetFolder::<IShellFolder>() else { return false };
+    let Some(fv) = rows_at(i) else { return false };
+    let Ok(folder) = fv.parent_folder() else { return false };
     let mut pidl = std::ptr::null_mut();
     let parsed = folder.ParseDisplayName(HWND::default(), None, &HSTRING::from(name), None, &mut pidl, std::ptr::null_mut());
     if parsed.is_err() || pidl.is_null() {
         return false;
     }
-    let Some(sv) = view_of::<IShellView>(i) else {
+    let Some(sv) = shell_at(i) else {
         CoTaskMemFree(Some(pidl as _));
         return false;
     };
     // SVSI_EDIT is the shell's rename (the same one F2 uses). If this view won't edit, selecting is enough.
     let edit = (SVSI_EDIT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32;
-    let ok = sv.SelectItem(pidl, edit).is_ok()
-        || sv.SelectItem(pidl, (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32).is_ok();
+    let ok = sv.select_pidl(pidl, edit).is_ok()
+        || sv.select_pidl(pidl, (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32).is_ok();
     CoTaskMemFree(Some(pidl as _));
     ok
 }
@@ -219,14 +219,14 @@ pub(crate) unsafe fn label_edit_open(svh: HWND) -> bool {
 /// [`pane_label_editing`] only matches the edit or the items window, so the pane
 /// HWND (their parent) is not enough. This looks under the shell view.
 pub(crate) unsafe fn pane_shell_label_open(pane: usize) -> bool {
-    let Some(sv) = view_of::<IShellView>(pane) else { return false };
-    let svh = sv.GetWindow().unwrap_or_default();
+    let Some(sv) = shell_at(pane) else { return false };
+    let svh = sv.window().unwrap_or_default();
     !svh.0.is_null() && label_edit_open(svh)
 }
 
 unsafe fn shell_label_edit(pane: usize) -> HWND {
-    let Some(sv) = view_of::<IShellView>(pane) else { return HWND::default() };
-    let svh = sv.GetWindow().unwrap_or_default();
+    let Some(sv) = shell_at(pane) else { return HWND::default() };
+    let svh = sv.window().unwrap_or_default();
     if svh.0.is_null() {
         HWND::default()
     } else {
@@ -241,8 +241,8 @@ pub(crate) fn label_esc_cancels(editing: bool, vk: VIRTUAL_KEY, ctrl: bool, alt:
 }
 
 unsafe fn msg_label_editing(msg: HWND, pane: usize) -> bool {
-    let Some(sv) = view_of::<IShellView>(pane) else { return false };
-    let svh = sv.GetWindow().unwrap_or_default();
+    let Some(sv) = shell_at(pane) else { return false };
+    let svh = sv.window().unwrap_or_default();
     if svh.0.is_null() {
         return false;
     }
@@ -295,7 +295,7 @@ pub(crate) fn f5_act(plain: bool, repeat: bool, failed: bool, bound: bool) -> F5
 }
 
 /// F5: reload the active pane and sum selected folders again. Missing icons are rechecked.
-/// A share is probed off this thread. `IShellView::Refresh` on a dead UNC blocks until the
+/// A share is probed off this thread. Refreshing the shell list on a dead UNC blocks until the
 /// redirector times out, so that call is only for a folder that is not a share.
 unsafe fn refresh_pane(a: usize) {
     // The ring starts on the key, before the shell refresh comes back.
@@ -315,8 +315,8 @@ unsafe fn refresh_pane(a: usize) {
     }
     // The view leaves F5 to its frame, as Explorer's does, so this works when the list
     // does not have focus (address bar, filter, folder tree, favourites).
-    if let Some(sv) = view_of::<IShellView>(a) {
-        _ = sv.Refresh();
+    if let Some(sv) = shell_at(a) {
+        _ = sv.refresh();
     }
 }
 
@@ -546,25 +546,25 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         if crate::keys::capture_gate(crate::keys::capturing()).block_pane {
             return true;
         }
-        let Some(sv) = view_of::<IShellView>(a) else { return false };
-        let svh = sv.GetWindow().unwrap_or_default();
+        let Some(sv) = shell_at(a) else { return false };
+        let svh = sv.window().unwrap_or_default();
         if svh.0.is_null() {
             return false;
         }
         let on_view = svh == m.hwnd || IsChild(svh, m.hwnd).as_bool();
         // Address/filter return before this closure runs. Pane chrome is fine to forward.
         let on_pane = pane_of(m.hwnd) == Some(a);
-        (on_view || on_pane) && sv.TranslateAccelerator(m) == S_OK
+        (on_view || on_pane) && sv.translate(m) == S_OK
     };
-    // view_list is the items surface: SysListView32, or the DirectUIHWND Windows 10 uses instead.
+    // The items surface is SysListView32, or the DirectUIHWND Windows 10 uses instead.
     // Focus on a child of the shell view (a scrollbar, an in-place edit) still counts by class.
     // Click often leaves focus on MaguroPane rather than DefView — still the items surface for
     // paste/delete/Space (address/filter return before this runs).
-    let list = view_of::<IFolderView2>(a).is_some_and(|fv| {
-        if view_list(&fv) == m.hwnd {
+    let list = rows_at(a).is_some_and(|fv| {
+        if fv.items_hwnd() == m.hwnd {
             return true;
         }
-        let svh = fv.cast::<IShellView>().and_then(|v| v.GetWindow()).unwrap_or_default();
+        let svh = fv.host_hwnd().unwrap_or_default();
         let mut c = [0u16; 32];
         let n = GetClassNameW(m.hwnd, &mut c) as usize;
         if matches!(String::from_utf16_lossy(&c[..n]).as_str(), "DirectUIHWND" | "SysListView32")
@@ -961,7 +961,7 @@ unsafe fn dispatch(id: &str, vk: u16, a: usize, list: bool, shell: impl Fn() -> 
 // A local mouse driver posts WM_APPCOMMAND, or a VK_BROWSER_BACK / VK_BROWSER_FORWARD key.
 // The pane window handles the command and walks history. Over Remote Desktop the virtual
 // channel posts WM_XBUTTON* at the window under the cursor instead. That window is the shell
-// view hosted by IExplorerBrowser (the list, DirectUI, or its tree). The view consumes the
+// view hosted by the pane's Explorer list (the list, DirectUI, or its tree). The view consumes the
 // message, DefWindowProc never synthesises WM_APPCOMMAND, and the pane handler never runs.
 // Explorer itself handles WM_XBUTTON*, which is why a remote Explorer window still goes back.
 //

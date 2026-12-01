@@ -2,6 +2,7 @@ use std::ops::{Deref, DerefMut};
 
 use crate::imports::*;
 use super::*;
+use crate::pane::filelist::FileList;
 use crate::ui::*;
 use crate::session::*;
 
@@ -86,7 +87,7 @@ unsafe fn free_theme_pidls(sel: &mut Vec<isize>, focus: &mut isize) {
 
 pub(crate) struct Pane {
     pub(crate) hwnd: HWND,
-    pub(crate) eb: IExplorerBrowser,
+    pub(crate) list: FileList,
     pub(crate) cookie: u32,
     pub(crate) disp: String,
     pub(crate) pending: Option<String>, // columns to put on when the next folder shows (session restore, open in)
@@ -554,8 +555,8 @@ pub(crate) fn filter_for_view(h: HWND) -> Option<String> {
 pub(crate) unsafe fn sync_filter_hwnds() {
     for i in 0..MAXP {
         let spec = filter_of(i);
-        if let Some(sv) = view_of::<IShellView>(i) {
-            if let Ok(h) = sv.GetWindow() {
+        if let Some(sv) = crate::pane::shell_at(i) {
+            if let Ok(h) = sv.window() {
                 note_filter_view(h, &spec);
             }
         }
@@ -865,13 +866,7 @@ pub(crate) fn active_pane() -> usize {
     app(|a| a.s.active)
 }
 
-pub(crate) fn eb_of(i: usize) -> Option<IExplorerBrowser> {
-    app(|a| a.panes.get(i)?.as_ref().map(|p| p.eb.clone()))
-}
-
-pub(crate) unsafe fn view_of<T: Interface>(i: usize) -> Option<T> {
-    eb_of(i)?.GetCurrentView::<T>().ok()
-}
+pub(crate) use crate::pane::filelist::{eb_of, view_of};
 
 /// Pane whose window is `h`, read from a borrow the caller already holds.
 /// `pane_of` calls `app()` and must not be used inside an `app` closure.

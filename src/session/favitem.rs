@@ -226,7 +226,7 @@ pub(crate) fn shell_places() -> &'static [ShellPlace] {
     ]
 }
 
-/// Parsing names of Control Panel. `IExplorerBrowser` with `FWF_NOWEBVIEW` cannot
+/// Parsing names of Control Panel. The hosted Explorer view, created with `FWF_NOWEBVIEW`, cannot
 /// enumerate its applets, so browsing one leaves the pane empty. These open in Explorer
 /// instead. Case and surrounding space are ignored. A child under one of these names
 /// matches too. Network, Quick access, and the other shell places do not.
