@@ -141,6 +141,8 @@ fn main() -> Result<()> {
         }
 
         OleInitialize(None)?; // OLE (not just COM) for drag & drop
+        // This thread pumps the window loop. A later list must not read the disk here.
+        crate::pane::native::mark_ui_thread();
         // marks.json only. A second process that hands off and exits does not reach this.
         crate::marks::load_live();
         if let Some(f) = session_arg(&args) {
