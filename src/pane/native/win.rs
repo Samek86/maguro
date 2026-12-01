@@ -14,7 +14,10 @@ use crate::imports::*;
 use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, ListingRequest, Phase, ReadLimits, StreamTiming};
 use crate::pane::native::format::{format_filetime, format_size};
 use crate::pane::native::kind::{self, list_kind, ListKind};
-use crate::pane::native::layout::{self, anchor_row, clamp_hscroll, clamp_top, content_width, hit_test, list_colors, metrics, move_cursor, next_sort, page_rows, visible_band, wheel_rows, Cursor, Hit, Move};
+use crate::pane::native::layout::{
+    self, anchor_row, clamp_hscroll, clamp_top, content_width, hit_test, hover_rows, invalidate_rects, list_colors, metrics, move_cursor, next_sort, page_rows, row_invalidate_rect, row_look, row_style,
+    rows_touching, update_covers_most, visible_band, wheel_rows, Cursor, Hit, Move, PxRect,
+};
 use crate::pane::native::model::{request_model, Column, ListModel, ModelRequest, ModelSlot, SortSpec};
 use crate::pane::native::paint::{Frame, Renderer, RowPaint};
 use crate::pane::native::route::{self, shown_rows, Gesture, Route};
@@ -72,6 +75,10 @@ struct State {
     queued: Option<std::sync::Arc<crate::pane::native::enumerate::Listing>>,
     renderer: Option<Renderer>,
     dpi: i32,
+    /// Why the next paint was asked for. Empty means the system uncovered the window.
+    paint_why: &'static str,
+    /// Scroll, resize, theme, data, or a large region. The next paint draws every visible row.
+    paint_all: bool,
 }
 
 impl State {
@@ -106,6 +113,8 @@ impl State {
             queued: None,
             renderer: None,
             dpi,
+            paint_why: "full",
+            paint_all: true,
         }
     }
 }
@@ -425,7 +434,7 @@ fn start_listing(hwnd: HWND, path: &str) {
     if let Some(job) = job {
         let _ = crate::pane::native::enumerate::request_listing(job);
     }
-    repaint(hwnd);
+    invalidate_full(hwnd, "data");
 }
 
 pub(crate) fn set_filter(pane: usize, spec: &str) {
@@ -442,7 +451,7 @@ pub(crate) fn set_filter(pane: usize, spec: &str) {
     });
     if kick {
         kick_model(hwnd);
-        repaint(hwnd);
+        invalidate_full(hwnd, "data");
     }
 }
 
@@ -469,7 +478,7 @@ pub(crate) unsafe fn on_hidden_changed() {
             rebuild_rows(st);
         });
         sync_bars(hwnd);
-        repaint(hwnd);
+        invalidate_full(hwnd, "data");
     }
 }
 
@@ -479,7 +488,7 @@ pub(crate) unsafe fn restyle_all() {
     for hwnd in hwnds {
         crate::theme_hwnd(hwnd, dark);
         with_state(hwnd, |st| st.renderer = None);
-        repaint(hwnd);
+        invalidate_full(hwnd, "theme");
     }
 }
 
@@ -570,15 +579,29 @@ fn fallback_key(hwnd: HWND, gesture: Gesture, repeat: bool) -> bool {
 }
 
 fn move_key(hwnd: HWND, mv: Move) {
+    let mut scrolled = false;
+    let mut rows = Vec::new();
     with_state(hwnd, |st| {
+        let old_focus = st.focus;
+        let old_top = st.top;
         let page = body_page(hwnd, st.dpi);
         let next = move_cursor(Cursor { focus: st.focus, top: st.top }, st.rows.len(), page, mv);
         st.focus = next.focus;
         st.top = next.top;
         st.anchor = st.rows.get(st.top).copied();
+        if st.top != old_top {
+            scrolled = true;
+        } else if st.focus != old_focus {
+            rows.push(Some(old_focus));
+            rows.push(Some(st.focus));
+        }
     });
     sync_bars(hwnd);
-    repaint(hwnd);
+    if scrolled {
+        invalidate_full(hwnd, "scroll");
+    } else if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "focus");
+    }
     let _ = unsafe { UpdateWindow(hwnd) };
 }
 
@@ -589,7 +612,7 @@ fn hscroll_key(hwnd: HWND, delta: i32) {
         st.scroll_x = clamp_hscroll(st.scroll_x + delta, content_width(&st.widths), rc.right);
     });
     sync_bars(hwnd);
-    repaint(hwnd);
+    invalidate_full(hwnd, "scroll");
     let _ = unsafe { UpdateWindow(hwnd) };
 }
 
@@ -669,9 +692,6 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let _ = BeginPaint(hwnd, &mut ps);
-            let _ = EndPaint(hwnd, &ps);
             paint(hwnd);
             LRESULT(0)
         }
@@ -685,7 +705,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 }
             });
             sync_bars(hwnd);
-            repaint(hwnd);
+            invalidate_full(hwnd, if msg == WM_DPICHANGED { "dpi" } else { "size" });
             LRESULT(0)
         }
         WM_NATIVE_ENUM => {
@@ -701,8 +721,10 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            with_state(hwnd, |st| st.hover = None);
-            repaint(hwnd);
+            let old = with_state(hwnd, |st| st.hover.take()).flatten();
+            if let Some(row) = old {
+                invalidate_rows(hwnd, &[Some(row)], "hover");
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -753,7 +775,10 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
-            repaint(hwnd);
+            let row = with_state(hwnd, |st| if st.rows.is_empty() { None } else { Some(st.focus) }).flatten();
+            if let Some(row) = row {
+                invalidate_rows(hwnd, &[Some(row)], "focus");
+            }
             LRESULT(0)
         }
         WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
@@ -823,7 +848,7 @@ fn on_enum(hwnd: HWND) {
         kick_model(hwnd);
     }
     sync_bars(hwnd);
-    repaint(hwnd);
+    invalidate_full(hwnd, "data");
     if let Some((pane, parent)) = up {
         unsafe { let _ = crate::navigate(pane, &parent); }
     }
@@ -855,7 +880,7 @@ fn on_model(hwnd: HWND) {
         kick_model(hwnd);
     }
     sync_bars(hwnd);
-    repaint(hwnd);
+    invalidate_full(hwnd, "data");
     unsafe { crate::update_status() };
 }
 
@@ -945,11 +970,16 @@ fn kick_model(hwnd: HWND) {
 
 fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
     let mut fallback_pane = None;
+    let mut resize = false;
+    let mut rows = Vec::new();
     with_state(hwnd, |st| {
         if let Some(drag) = st.drag.as_ref() {
             let m = metrics(st.dpi);
             let width = layout::resize_width(drag.origin_w + (x - drag.origin_x), m.min_col);
-            st.widths[drag.index] = width;
+            if width != st.widths[drag.index] {
+                st.widths[drag.index] = width;
+                resize = true;
+            }
             return;
         }
         if button {
@@ -967,8 +997,9 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
             Hit::Row(row) => Some(row),
             _ => None,
         };
-        if hover != st.hover {
+        if let Some(changed) = hover_rows(st.hover, hover) {
             st.hover = hover;
+            rows.extend(changed);
         }
     });
     if let Some(pane) = fallback_pane {
@@ -978,11 +1009,18 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
         return;
     }
     track_leave(hwnd);
-    repaint(hwnd);
+    if resize {
+        invalidate_full(hwnd, "size");
+    } else if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "hover");
+    }
 }
 
 fn on_down(hwnd: HWND, (x, y): (i32, i32)) {
     let mut pane_active = None;
+    let mut rows = Vec::new();
+    let mut header = false;
+    let mut resize = false;
     with_state(hwnd, |st| {
         pane_active = Some(st.pane);
         let hit = hit_of(hwnd, st, x, y);
@@ -990,17 +1028,25 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32)) {
             Hit::Divider(index) => {
                 st.drag = Some(ColDrag { index, origin_x: x, origin_w: st.widths[index] });
                 st.press = None;
+                resize = true;
             }
             Hit::Header(column) => {
                 if route::route(Gesture::Header) == Route::Handle {
                     st.sort = next_sort(st.sort, column);
                     st.pending = true;
+                    header = true;
                 }
             }
             Hit::Row(row) => {
+                // Focus moves in this message. There is no rename timer.
+                let old = st.focus;
                 st.focus = row;
                 st.press = Some(RowPress { x, y });
                 unsafe { let _ = SetCapture(hwnd); }
+                if old != row {
+                    rows.push(Some(old));
+                    rows.push(Some(row));
+                }
             }
             Hit::None => st.press = None,
         }
@@ -1013,7 +1059,13 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32)) {
         with_state(hwnd, |st| st.pending = false);
         kick_model(hwnd);
     }
-    repaint(hwnd);
+    if resize {
+        invalidate_full(hwnd, "size");
+    } else if header {
+        invalidate_header(hwnd, "sort");
+    } else if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "focus");
+    }
 }
 
 fn on_double(hwnd: HWND, (x, y): (i32, i32)) {
@@ -1029,7 +1081,7 @@ fn on_double(hwnd: HWND, (x, y): (i32, i32)) {
     });
     if let Some(index) = fit {
         fit_column(hwnd, index);
-        repaint(hwnd);
+        invalidate_full(hwnd, "size");
         return;
     }
     if activate {
@@ -1091,7 +1143,7 @@ fn on_wheel(hwnd: HWND, delta: i32) {
         scroll_rows(st, delta_rows, page);
     });
     sync_bars(hwnd);
-    repaint(hwnd);
+    invalidate_full(hwnd, "scroll");
 }
 
 fn bar_is(code: u32, cmd: SCROLLBAR_COMMAND) -> bool {
@@ -1131,7 +1183,7 @@ fn on_vscroll(hwnd: HWND, code: u32) {
         st.anchor = st.rows.get(st.top).copied();
     });
     sync_bars(hwnd);
-    repaint(hwnd);
+    invalidate_full(hwnd, "scroll");
 }
 
 fn on_hscroll(hwnd: HWND, code: u32) {
@@ -1166,7 +1218,7 @@ fn on_hscroll(hwnd: HWND, code: u32) {
         st.scroll_x = clamp_hscroll(st.scroll_x + delta, content, view);
     });
     sync_bars(hwnd);
-    repaint(hwnd);
+    invalidate_full(hwnd, "scroll");
 }
 
 fn scroll_rows(st: &mut State, delta: i32, page: usize) {
@@ -1242,17 +1294,135 @@ fn cursor_on_divider(hwnd: HWND) -> bool {
 }
 
 fn track_leave(hwnd: HWND) {
+    // Arm leave only while the cursor is really inside. A posted WM_MOUSEMOVE from a
+    // test does not move the cursor; tracking it would deliver WM_MOUSELEAVE at once
+    // and wipe the row highlight before it can be seen.
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return;
+    }
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return;
+    }
+    if pt.x < 0 || pt.y < 0 || pt.x >= rc.right || pt.y >= rc.bottom {
+        return;
+    }
     let mut ev = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
     unsafe { let _ = TrackMouseEvent(&mut ev); }
 }
 
-fn paint(hwnd: HWND) {
+fn client_box(hwnd: HWND) -> Option<RECT> {
     let mut rc = RECT::default();
     if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() || rc.right <= 0 || rc.bottom <= 0 {
+        return None;
+    }
+    Some(rc)
+}
+
+fn px_of(rc: RECT) -> PxRect {
+    PxRect { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom }
+}
+
+fn mark_paint(st: &mut State, why: &'static str, all: bool) {
+    if all {
+        st.paint_all = true;
+        st.paint_why = why;
+    } else if !st.paint_all {
+        st.paint_why = why;
+    }
+}
+
+fn invalidate_full(hwnd: HWND, why: &'static str) {
+    with_state(hwnd, |st| mark_paint(st, why, true));
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+fn invalidate_header(hwnd: HWND, why: &'static str) {
+    let Some(rc) = client_box(hwnd) else { return };
+    let header_h = with_state(hwnd, |st| {
+        mark_paint(st, why, false);
+        metrics(st.dpi).header_h
+    });
+    let Some(header_h) = header_h else { return };
+    if with_state(hwnd, |st| st.paint_all).unwrap_or(false) {
+        unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
         return;
     }
-    let frame = with_state(hwnd, |st| build_frame(hwnd, st, rc.right, rc.bottom));
-    let Some(frame) = frame else { return };
+    let band = RECT { left: 0, top: 0, right: rc.right, bottom: header_h.max(1) };
+    unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+}
+
+fn invalidate_rows(hwnd: HWND, rows: &[Option<usize>], why: &'static str) {
+    let Some(rc) = client_box(hwnd) else { return };
+    let rects = with_state(hwnd, |st| {
+        if st.paint_all {
+            return None;
+        }
+        mark_paint(st, why, false);
+        let m = metrics(st.dpi);
+        Some(invalidate_rects(rows, st.top, &m, rc.right, rc.bottom))
+    })
+    .flatten();
+    match rects {
+        None => unsafe { let _ = InvalidateRect(Some(hwnd), None, false); },
+        Some(rects) if rects.is_empty() => {}
+        Some(rects) => {
+            for rect in rects {
+                let band = RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+                unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+            }
+        }
+    }
+}
+
+fn paint(hwnd: HWND) {
+    let Some(rc) = client_box(hwnd) else { return };
+    let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+    let kind = unsafe { GetUpdateRgn(hwnd, region, false) };
+    let mut bounds = RECT::default();
+    unsafe { let _ = GetRgnBox(region, &mut bounds); }
+    let mut ps = PAINTSTRUCT::default();
+    let _ = unsafe { BeginPaint(hwnd, &mut ps) };
+    unsafe { let _ = EndPaint(hwnd, &ps); }
+
+    let started = if timing::enabled() { timing::now() } else { 0 };
+    let planned = with_state(hwnd, |st| {
+        let fresh = st.renderer.is_none();
+        let update = if kind.0 == 0 || kind == NULLREGION { px_of(ps.rcPaint) } else { px_of(bounds) };
+        let large = update_covers_most(update, rc.right, rc.bottom);
+        let all = st.paint_all || fresh || large || kind.0 == 0;
+        let why = if all && (large || fresh) && !st.paint_all { "full" } else if st.paint_why.is_empty() { "expose" } else { st.paint_why };
+        st.paint_all = false;
+        st.paint_why = "";
+        let m = metrics(st.dpi);
+        let header_hit = update.top < m.header_h && update.bottom > 0;
+        let rows = if all {
+            let (start, end) = visible_band(st.top, (rc.bottom - m.header_h).max(0), m.row_h, st.rows.len());
+            (start..end).collect::<Vec<_>>()
+        } else if kind == COMPLEXREGION {
+            visible_rows_in_region(region, st.top, st.rows.len(), &m, rc.right, rc.bottom)
+        } else {
+            rows_touching(&[update], st.top, st.rows.len(), &m, rc.right, rc.bottom)
+        };
+        let header = all || header_hit;
+        let mut clips = Vec::new();
+        if !all {
+            if header {
+                clips.push(PxRect { left: 0, top: 0, right: rc.right, bottom: m.header_h.max(1) });
+            }
+            for &row in &rows {
+                if let Some(rect) = row_invalidate_rect(row, st.top, &m, rc.right, rc.bottom) {
+                    clips.push(rect);
+                }
+            }
+        }
+        let frame = build_frame(hwnd, st, rc.right, rc.bottom, &rows);
+        (frame, clips, all, header || all, why, rows.len())
+    });
+    unsafe { let _ = DeleteObject(region.into()); }
+    let Some((frame, clips, full, header, why, drawn)) = planned else { return };
     let colors = frame.colors;
     let dpi = frame.dpi;
     let ok = with_state(hwnd, |st| {
@@ -1260,35 +1430,56 @@ fn paint(hwnd: HWND) {
         if !ready {
             st.renderer = Renderer::new(hwnd, dpi, &colors, rc.right as u32, rc.bottom as u32).ok();
         }
-        st.renderer.as_mut().is_some_and(|renderer| renderer.paint(&frame))
+        st.renderer.as_mut().is_some_and(|renderer| renderer.paint(&frame, &clips, header, full))
     });
+    if timing::enabled() {
+        timing::write_paint(why, drawn, timing::elapsed_us(started, timing::now()));
+    }
     if ok == Some(false) {
         with_state(hwnd, |st| st.renderer = None);
-        repaint(hwnd);
+        invalidate_full(hwnd, "device");
     }
 }
 
-fn build_frame(hwnd: HWND, st: &State, width: i32, height: i32) -> Frame {
+fn visible_rows_in_region(region: HRGN, top: usize, count: usize, m: &layout::Metrics, client_w: i32, client_h: i32) -> Vec<usize> {
+    let mut rows = Vec::new();
+    for row in top..count {
+        let Some(rect) = row_invalidate_rect(row, top, m, client_w, client_h) else { break };
+        let band = RECT { left: rect.left.max(0), top: rect.top, right: rect.right.min(client_w), bottom: rect.bottom };
+        if unsafe { RectInRegion(region, &band).as_bool() } {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &[usize]) -> Frame {
     let m = metrics(st.dpi);
-    let (start, end) = visible_band(st.top, (height - m.header_h).max(0), m.row_h, st.rows.len());
     let focused = unsafe { GetFocus() } == hwnd;
-    let mut rows = Vec::with_capacity(end.saturating_sub(start));
+    let mut rows = Vec::with_capacity(rows_to_draw.len());
     if let Some(model) = st.model.as_ref() {
         let listing = model.listing();
-        for row in start..end {
+        for &row in rows_to_draw {
+            if row >= st.rows.len() {
+                continue;
+            }
             let index = st.rows[row] as usize;
             let item = listing.items().get(index);
             let dir = item.is_some_and(|item| item.is_dir != 0);
             let name = listing.name_units(index).unwrap_or_default().to_vec();
             let written = item.map(|item| item.written).unwrap_or(0);
+            let selected = st.focus == row && !st.rows.is_empty();
+            let look = row_look(selected, focused, st.hover == Some(row));
+            // The paint brushes use this same look. The call keeps the colour table live.
+            let _ = row_style(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed), look);
             rows.push(RowPaint {
                 name,
                 date: format_filetime(written, None),
                 kind: model.type_label(index).to_string(),
                 size: format_size(item.map(|item| item.size).unwrap_or(0), dir, None),
                 dir,
-                hover: st.hover == Some(row),
-                focus: focused && st.focus == row,
+                look,
+                slot: row,
             });
         }
     }
@@ -1299,17 +1490,19 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, height: i32) -> Frame {
     } else {
         None
     };
-    let _ = width;
     Frame {
         rows,
-        row0: start,
+        view_top: st.top,
         widths: st.widths,
         scroll_x: st.scroll_x,
         header_h: m.header_h,
         row_h: m.row_h,
         radius: m.radius,
+        bar: m.bar,
         icon: m.icon,
+        icon_gap: m.icon_gap,
         pad_x: m.pad_x,
+        client_w: width,
         colors: list_colors(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed)),
         sort: st.sort,
         headers: header_texts(),
@@ -1327,6 +1520,3 @@ fn header_texts() -> [String; 4] {
     ]
 }
 
-fn repaint(hwnd: HWND) {
-    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
-}

@@ -5,9 +5,13 @@
 //! visible rows plus one.
 
 use super::model::{Column, Direction, SortSpec};
-use crate::{blend, px, ACCENT, BG_DARK, BG_LIGHT, CARD_DARK, CARD_LIGHT, FONT_PX, LINE_DARK, LINE_LIGHT, SUB_DARK, SUB_LIGHT, TEXT_DARK, TEXT_LIGHT};
+use crate::{
+    px, ACCENT, LINE_DARK, LINE_LIGHT, LIST_BAR_IDLE_DARK, LIST_BAR_IDLE_LIGHT, LIST_BG_DARK, LIST_BG_LIGHT, LIST_FONT_BODY, LIST_HOVER_DARK, LIST_HOVER_LIGHT,
+    LIST_ICON_GAP_DIP, LIST_INFLATE_DIP, LIST_LINE_STRONG_DARK, LIST_LINE_STRONG_LIGHT, LIST_PAD_X_DIP, LIST_RADIUS_DIP, LIST_ROW_DIP, LIST_SEL_BAR_DIP, LIST_SEL_FOCUS_DARK,
+    LIST_SEL_FOCUS_LIGHT, LIST_SEL_IDLE_DARK, LIST_SEL_IDLE_LIGHT, SUB_DARK, SUB_LIGHT, TEXT_DARK, TEXT_LIGHT,
+};
 
-/// Colours for one theme. Hover and focus are an accent tint, not a solid accent fill.
+/// Colours for one theme. Fills are the approved list tokens, not a tint of the accent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ListColors {
     pub bg: u32,
@@ -15,41 +19,93 @@ pub(crate) struct ListColors {
     pub text: u32,
     pub sub: u32,
     pub line: u32,
+    pub line_strong: u32,
     pub hover: u32,
-    pub focus: u32,
+    pub sel_focus: u32,
+    pub sel_idle: u32,
+    pub bar_focus: u32,
+    pub bar_idle: u32,
     pub accent: u32,
 }
 
 pub(crate) fn list_colors(dark: bool) -> ListColors {
-    let (bg, header, text, sub, line, mix) = if dark {
-        (BG_DARK, CARD_DARK, TEXT_DARK, SUB_DARK, LINE_DARK, 0.22f32)
+    if dark {
+        ListColors {
+            bg: LIST_BG_DARK,
+            header: LIST_BG_DARK,
+            text: TEXT_DARK,
+            sub: SUB_DARK,
+            line: LINE_DARK,
+            line_strong: LIST_LINE_STRONG_DARK,
+            hover: LIST_HOVER_DARK,
+            sel_focus: LIST_SEL_FOCUS_DARK,
+            sel_idle: LIST_SEL_IDLE_DARK,
+            bar_focus: ACCENT,
+            bar_idle: LIST_BAR_IDLE_DARK,
+            accent: ACCENT,
+        }
     } else {
-        (BG_LIGHT, CARD_LIGHT, TEXT_LIGHT, SUB_LIGHT, LINE_LIGHT, 0.16f32)
-    };
-    ListColors {
-        bg,
-        header,
-        text,
-        sub,
-        line,
-        hover: blend(bg, ACCENT, mix),
-        focus: blend(bg, ACCENT, mix + 0.06),
-        accent: ACCENT,
+        ListColors {
+            bg: LIST_BG_LIGHT,
+            header: LIST_BG_LIGHT,
+            text: TEXT_LIGHT,
+            sub: SUB_LIGHT,
+            line: LINE_LIGHT,
+            line_strong: LIST_LINE_STRONG_LIGHT,
+            hover: LIST_HOVER_LIGHT,
+            sel_focus: LIST_SEL_FOCUS_LIGHT,
+            sel_idle: LIST_SEL_IDLE_LIGHT,
+            bar_focus: ACCENT,
+            bar_idle: LIST_BAR_IDLE_LIGHT,
+            accent: ACCENT,
+        }
+    }
+}
+
+/// How one row is painted. The keyboard focus row is the selection stand-in until selection input lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowLook {
+    Normal,
+    Hover,
+    SelectedFocus,
+    SelectedIdle,
+}
+
+pub(crate) fn row_look(selected: bool, window_focused: bool, hover: bool) -> RowLook {
+    if selected {
+        if window_focused { RowLook::SelectedFocus } else { RowLook::SelectedIdle }
+    } else if hover {
+        RowLook::Hover
+    } else {
+        RowLook::Normal
+    }
+}
+
+/// Fill, and the accent bar when the row is selected.
+pub(crate) fn row_style(dark: bool, look: RowLook) -> (u32, Option<u32>) {
+    let colors = list_colors(dark);
+    match look {
+        RowLook::Normal => (colors.bg, None),
+        RowLook::Hover => (colors.hover, None),
+        RowLook::SelectedFocus => (colors.sel_focus, Some(colors.bar_focus)),
+        RowLook::SelectedIdle => (colors.sel_idle, Some(colors.bar_idle)),
     }
 }
 
 /// Explorer details widths at 96 DPI, in the column order Name, Date, Type, Size.
 pub(crate) const WIDTH_96: [i32; 4] = [280, 160, 140, 90];
-/// Row body at 96 DPI. The 16px stock icon plus padding fits in this.
-pub(crate) const ROW_DIP: i32 = 22;
-/// Header at 96 DPI.
-pub(crate) const HEADER_DIP: i32 = 26;
+/// Row body at 96 DPI. [`LIST_ROW_DIP`].
+pub(crate) const ROW_DIP: i32 = LIST_ROW_DIP;
+/// Header at 96 DPI. Tall enough for the 13 DIP medium header face.
+pub(crate) const HEADER_DIP: i32 = 28;
 /// Minimum column width at 96 DPI.
 pub(crate) const MIN_COL_DIP: i32 = 40;
 /// Divider hit slop at 96 DPI, total width (half on each side of the line).
 pub(crate) const DIVIDER_DIP: i32 = 8;
-/// Hover highlight corner radius at 96 DPI.
-pub(crate) const RADIUS_DIP: i32 = 8;
+/// Selection and hover corner radius at 96 DPI.
+pub(crate) const RADIUS_DIP: i32 = LIST_RADIUS_DIP;
+/// A partial paint of more than this share of the client draws every visible row.
+pub(crate) const FULL_PAINT_PERCENT: i64 = 60;
 
 pub(crate) const COLUMNS: [Column; 4] = [Column::Name, Column::DateModified, Column::Type, Column::Size];
 
@@ -60,7 +116,10 @@ pub(crate) struct Metrics {
     pub header_h: i32,
     pub icon: i32,
     pub pad_x: i32,
+    pub icon_gap: i32,
     pub radius: i32,
+    pub bar: i32,
+    pub inflate: i32,
     pub divider: i32,
     pub min_col: i32,
     pub font_dip: i32,
@@ -73,12 +132,115 @@ pub(crate) fn metrics(dpi: i32) -> Metrics {
         row_h: px(dpi, ROW_DIP).max(1),
         header_h: px(dpi, HEADER_DIP).max(1),
         icon: px(dpi, 16).max(1),
-        pad_x: px(dpi, 6).max(1),
+        pad_x: px(dpi, LIST_PAD_X_DIP).max(1),
+        icon_gap: px(dpi, LIST_ICON_GAP_DIP).max(1),
         radius: px(dpi, RADIUS_DIP).max(1),
+        bar: px(dpi, LIST_SEL_BAR_DIP).max(1),
+        inflate: px(dpi, LIST_INFLATE_DIP).max(1),
         divider: px(dpi, DIVIDER_DIP).max(4),
         min_col: px(dpi, MIN_COL_DIP).max(1),
-        font_dip: FONT_PX,
+        font_dip: LIST_FONT_BODY,
     }
+}
+
+/// Client rectangle in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PxRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+fn intersects(a: PxRect, b: PxRect) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// Physical rectangle of one row, grown by about 2 DIP and clipped under the header.
+/// `None` when the row is scrolled off the client.
+pub(crate) fn row_invalidate_rect(row: usize, top: usize, m: &Metrics, client_w: i32, client_h: i32) -> Option<PxRect> {
+    if client_w <= 0 || client_h <= 0 || m.row_h <= 0 || row < top {
+        return None;
+    }
+    let y = m.header_h.saturating_add(((row - top) as i32).saturating_mul(m.row_h));
+    if y >= client_h {
+        return None;
+    }
+    let inf = m.inflate;
+    let mut top_px = y.saturating_sub(inf);
+    let mut bot = y.saturating_add(m.row_h).saturating_add(inf);
+    if top_px < m.header_h {
+        top_px = m.header_h;
+    }
+    if bot > client_h {
+        bot = client_h;
+    }
+    if bot <= top_px {
+        return None;
+    }
+    Some(PxRect { left: inf.saturating_neg(), top: top_px, right: client_w.saturating_add(inf), bottom: bot })
+}
+
+/// One rectangle per row whose hover changed. The same row yields nothing.
+pub(crate) fn hover_rows(prev: Option<usize>, next: Option<usize>) -> Option<[Option<usize>; 2]> {
+    if prev == next { None } else { Some([prev, next]) }
+}
+
+pub(crate) fn invalidate_rects(rows: &[Option<usize>], top: usize, m: &Metrics, client_w: i32, client_h: i32) -> Vec<PxRect> {
+    let mut out = Vec::new();
+    for row in rows.iter().copied().flatten() {
+        if let Some(rect) = row_invalidate_rect(row, top, m, client_w, client_h) {
+            if !out.contains(&rect) {
+                out.push(rect);
+            }
+        }
+    }
+    out
+}
+
+/// Body of one on-screen row, without the invalidate inflate.
+fn row_body(row: usize, top: usize, m: &Metrics, client_w: i32, client_h: i32) -> Option<PxRect> {
+    if client_w <= 0 || m.row_h <= 0 || row < top {
+        return None;
+    }
+    let y = m.header_h.saturating_add(((row - top) as i32).saturating_mul(m.row_h));
+    if y >= client_h {
+        return None;
+    }
+    let bot = y.saturating_add(m.row_h).min(client_h);
+    if bot <= y {
+        return None;
+    }
+    Some(PxRect { left: 0, top: y, right: client_w, bottom: bot })
+}
+
+/// Rows whose body intersects `update`. A gap between two update rects is not filled in.
+pub(crate) fn rows_touching(updates: &[PxRect], top: usize, count: usize, m: &Metrics, client_w: i32, client_h: i32) -> Vec<usize> {
+    if count == 0 || updates.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for row in top..count {
+        let Some(body) = row_body(row, top, m, client_w, client_h) else { break };
+        if updates.iter().copied().any(|update| intersects(body, update)) {
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// True when `update` covers more than about 60% of the client.
+pub(crate) fn update_covers_most(update: PxRect, client_w: i32, client_h: i32) -> bool {
+    if client_w <= 0 || client_h <= 0 {
+        return true;
+    }
+    let w = (update.right.max(update.left) - update.left).max(0) as i64;
+    let h = (update.bottom.max(update.top) - update.top).max(0) as i64;
+    let list = (client_w as i64).saturating_mul(client_h as i64);
+    if list <= 0 {
+        return true;
+    }
+    w.saturating_mul(h).saturating_mul(100) > list.saturating_mul(FULL_PAINT_PERCENT)
 }
 
 pub(crate) fn default_widths(dpi: i32) -> [i32; 4] {
@@ -302,7 +464,7 @@ mod tests {
         assert_eq!(b.row_h, ROW_DIP * 144 / 96);
         assert_eq!(a.header_h, HEADER_DIP);
         assert_eq!(b.header_h, HEADER_DIP * 144 / 96);
-        assert_eq!(a.font_dip, FONT_PX);
+        assert_eq!(a.font_dip, LIST_FONT_BODY);
         assert_eq!(b.radius, crate::px(144, RADIUS_DIP));
         assert_ne!(a.row_h, b.row_h);
         assert_eq!(metrics(80).dpi, 96);
@@ -400,20 +562,127 @@ mod tests {
     fn theme_colours_follow_tokens_and_tint_with_the_accent() {
         let light = list_colors(false);
         let dark = list_colors(true);
-        assert_eq!(light.bg, BG_LIGHT);
-        assert_eq!(light.header, CARD_LIGHT);
+        assert_eq!(light.bg, LIST_BG_LIGHT);
+        assert_eq!(light.header, LIST_BG_LIGHT);
         assert_eq!(light.text, TEXT_LIGHT);
         assert_eq!(light.sub, SUB_LIGHT);
         assert_eq!(light.line, LINE_LIGHT);
-        assert_eq!(dark.bg, BG_DARK);
+        assert_eq!(light.line_strong, LIST_LINE_STRONG_LIGHT);
+        assert_eq!(dark.bg, LIST_BG_DARK);
         assert_eq!(dark.text, TEXT_DARK);
         assert_eq!(dark.line, LINE_DARK);
+        assert_eq!(dark.line_strong, LIST_LINE_STRONG_DARK);
         assert_eq!(light.accent, ACCENT);
         assert_eq!(dark.accent, ACCENT);
-        assert_eq!(light.hover, blend(BG_LIGHT, ACCENT, 0.16));
-        assert_eq!(dark.hover, blend(BG_DARK, ACCENT, 0.22));
-        assert_ne!(light.hover, ACCENT);
-        assert_ne!(light.hover, light.bg);
+        assert_eq!(light.hover, LIST_HOVER_LIGHT);
+        assert_eq!(dark.hover, LIST_HOVER_DARK);
         assert_ne!(light.bg, dark.bg);
+    }
+
+    #[test]
+    fn row_style_picks_the_approved_colour_for_each_state() {
+        for dark in [false, true] {
+            let (normal, bar) = row_style(dark, RowLook::Normal);
+            assert_eq!(normal, list_colors(dark).bg);
+            assert_eq!(bar, None);
+            let (hover, bar) = row_style(dark, RowLook::Hover);
+            assert_eq!(hover, list_colors(dark).hover);
+            assert_eq!(bar, None);
+            let (focus, bar) = row_style(dark, RowLook::SelectedFocus);
+            assert_eq!(focus, list_colors(dark).sel_focus);
+            assert_eq!(bar, Some(ACCENT));
+            let (idle, bar) = row_style(dark, RowLook::SelectedIdle);
+            assert_eq!(idle, list_colors(dark).sel_idle);
+            assert_eq!(bar, Some(list_colors(dark).bar_idle));
+        }
+        assert_eq!(row_style(false, RowLook::SelectedFocus).0, 0xD8EFF8);
+        assert_eq!(row_style(true, RowLook::SelectedFocus).0, 0x19475A);
+        assert_eq!(row_style(false, RowLook::SelectedIdle).0, 0xE8E6E1);
+        assert_eq!(row_style(true, RowLook::SelectedIdle).0, 0x3F4349);
+        assert_eq!(row_style(false, RowLook::Hover).0, 0xF3F1EC);
+        assert_eq!(row_style(true, RowLook::Hover).0, 0x32363C);
+        assert_eq!(row_look(true, true, false), RowLook::SelectedFocus);
+        assert_eq!(row_look(true, false, true), RowLook::SelectedIdle);
+        assert_eq!(row_look(false, true, true), RowLook::Hover);
+        assert_eq!(row_look(false, false, false), RowLook::Normal);
+    }
+
+    #[test]
+    fn row_rect_scales_inflates_and_stays_under_the_header() {
+        let m = metrics(96);
+        let row0 = row_invalidate_rect(0, 0, &m, 400, 800).unwrap();
+        assert_eq!(row0.top, m.header_h);
+        assert_eq!(row0.bottom, m.header_h + m.row_h + m.inflate);
+        assert_eq!(row0.left, -m.inflate);
+        assert_eq!(row0.right, 400 + m.inflate);
+        assert_eq!(m.inflate, 2);
+        assert_eq!(m.row_h, 28);
+        let row1 = row_invalidate_rect(1, 0, &m, 400, 800).unwrap();
+        assert_eq!(row1.top, m.header_h + m.row_h - m.inflate);
+
+        let m144 = metrics(144);
+        assert_eq!(m144.row_h, 28 * 144 / 96);
+        assert_eq!(m144.header_h, 28 * 144 / 96);
+        assert_eq!(m144.inflate, 2 * 144 / 96);
+        let row0 = row_invalidate_rect(0, 0, &m144, 600, 900).unwrap();
+        assert_eq!(row0.top, m144.header_h);
+        assert_eq!(row0.bottom, m144.header_h + m144.row_h + m144.inflate);
+        assert_eq!(row0.left, -m144.inflate);
+        assert!(row_invalidate_rect(0, 5, &m, 400, 800).is_none());
+    }
+
+    #[test]
+    fn update_rect_selects_only_the_rows_it_touches() {
+        let m = metrics(96);
+        let body = |row: usize| m.header_h + row as i32 * m.row_h;
+        let inside = PxRect { left: 0, top: body(3) + 2, right: 200, bottom: body(3) + m.row_h - 2 };
+        assert_eq!(rows_touching(&[inside], 0, 20, &m, 400, 800), vec![3]);
+        let gap = [
+            PxRect { left: 0, top: body(1) + 1, right: 100, bottom: body(1) + 10 },
+            PxRect { left: 0, top: body(4) + 1, right: 100, bottom: body(4) + 10 },
+        ];
+        assert_eq!(rows_touching(&gap, 0, 20, &m, 400, 800), vec![1, 4]);
+        assert!(rows_touching(&[PxRect { left: 0, top: 0, right: 10, bottom: m.header_h }], 0, 20, &m, 400, 800).is_empty());
+    }
+
+    #[test]
+    fn hover_change_invalidates_two_rows_and_a_repeat_invalidates_none() {
+        let m = metrics(96);
+        assert!(hover_rows(Some(4), Some(4)).is_none());
+        let changed = hover_rows(Some(1), Some(6)).unwrap();
+        let rects = invalidate_rects(&changed, 0, &m, 400, 800);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].top, m.header_h + m.row_h - m.inflate);
+        assert_eq!(rects[1].top, m.header_h + 6 * m.row_h - m.inflate);
+        let leave = hover_rows(Some(2), None).unwrap();
+        assert_eq!(invalidate_rects(&leave, 0, &m, 400, 800).len(), 1);
+    }
+
+    #[test]
+    fn a_large_update_is_a_full_repaint_and_one_row_is_not() {
+        let client = PxRect { left: 0, top: 0, right: 100, bottom: 100 };
+        let most = PxRect { left: 0, top: 0, right: 100, bottom: 61 };
+        let exact = PxRect { left: 0, top: 0, right: 100, bottom: 60 };
+        let row = PxRect { left: 0, top: 40, right: 100, bottom: 68 };
+        assert!(update_covers_most(most, client.right, client.bottom));
+        assert!(!update_covers_most(exact, client.right, client.bottom));
+        assert!(!update_covers_most(row, client.right, client.bottom));
+        assert!(update_covers_most(client, 0, 100));
+    }
+
+    #[test]
+    fn native_list_sources_do_not_schedule_a_repaint_timer() {
+        let src = concat!(
+            include_str!("win.rs"),
+            include_str!("paint.rs"),
+            include_str!("mod.rs"),
+            include_str!("enumerate.rs"),
+            include_str!("model.rs"),
+            include_str!("route.rs"),
+            include_str!("format.rs"),
+            include_str!("kind.rs"),
+            include_str!("timing.rs"),
+        );
+        assert!(!src.contains("SetTimer"), "the native list must not arm a timer to repaint");
     }
 }

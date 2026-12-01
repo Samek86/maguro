@@ -7,23 +7,24 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
-use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, ID2D1StrokeStyle};
+use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
 use windows::Win32::Graphics::DirectWrite::IDWriteInlineObject;
 use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
 use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHSTOCKICONINFO, SHGSI_ICON, SHGSI_SMALLICON, SIID_DOCNOASSOC, SIID_FOLDER};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
 
-use super::layout::{col_left, content_width, ListColors, COLUMNS};
+use super::layout::{col_left, content_width, ListColors, PxRect, RowLook, COLUMNS};
+use crate::{LIST_FONT_BODY, LIST_FONT_META};
 use super::model::{Column, Direction, SortSpec};
 use crate::ui_face;
 
@@ -33,20 +34,25 @@ pub(crate) struct RowPaint {
     pub kind: String,
     pub size: String,
     pub dir: bool,
-    pub hover: bool,
-    pub focus: bool,
+    pub look: RowLook,
+    /// Index in the filtered view, not the position inside `Frame::rows`.
+    pub slot: usize,
 }
 
 pub(crate) struct Frame {
     pub rows: Vec<RowPaint>,
-    pub row0: usize,
+    /// Listing row at the top of the body. A partial paint may start later than this.
+    pub view_top: usize,
     pub widths: [i32; 4],
     pub scroll_x: i32,
     pub header_h: i32,
     pub row_h: i32,
     pub radius: i32,
+    pub bar: i32,
     pub icon: i32,
+    pub icon_gap: i32,
     pub pad_x: i32,
+    pub client_w: i32,
     pub colors: ListColors,
     pub sort: SortSpec,
     pub headers: [String; 4],
@@ -57,8 +63,9 @@ pub(crate) struct Frame {
 pub(crate) struct Renderer {
     target: ID2D1HwndRenderTarget,
     body: IDWriteTextFormat,
+    meta: IDWriteTextFormat,
     head: IDWriteTextFormat,
-    size_body: IDWriteTextFormat,
+    size_meta: IDWriteTextFormat,
     size_head: IDWriteTextFormat,
     bg: ID2D1SolidColorBrush,
     header: ID2D1SolidColorBrush,
@@ -66,7 +73,9 @@ pub(crate) struct Renderer {
     sub: ID2D1SolidColorBrush,
     line: ID2D1SolidColorBrush,
     hover: ID2D1SolidColorBrush,
-    focus: ID2D1SolidColorBrush,
+    sel_focus: ID2D1SolidColorBrush,
+    sel_idle: ID2D1SolidColorBrush,
+    bar_idle: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     folder: Option<ID2D1Bitmap>,
     file: Option<ID2D1Bitmap>,
@@ -95,10 +104,9 @@ fn color(rgb: u32) -> D2D1_COLOR_F {
     }
 }
 
-fn text_format(weight: u32, align_right: bool, dip: f32) -> windows::core::Result<IDWriteTextFormat> {
+fn text_format(weight: DWRITE_FONT_WEIGHT, align_right: bool, dip: f32) -> windows::core::Result<IDWriteTextFormat> {
     // An empty locale is the user default. A null locale is E_INVALIDARG.
     let locale = windows::core::w!("");
-    let weight = if weight >= 600 { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
     let mut format = create_format(ui_face(), weight, dip, locale);
     if format.is_err() {
         format = create_format("Segoe UI", weight, dip, locale);
@@ -135,35 +143,43 @@ impl Renderer {
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
             pixelSize: D2D_SIZE_U { width: w.max(1), height: h.max(1) },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            presentOptions: D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
         };
         let target = unsafe { d2d_factory().CreateHwndRenderTarget(&props, &hwnd_props)? };
-        unsafe { target.SetDpi(dpi as f32, dpi as f32) };
-        let dip = crate::ui::FONT_PX as f32;
+        // 96 DPI makes one unit one physical pixel, the same space as InvalidateRect.
+        unsafe { target.SetDpi(96.0, 96.0) };
+        let scale = dpi.max(96) as f32 / 96.0;
+        let body_px = LIST_FONT_BODY as f32 * scale;
+        let meta_px = LIST_FONT_META as f32 * scale;
         let bg = solid(&target, colors.bg)?;
         let header = solid(&target, colors.header)?;
         let text = solid(&target, colors.text)?;
         let sub = solid(&target, colors.sub)?;
         let line = solid(&target, colors.line)?;
         let hover = solid(&target, colors.hover)?;
-        let focus = solid(&target, colors.focus)?;
+        let sel_focus = solid(&target, colors.sel_focus)?;
+        let sel_idle = solid(&target, colors.sel_idle)?;
+        let bar_idle = solid(&target, colors.bar_idle)?;
         let accent = solid(&target, colors.accent)?;
         let icon_px = crate::ui::px(dpi, 16).max(1) as u32;
         let folder = stock_bitmap(&target, SIID_FOLDER, icon_px);
         let file = stock_bitmap(&target, SIID_DOCNOASSOC, icon_px);
         Ok(Self {
             target,
-            body: text_format(400, false, dip)?,
-            head: text_format(600, false, dip)?,
-            size_body: text_format(400, true, dip)?,
-            size_head: text_format(600, true, dip)?,
+            body: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, body_px)?,
+            meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, meta_px)?,
+            head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, false, body_px)?,
+            size_meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, true, meta_px)?,
+            size_head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, true, body_px)?,
             bg,
             header,
             text,
             sub,
             line,
             hover,
-            focus,
+            sel_focus,
+            sel_idle,
+            bar_idle,
             accent,
             folder,
             file,
@@ -181,7 +197,9 @@ impl Renderer {
         self.sub = solid(&self.target, colors.sub)?;
         self.line = solid(&self.target, colors.line)?;
         self.hover = solid(&self.target, colors.hover)?;
-        self.focus = solid(&self.target, colors.focus)?;
+        self.sel_focus = solid(&self.target, colors.sel_focus)?;
+        self.sel_idle = solid(&self.target, colors.sel_idle)?;
+        self.bar_idle = solid(&self.target, colors.bar_idle)?;
         self.accent = solid(&self.target, colors.accent)?;
         self.dark_bg = colors.bg;
         Ok(())
@@ -208,16 +226,36 @@ impl Renderer {
         true
     }
 
-    pub(crate) fn paint(&mut self, frame: &Frame) -> bool {
+    /// `full` clears the client. Otherwise each clip is filled and drawn on its own,
+    /// so a hole between two dirty rows stays as it was.
+    pub(crate) fn paint(&mut self, frame: &Frame, clips: &[PxRect], header: bool, full: bool) -> bool {
         unsafe { self.target.BeginDraw() };
-        unsafe { self.target.Clear(Some(&color(frame.colors.bg))) };
-        self.header_bar(frame);
-        if frame.rows.is_empty() {
-            if let Some(text) = &frame.empty {
-                self.centered(text, frame);
+        if full {
+            unsafe { self.target.Clear(Some(&color(frame.colors.bg))) };
+            if header {
+                self.header_bar(frame);
+            }
+            if frame.rows.is_empty() {
+                if let Some(text) = &frame.empty {
+                    self.centered(text, frame);
+                }
+            } else {
+                self.rows(frame);
             }
         } else {
-            self.rows(frame);
+            for rect in clips {
+                if rect.right <= rect.left || rect.bottom <= rect.top {
+                    continue;
+                }
+                let bounds = d2rect(rect.left as f32, rect.top as f32, rect.right as f32, rect.bottom as f32);
+                unsafe { self.target.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED) };
+                fill(&self.target, &bounds, &self.bg);
+                if header {
+                    self.header_bar(frame);
+                }
+                self.rows(frame);
+                unsafe { self.target.PopAxisAlignedClip() };
+            }
         }
         match unsafe { self.target.EndDraw(None, None) } {
             Err(err) if err.code() == D2DERR_RECREATE_TARGET => false,
@@ -225,8 +263,35 @@ impl Renderer {
         }
     }
 
+    fn row_back(&self, frame: &Frame, look: RowLook, top: i32, bottom: i32) {
+        let (fill, bar) = match look {
+            RowLook::Normal => return,
+            RowLook::Hover => (&self.hover, None),
+            RowLook::SelectedFocus => (&self.sel_focus, Some(&self.accent)),
+            RowLook::SelectedIdle => (&self.sel_idle, Some(&self.bar_idle)),
+        };
+        let right = frame.client_w.max(1) as f32;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: d2rect(0.0, top as f32 + 1.0, right, bottom as f32 - 1.0),
+            radiusX: frame.radius as f32,
+            radiusY: frame.radius as f32,
+        };
+        if rr.rect.bottom <= rr.rect.top || rr.rect.right <= rr.rect.left {
+            return;
+        }
+        unsafe { self.target.FillRoundedRectangle(&rr, fill) };
+        if let Some(bar_brush) = bar {
+            let clip = d2rect(0.0, top as f32, frame.bar.max(1) as f32, bottom as f32);
+            unsafe {
+                self.target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                self.target.FillRoundedRectangle(&rr, bar_brush);
+                self.target.PopAxisAlignedClip();
+            }
+        }
+    }
+
     fn header_bar(&self, frame: &Frame) {
-        let width = (frame.widths.iter().sum::<i32>() as f32).max(1.0);
+        let width = content_width(&frame.widths).max(frame.client_w.saturating_add(frame.scroll_x)).max(1) as f32;
         let header = d2rect(-frame.scroll_x as f32, 0.0, -frame.scroll_x as f32 + width, frame.header_h as f32);
         fill(&self.target, &header, &self.header);
         let y1 = frame.header_h as f32 - 1.0;
@@ -243,33 +308,14 @@ impl Renderer {
                 let arect = d2rect((right - frame.pad_x - frame.icon) as f32, 0.0, (right - 2) as f32, frame.header_h as f32);
                 draw_str(&self.target, arrow, &self.head, &arect, &self.accent);
             }
-            if i + 1 < COLUMNS.len() {
-                let x = right as f32;
-                line(&self.target, x, 4.0, x, frame.header_h as f32 - 4.0, &self.line);
-            }
         }
     }
 
     fn rows(&self, frame: &Frame) {
-        let width = content_width(&frame.widths).max(frame.scroll_x + 1) as f32;
-        for (n, row) in frame.rows.iter().enumerate() {
-            let top = frame.header_h + (n as i32) * frame.row_h;
+        for row in &frame.rows {
+            let top = frame.header_h + (row.slot as i32 - frame.view_top as i32) * frame.row_h;
             let bottom = top + frame.row_h;
-            if row.hover || row.focus {
-                let inset = 2.0f32;
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: d2rect(inset, top as f32 + 1.0, width.max(inset + 4.0) - frame.scroll_x as f32, bottom as f32 - 1.0),
-                    radiusX: frame.radius as f32,
-                    radiusY: frame.radius as f32,
-                };
-                let brush = if row.hover { &self.hover } else { &self.focus };
-                unsafe { self.target.FillRoundedRectangle(&rr, brush) };
-                if row.focus {
-                    unsafe { self.target.DrawRoundedRectangle(&rr, &self.accent, 1.0, None::<&ID2D1StrokeStyle>) };
-                }
-            }
-            let index = frame.row0 + n;
-            let _ = index;
+            self.row_back(frame, row.look, top, bottom);
             self.cell(frame, row, top, Column::Name, &row.name, row.dir);
             self.cell_str(frame, row, top, Column::DateModified, &row.date);
             self.cell_str(frame, row, top, Column::Type, &row.kind);
@@ -288,7 +334,7 @@ impl Renderer {
                 let dest = d2rect(text_left as f32, y, (text_left + frame.icon) as f32, y + frame.icon as f32);
                 unsafe { let _ = self.target.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
             }
-            text_left += frame.icon + frame.pad_x / 2;
+            text_left += frame.icon + frame.icon_gap;
         }
         let right = left + frame.widths[i] - frame.pad_x;
         let rect = d2rect(text_left as f32, top as f32, right as f32, (top + frame.row_h) as f32);
@@ -300,10 +346,8 @@ impl Renderer {
         let left = col_left(&frame.widths, i) - frame.scroll_x + frame.pad_x;
         let right = col_left(&frame.widths, i) - frame.scroll_x + frame.widths[i] - frame.pad_x;
         let rect = d2rect(left as f32, top as f32, right as f32, (top + frame.row_h) as f32);
-        let format = if column == Column::Size { &self.size_body } else { &self.body };
-        let brush = if column == Column::Name { &self.text } else { &self.sub };
-        let brush = if column == Column::DateModified || column == Column::Type || column == Column::Size { &self.text } else { brush };
-        draw_str(&self.target, text, format, &rect, brush);
+        let format = if column == Column::Size { &self.size_meta } else { &self.meta };
+        draw_str(&self.target, text, format, &rect, &self.sub);
     }
 
     fn centered(&self, text: &str, frame: &Frame) {

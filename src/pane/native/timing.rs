@@ -37,14 +37,29 @@ pub(crate) fn now() -> u64 {
     ticks as u64
 }
 
-fn elapsed_ms(start: u64, now: u64) -> u64 {
+fn freq() -> u64 {
     static FREQ: OnceLock<u64> = OnceLock::new();
-    let freq = *FREQ.get_or_init(|| {
+    *FREQ.get_or_init(|| {
         let mut freq = 0i64;
         unsafe { QueryPerformanceFrequency(&mut freq).ok() };
         (freq as u64).max(1)
-    });
-    now.saturating_sub(start).saturating_mul(1000) / freq
+    })
+}
+
+fn elapsed_ms(start: u64, now: u64) -> u64 {
+    now.saturating_sub(start).saturating_mul(1000) / freq()
+}
+
+pub(crate) fn elapsed_us(start: u64, now: u64) -> u64 {
+    now.saturating_sub(start).saturating_mul(1_000_000) / freq()
+}
+
+/// `paint <reason> <rows drawn> <µs>`. No-op when the timing file is unset.
+pub(crate) fn write_paint(reason: &str, rows: usize, micros: u64) {
+    let Some(path) = path() else { return };
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "paint {reason} {rows} {micros}");
+    }
 }
 
 pub(crate) fn write_line(start: u64, label: &str) {
@@ -64,5 +79,6 @@ mod tests {
         let t = now();
         assert!(t > 0);
         assert_eq!(elapsed_ms(t, t), 0);
+        assert_eq!(elapsed_us(t, t), 0);
     }
 }

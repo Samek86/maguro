@@ -139,6 +139,48 @@ pub(crate) const ICON_PRESSED_DARK: f32 = 0.18;
 pub(crate) const MIST_LIGHT: f32 = 0.16;
 pub(crate) const MIST_DARK: f32 = 0.22;
 
+/// Native details list. Other windows keep the constants above.
+/// Corner radius, DIP. Selection, hover, the header hover, the list panel, and inputs.
+pub(crate) const LIST_RADIUS_DIP: i32 = 5;
+/// One file row, DIP.
+pub(crate) const LIST_ROW_DIP: i32 = 28;
+/// Horizontal padding inside a row or header cell, DIP.
+pub(crate) const LIST_PAD_X_DIP: i32 = 12;
+/// Gap between the stock icon and the file name, DIP.
+pub(crate) const LIST_ICON_GAP_DIP: i32 = 8;
+/// How far a row invalidation grows past the row, DIP. Covers the rounded edge.
+pub(crate) const LIST_INFLATE_DIP: i32 = 2;
+/// Body em size, DIP. The native list does not add [`FONT_BUMP`] on top of this.
+pub(crate) const LIST_FONT_BODY: i32 = 13;
+/// Date, type, and size em size, DIP.
+pub(crate) const LIST_FONT_META: i32 = 12;
+/// Accent bar on the left of a selected row, DIP.
+pub(crate) const LIST_SEL_BAR_DIP: i32 = 3;
+/// List surface, light `#FFFFFF`. The window behind it stays [`BG_LIGHT`].
+pub(crate) const LIST_BG_LIGHT: u32 = 0xFFFFFF;
+/// List surface, dark `#202020`.
+pub(crate) const LIST_BG_DARK: u32 = 0x202020;
+/// Row hover, light `#F3F1EC`.
+pub(crate) const LIST_HOVER_LIGHT: u32 = 0xF3F1EC;
+/// Row hover, dark `#32363C`.
+pub(crate) const LIST_HOVER_DARK: u32 = 0x32363C;
+/// Focused selection fill, light `#D8EFF8`.
+pub(crate) const LIST_SEL_FOCUS_LIGHT: u32 = 0xD8EFF8;
+/// Focused selection fill, dark `#19475A`.
+pub(crate) const LIST_SEL_FOCUS_DARK: u32 = 0x19475A;
+/// Unfocused selection fill, light `#E8E6E1`.
+pub(crate) const LIST_SEL_IDLE_LIGHT: u32 = 0xE8E6E1;
+/// Unfocused selection fill, dark `#3F4349`.
+pub(crate) const LIST_SEL_IDLE_DARK: u32 = 0x3F4349;
+/// Unfocused selection bar, light `#7C776F`.
+pub(crate) const LIST_BAR_IDLE_LIGHT: u32 = 0x7C776F;
+/// Unfocused selection bar, dark `#9AA0A8`.
+pub(crate) const LIST_BAR_IDLE_DARK: u32 = 0x9AA0A8;
+/// Strong hairline, light `#C9C4BA`. The active pane frame uses this.
+pub(crate) const LIST_LINE_STRONG_LIGHT: u32 = 0xC9C4BA;
+/// Strong hairline, dark `#4A4E55`.
+pub(crate) const LIST_LINE_STRONG_DARK: u32 = 0x4A4E55;
+
 /// Dark Explorer list background. The folder pane's DirectUIHWND paints this.
 pub(crate) const DARK_LIST_BG: u32 = 0x202020;
 /// Accent mixed into [`DARK_LIST_BG`] for the focused selection fill.
@@ -324,6 +366,36 @@ mod tests {
         assert_eq!(DARK_TOKENS.sel_mist(), crate::blend(CARD_DARK, ACCENT, 0.22));
         assert_eq!(px(96, BTN_H_TOOL), 24);
         assert_eq!(px(144, RADIUS), 3);
+    }
+
+    #[test]
+    fn native_list_tokens_match_the_approved_sheet() {
+        assert_eq!(LIST_RADIUS_DIP, 5);
+        assert_eq!(LIST_ROW_DIP, 28);
+        assert_eq!(LIST_PAD_X_DIP, 12);
+        assert_eq!(LIST_ICON_GAP_DIP, 8);
+        assert_eq!(LIST_INFLATE_DIP, 2);
+        assert_eq!(LIST_FONT_BODY, 13);
+        assert_eq!(LIST_FONT_META, 12);
+        assert_eq!(LIST_SEL_BAR_DIP, 3);
+        assert_eq!(LIST_BG_LIGHT, 0xFFFFFF);
+        assert_eq!(LIST_BG_DARK, 0x202020);
+        assert_eq!(LIST_HOVER_LIGHT, 0xF3F1EC);
+        assert_eq!(LIST_HOVER_DARK, 0x32363C);
+        assert_eq!(LIST_SEL_FOCUS_LIGHT, 0xD8EFF8);
+        assert_eq!(LIST_SEL_FOCUS_DARK, 0x19475A);
+        assert_eq!(LIST_SEL_IDLE_LIGHT, 0xE8E6E1);
+        assert_eq!(LIST_SEL_IDLE_DARK, 0x3F4349);
+        assert_eq!(LIST_BAR_IDLE_LIGHT, 0x7C776F);
+        assert_eq!(LIST_BAR_IDLE_DARK, 0x9AA0A8);
+        assert_eq!(LIST_LINE_STRONG_LIGHT, 0xC9C4BA);
+        assert_eq!(LIST_LINE_STRONG_DARK, 0x4A4E55);
+        assert_eq!(ACCENT, 0x0A9BD6);
+        assert_eq!(ACCENT_HOVER_LIGHT, 0x0890C7);
+        assert_eq!(ACCENT_HOVER_DARK, 0x22A9E0);
+        assert_eq!(ACCENT_PRESSED, 0x0786BC);
+        // Other windows still use the 2 DIP radius.
+        assert_eq!(RADIUS, 2);
     }
 
     #[test]
