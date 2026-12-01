@@ -1175,6 +1175,7 @@ pub(crate) unsafe fn reset_prefs() {
         a.s.folder_sizes = fresh.folder_sizes;
         a.s.folder_sizes_network = fresh.folder_sizes_network;
         a.s.show_mark_stars = fresh.show_mark_stars;
+        a.s.native_list = fresh.native_list;
         a.s.peek_image = None;
         a.s.peek_doc = None;
         a.s.accent = fresh.accent;

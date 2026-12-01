@@ -1655,6 +1655,8 @@ fn flip(id: u8) {
             crate::shell::openlog::set_enabled(on);
             crate::publish_shared();
         }
+        // Saved only. The file list does not read this until a later phase.
+        TG_NATIVE => app(|a| a.s.native_list ^= true),
         TG_FOLDER => {
             unsafe { toggle_default_folder_app(hwnd()) };
             return;

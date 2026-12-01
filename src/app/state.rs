@@ -722,6 +722,7 @@ fn copy_shared(dst: &mut Session, src: &Session) {
     dst.ctx_builtin_off = src.ctx_builtin_off.clone();
     dst.ctx_maguro_off = src.ctx_maguro_off.clone();
     dst.ctx_timing = src.ctx_timing;
+    dst.native_list = src.native_list;
     dst.blocked_shell_extensions = src.blocked_shell_extensions.clone();
     dst.file_basket = src.file_basket.clone();
     dst.excel_tidy_a1 = src.excel_tidy_a1;
