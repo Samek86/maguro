@@ -78,6 +78,7 @@ const TG_CTX_LOG: u8 = 30;
 const TG_VTABS: u8 = 31;
 const TG_MARKS: u8 = 32;
 const TG_ARCHIVES: u8 = 33;
+const TG_NATIVE: u8 = 34;
 
 const CB_SETMINVISIBLE: u32 = 0x1701;
 const EM_SETCUEBANNER: u32 = 0x1501;
@@ -278,7 +279,14 @@ const ADV: &[Spec] = &[
     Spec { title: crate::Key::SettingsFile, desc: crate::Key::PortableTxtNextExeKeepsThisFile, live: true, ctl: Ctl::Adv },
     Spec { title: crate::Key::ResetAllSettings, desc: crate::Key::PreferencesReturnTheirDefaultsLayoutFolde, live: true, ctl: Ctl::AdvReset },
     Spec { title: crate::Key::CtxTiming, desc: crate::Key::CtxTimingHint, live: true, ctl: Ctl::Toggle(TG_CTX_LOG) },
+    Spec { title: crate::Key::NativeList, desc: crate::Key::NativeListHint, live: true, ctl: Ctl::Toggle(TG_NATIVE) },
 ];
+
+/// Experimental Maguro-drawn file list. Off until a later phase reads it.
+/// The Advanced toggle saves this flag. Turning it on changes nothing yet.
+pub(crate) fn native_list() -> bool {
+    app(|a| a.s.native_list)
+}
 
 const KEY_NOTE: crate::Key = crate::Key::DoubleClickRowOrPressChangeThen;
 const RESTORE_FAV: crate::Key = crate::Key::RestoreDefaultFolders;
@@ -1462,6 +1470,7 @@ fn toggle_on(id: u8) -> bool {
         TG_DIALOG => app(|a| a.s.dialog_jump),
         TG_CLIP => app(|a| a.s.clip_hotkey),
         TG_CTX_LOG => app(|a| a.s.ctx_timing),
+        TG_NATIVE => native_list(),
         TG_FOLDER => crate::folderapp::shown_on(),
         _ => false,
     }
@@ -2000,7 +2009,7 @@ mod tests {
                 _ => None,
             }).collect::<Vec<_>>()
         };
-        let expect = [Ctl::Toggle(TG_UPDATE), Ctl::Adv, Ctl::AdvReset, Ctl::Toggle(TG_CTX_LOG)];
+        let expect = [Ctl::Toggle(TG_UPDATE), Ctl::Adv, Ctl::AdvReset, Ctl::Toggle(TG_CTX_LOG), Ctl::Toggle(TG_NATIVE)];
         assert!(cards(&geo(client(), &shot(7, ""))) == expect);
 
         let check = |q: &str| {
@@ -2036,6 +2045,83 @@ mod tests {
         );
         check("右クリックの時間を記録");
         check(tx(crate::Key::CtxTimingHint));
+    }
+
+    #[test]
+    fn native_list_toggle_is_the_last_advanced_card() {
+        let _lock = ui_lock();
+        let _keep = lang(0);
+        let prev = app(|a| a.s.native_list);
+        app(|a| a.s.native_list = false);
+        assert!(!native_list());
+        app(|a| a.s.native_list = true);
+        assert!(native_list());
+        app(|a| a.s.native_list = prev);
+
+        assert_eq!(ADV.len(), 5);
+        assert_eq!(ADV[4].title, crate::Key::NativeList);
+        assert_eq!(ADV[4].desc, crate::Key::NativeListHint);
+        assert!(ADV[4].live);
+        assert!(ADV[4].ctl == Ctl::Toggle(TG_NATIVE));
+
+        let cards = |g: &Geo| {
+            g.items.iter().filter_map(|it| match it {
+                Item::Card(c) => Some(c.spec.ctl),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let expect = [Ctl::Toggle(TG_UPDATE), Ctl::Adv, Ctl::AdvReset, Ctl::Toggle(TG_CTX_LOG), Ctl::Toggle(TG_NATIVE)];
+        let g = geo(client(), &shot(7, ""));
+        assert!(cards(&g) == expect);
+        let update = card_of(&g, Ctl::Toggle(TG_UPDATE));
+        let ctx = card_of(&g, Ctl::Toggle(TG_CTX_LOG));
+        let native = card_of(&g, Ctl::Toggle(TG_NATIVE));
+        assert_eq!(native.rect.left, ctx.rect.left);
+        assert_eq!(native.rect.right, ctx.rect.right);
+        assert_eq!(native.rect.left, update.rect.left);
+        assert_eq!(native.ctl.left, ctx.ctl.left);
+        assert_eq!(native.ctl.right, update.ctl.right);
+        assert_eq!(native.ctl.bottom - native.ctl.top, ctx.ctl.bottom - ctx.ctl.top);
+        assert_eq!(native.ctl.right - native.ctl.left, 40);
+        assert_eq!(native.rect.bottom - native.rect.top, ctx.rect.bottom - ctx.rect.top);
+        assert_eq!(native.rect.top - ctx.rect.bottom, 4);
+        let card_cy = (native.rect.top + native.rect.bottom) / 2;
+        let knob_cy = (native.ctl.top + native.ctl.bottom) / 2;
+        assert_eq!(knob_cy, card_cy);
+
+        let check = |q: &str| {
+            assert!(page_match(q, 7), "{q}");
+            assert!((0..PAGE_N).filter(|&p| p != 7).all(|p| !page_match(q, p)), "{q}");
+            assert_eq!(commit_search(0, 0, q), (0, 7), "{q}");
+            let shown = cards(&geo(client(), &shot(7, q)));
+            assert!(shown.len() == 1 && shown[0] == Ctl::Toggle(TG_NATIVE), "{q}");
+        };
+
+        assert_eq!(tx(crate::Key::NativeList), "New file list (experimental)");
+        assert_eq!(
+            tx(crate::Key::NativeListHint),
+            "A faster file list drawn by Maguro. It is still being built, so turning it on changes nothing yet."
+        );
+        check("New file list (experimental)");
+        check(tx(crate::Key::NativeListHint));
+
+        crate::UI.store(1, Ordering::Relaxed);
+        assert_eq!(tx(crate::Key::NativeList), "새 파일 목록 (시험)");
+        assert_eq!(
+            tx(crate::Key::NativeListHint),
+            "Maguro가 직접 그리는 빠른 파일 목록이에요. 아직 만드는 중이라 지금은 켜도 바뀌는 것이 없어요."
+        );
+        check("새 파일 목록 (시험)");
+        check(tx(crate::Key::NativeListHint));
+
+        crate::UI.store(2, Ordering::Relaxed);
+        assert_eq!(tx(crate::Key::NativeList), "新しいファイル一覧 (試験)");
+        assert_eq!(
+            tx(crate::Key::NativeListHint),
+            "Maguro が自分で描く高速なファイル一覧です。開発中のため、今はオンにしても何も変わりません。"
+        );
+        check("新しいファイル一覧 (試験)");
+        check(tx(crate::Key::NativeListHint));
     }
 
     struct View(bool);

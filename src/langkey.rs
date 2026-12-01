@@ -1026,12 +1026,14 @@ pub(crate) enum Key {
     DiskUnreadFolders,
     DiskUnmeasured,
     DiskUnmeasuredHint,
+    NativeList,
+    NativeListHint,
 }
 
 
-pub(crate) const KEY_COUNT: usize = 1019;
+pub(crate) const KEY_COUNT: usize = 1021;
 
-const _: () = assert!((Key::DiskUnmeasuredHint as usize) + 1 == KEY_COUNT);
+const _: () = assert!((Key::NativeListHint as usize) + 1 == KEY_COUNT);
 
 pub(crate) const EN: [&str; KEY_COUNT] = [
     "About",
@@ -2053,6 +2055,8 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "{count} folders could not be read",
     "About {size} of used space was not measured",
     "Protected system folders, the page file, and similar items may not be included.",
+    "New file list (experimental)",
+    "A faster file list drawn by Maguro. It is still being built, so turning it on changes nothing yet.",
 ];
 
 pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
@@ -3075,4 +3079,6 @@ pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
     "disk_unread_folders",
     "disk_unmeasured",
     "disk_unmeasured_hint",
+    "native_list",
+    "native_list_hint",
 ];
