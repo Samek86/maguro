@@ -374,6 +374,37 @@ impl Listing {
     }
 }
 
+#[cfg(test)]
+impl Listing {
+    /// First `count` items. Enumeration snapshots are prefixes of the final list.
+    pub(crate) fn prefix(&self, count: usize) -> Self {
+        let count = count.min(self.items.len());
+        let name_end = if count == 0 {
+            0
+        } else {
+            let item = &self.items[count - 1];
+            item.name_off as usize + item.name_len as usize
+        };
+        Self { names: self.names[..name_end].to_vec(), items: self.items[..count].to_vec() }
+    }
+
+    /// One row that never touches disk. `is_dir` sets the directory attribute and clears `size`.
+    pub(crate) fn push_synthetic(&mut self, name: &str, written: u64, size: u64, is_dir: bool) {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let (name_off, name_len) = self.push_units(&units).expect("synthetic name");
+        self.items.push(Item {
+            written,
+            created: written,
+            size: if is_dir { 0 } else { size },
+            attrs: if is_dir { FILE_ATTRIBUTE_DIRECTORY.0 } else { 0 },
+            name_off,
+            name_len,
+            kind: if is_dir { Kind::Dir } else { Kind::File },
+            is_dir: u8::from(is_dir),
+        });
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NameClass {
     Keep,
