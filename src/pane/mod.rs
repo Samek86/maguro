@@ -1,5 +1,6 @@
 mod docparse;
 pub(crate) mod filelist;
+pub(crate) mod native;
 mod formats;
 pub(crate) mod recent;
 mod imgjob;
