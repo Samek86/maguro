@@ -1028,12 +1028,14 @@ pub(crate) enum Key {
     DiskUnmeasuredHint,
     NativeList,
     NativeListHint,
+    FolderEmpty,
+    ListColType,
 }
 
 
-pub(crate) const KEY_COUNT: usize = 1021;
+pub(crate) const KEY_COUNT: usize = 1023;
 
-const _: () = assert!((Key::NativeListHint as usize) + 1 == KEY_COUNT);
+const _: () = assert!((Key::ListColType as usize) + 1 == KEY_COUNT);
 
 pub(crate) const EN: [&str; KEY_COUNT] = [
     "About",
@@ -2056,7 +2058,9 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "About {size} of used space was not measured",
     "Protected system folders, the page file, and similar items may not be included.",
     "New file list (experimental)",
-    "A faster file list drawn by Maguro. It is still being built, so turning it on changes nothing yet.",
+    "A faster file list drawn by Maguro for ordinary folders. Special folders still use the Explorer list.",
+    "This folder is empty.",
+    "Type",
 ];
 
 pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
@@ -3081,4 +3085,6 @@ pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
     "disk_unmeasured_hint",
     "native_list",
     "native_list_hint",
+    "folder_empty",
+    "list_col_type",
 ];

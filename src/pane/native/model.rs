@@ -148,21 +148,29 @@ impl NameKeys {
 }
 
 /// One sort key per distinct type name, and one type index per item.
+/// `labels` is the friendly name for each type id, filled on the worker.
 #[derive(Clone, Debug)]
 pub(crate) struct TypeKeys {
     bytes: Vec<u8>,
     offs: Vec<u32>,
     item: Vec<u32>,
+    labels: Vec<String>,
     by_ext: HashMap<String, u32>,
 }
 
 impl TypeKeys {
     fn empty() -> Self {
-        Self { bytes: Vec::new(), offs: vec![0], item: Vec::new(), by_ext: HashMap::new() }
+        Self { bytes: Vec::new(), offs: vec![0], item: Vec::new(), labels: Vec::new(), by_ext: HashMap::new() }
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.item.len()
+    }
+
+    /// Friendly type name for item `index`. Empty when this snapshot has no type row yet.
+    pub(crate) fn label(&self, index: usize) -> &str {
+        let Some(&id) = self.item.get(index) else { return "" };
+        self.labels.get(id as usize).map(String::as_str).unwrap_or("")
     }
 
     fn span(&self, id: u32) -> &[u8] {
@@ -232,6 +240,19 @@ impl ListModel {
         &self.listing
     }
 
+    pub(crate) fn spec(&self) -> SortSpec {
+        self.sort
+    }
+
+    pub(crate) fn filter_spec(&self) -> &str {
+        &self.filter
+    }
+
+    /// Friendly type name. Built on the worker with the sort keys. Empty if the item is missing.
+    pub(crate) fn type_label(&self, index: usize) -> &str {
+        self.types.as_ref().map(|types| types.label(index)).unwrap_or("")
+    }
+
     /// New column or direction. Name keys are kept. The filter is applied again.
     pub(crate) fn resort(&mut self, sort: SortSpec) {
         self.sort = sort;
@@ -256,12 +277,11 @@ impl ListModel {
     }
 
     fn rebuild(&mut self) {
-        if self.sort.column == Column::Type {
-            let ready = self.types.as_ref().is_some_and(|types| types.len() == self.listing.len());
-            if !ready {
-                let old = self.types.take();
-                self.types = Some(type_keys(&self.listing, old));
-            }
+        // The type column is drawn for every sort, so the labels exist before the UI paints.
+        let ready = self.types.as_ref().is_some_and(|types| types.len() == self.listing.len());
+        if !ready {
+            let old = self.types.take();
+            self.types = Some(type_keys(&self.listing, old));
         }
         self.sorted = sort(&self.listing, &self.keys, self.types.as_ref(), self.sort);
         self.view = filter(&self.listing, &self.sorted, &self.filter);
@@ -764,6 +784,7 @@ fn intern_type(types: &mut TypeKeys, key: &str) -> u32 {
             types.bytes.push(0);
         }
     }
+    types.labels.push(label);
     let end = u32::try_from(types.bytes.len()).unwrap_or(before as u32);
     if end as usize != types.bytes.len() {
         types.bytes.truncate(before);

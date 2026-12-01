@@ -78,7 +78,7 @@ pub(crate) unsafe fn create_pane(i: usize) -> Result<Pane> {
     // Born under the theme that is current now, so a later switch is the only reason to rebuild.
     let themed = THEME_EPOCH.load(Ordering::Relaxed);
     let list = FileList::shell(eb);
-    Ok(Pane { hwnd: h, list, cookie, disp: String::new(), pending, settle: None, view_writes: 0, user_width: false, view_watch: None, recover: None, icon: -1, ticket: 0, net: None, slot, themed, theme_keep: None, theme_scroll: None, nav_busy: false, nav_pending: None, tab_left: None, spin: None, list_hwnd: HWND::default() })
+    Ok(Pane { hwnd: h, list, cookie, disp: String::new(), pending, settle: None, view_writes: 0, user_width: false, view_watch: None, recover: None, icon: -1, ticket: 0, net: None, slot, themed, theme_keep: None, theme_scroll: None, nav_busy: false, nav_pending: None, tab_left: None, spin: None, list_hwnd: HWND::default(), native_hwnd: HWND::default() })
 }
 
 const EM_GETMARGINS: u32 = 0xD4;
@@ -263,7 +263,9 @@ pub(crate) unsafe fn move_all(moves: &[(HWND, RECT)], eb: Option<(&IExplorerBrow
 }
 
 pub(crate) unsafe fn layout_pane(h: HWND) {
-    let Some((eb, dpi)) = app(|a| a.panes.iter().flatten().find(|p| p.hwnd == h).map(|p| (p.list.browser().clone(), a.dpi))) else {
+    let Some((eb, dpi, native)) = app(|a| {
+        a.panes.iter().flatten().find(|p| p.hwnd == h).map(|p| (p.list.browser().clone(), a.dpi, p.list.is_native().then_some(p.native_hwnd).filter(|n| !n.0.is_null())))
+    }) else {
         return;
     };
     let mut rc = RECT::default();
@@ -285,7 +287,27 @@ pub(crate) unsafe fn layout_pane(h: HWND) {
     moves.push(in_pill(ctl(ID_FILTER), pg.filt, s(24), s(6)));
     moves.push((ctl(ID_FAV), pg.fav));
     place_find(h);
-    move_all(&moves, Some((&eb, pg.view)));
+    if let Some(list) = native {
+        moves.push((list, pg.view));
+        move_all(&moves, Some((&eb, RECT::default())));
+        if let Ok(sv) = eb.GetCurrentView::<IShellView>() {
+            if let Ok(hw) = sv.GetWindow() {
+                let _ = ShowWindow(hw, SW_HIDE);
+            }
+        }
+        let _ = ShowWindow(list, SW_SHOWNA);
+    } else {
+        move_all(&moves, Some((&eb, pg.view)));
+        if let Ok(sv) = eb.GetCurrentView::<IShellView>() {
+            if let Ok(hw) = sv.GetWindow() {
+                let _ = ShowWindow(hw, SW_SHOWNA);
+            }
+        }
+        let hidden = app(|a| a.panes.iter().flatten().find(|p| p.hwnd == h).map(|p| p.native_hwnd).unwrap_or_default());
+        if !hidden.0.is_null() {
+            let _ = ShowWindow(hidden, SW_HIDE);
+        }
+    }
     // A zero rect is not enough: a button window still takes the click. Hide it.
     // SW_SHOWNA so a resize does not move focus onto a button that is coming back.
     let show = |id: i32, r: RECT| unsafe {
@@ -1562,6 +1584,7 @@ pub(crate) unsafe fn apply_theme_desk() {
     for p in panes {
         paint_list_theme(p);
     }
+    super::native::restyle_all();
     let fresh = app(|a| {
         let epoch = THEME_EPOCH.load(Ordering::Relaxed);
         let fresh = a.theme_seen != epoch;
@@ -2837,6 +2860,7 @@ pub(crate) unsafe fn toggle_hidden() {
             _ = sv.Refresh();
         }
     }
+    super::native::on_hidden_changed();
     settings::redraw();
     // Menu, shortcut, and the toolbar button all land here. Repaint the toggle.
     crate::toolbar::invalidate_commands();

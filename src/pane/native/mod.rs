@@ -1,10 +1,20 @@
 //! Drawn file list for ordinary folders.
 //!
-//! The pane still shows the Explorer list. This module only reads a directory
-//! on a background thread so a later change can paint the rows itself.
+//! When `native_list` is on, a plain drive or UNC folder is painted here.
+//! Special folders stay on the Explorer list. The UI thread does not read the
+//! directory: [`enumerate`] posts snapshots and [`model`] sorts them.
 
 pub(crate) mod enumerate;
-#[allow(dead_code)] // sort and filter have no UI caller yet
+pub(crate) mod format;
+pub(crate) mod kind;
+pub(crate) mod layout;
 pub(crate) mod model;
+mod paint;
+mod route;
+mod timing;
+mod win;
 
 pub(crate) use enumerate::mark_ui_thread;
+pub(crate) use win::{
+    captures, go_back, go_forward, go_parent, list_proc, note_shell_arrival, on_hidden_changed, on_key, open_folder, reload, restyle_all, row_count, set_filter, showing, take_pending_top, wants_native,
+};

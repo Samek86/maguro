@@ -47,7 +47,9 @@ param(
     [int]$Runs = 3,
     [int]$CpuWaitSec = 180,
     [string]$Out = '',
-    [string]$Shots = ''
+    [string]$Shots = '',
+    # When set, maguro.json turns on the drawn file list (`native_list`).
+    [switch]$NativeList
 )
 
 $ErrorActionPreference = 'Stop'
@@ -271,13 +273,14 @@ function Test-FolderShown([string]$Title, [string]$Edit, [string]$Leaf, [string]
     return $false
 }
 
-function Write-MaguroJson([string]$Path, [string]$Folder, [int]$X, [int]$Y, [int]$W, [int]$H) {
+function Write-MaguroJson([string]$Path, [string]$Folder, [int]$X, [int]$Y, [int]$W, [int]$H, [bool]$NativeList) {
     $fp = $Folder.Replace('\', '\\')
     $right = $X + $W
     $bottom = $Y + $H
     $json = @"
 {
   "version": 1,
+  "native_list": $(if ($NativeList) { 'true' } else { 'false' }),
   "window": { "left": $X, "top": $Y, "right": $right, "bottom": $bottom, "maximized": false },
   "side": 0,
   "layout": { "columns": [1], "active": 0 },
@@ -1339,7 +1342,7 @@ try {
 
     $writeJson = {
         param($folder)
-        Write-MaguroJson (Join-Path $portable 'maguro.json') $folder $winX $winY $script:WinW $script:WinH
+        Write-MaguroJson (Join-Path $portable 'maguro.json') $folder $winX $winY $script:WinW $script:WinH ([bool]$NativeList)
         foreach ($junk in @('folder-views.json')) {
             $junkPath = Join-Path $portable $junk
             if (Test-Path -LiteralPath $junkPath) { Remove-Item -LiteralPath $junkPath -Force }

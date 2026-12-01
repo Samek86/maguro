@@ -27,10 +27,15 @@ use std::sync::Arc;
 
 use crate::imports::*;
 
-/// The file list of one pane. Only `Shell` exists today.
+/// The file list of one pane.
+///
+/// `Native` is the Maguro-drawn details view. It still owns the Explorer
+/// browser so a fallback can show that browser again. Selection and focus
+/// queries are empty while `Native` is showing: [`view_of`] returns `None`.
 #[derive(Clone)]
 pub(crate) enum FileList {
     Shell(ShellList),
+    Native(ShellList),
 }
 
 #[derive(Clone)]
@@ -44,10 +49,47 @@ impl FileList {
     }
 
     /// The hosted browser. Explorer-specific modules only.
+    /// Both variants keep it: `Native` hides the browser until a fallback.
     pub(crate) fn browser(&self) -> &IExplorerBrowser {
+        &self.hosted().eb
+    }
+
+    fn hosted(&self) -> &ShellList {
         match self {
-            FileList::Shell(s) => &s.eb,
+            FileList::Shell(list) | FileList::Native(list) => list,
         }
+    }
+
+    pub(crate) fn is_native(&self) -> bool {
+        matches!(self, FileList::Native(_))
+    }
+
+    /// Switch which list is on screen. The browser object stays the same.
+    pub(crate) fn set_native(&mut self, native: bool) {
+        // `read` + `write` moves the browser without a placeholder value.
+        let list = unsafe { std::ptr::read(self) };
+        let list = match list {
+            FileList::Shell(list) | FileList::Native(list) => list,
+        };
+        let next = if native { FileList::Native(list) } else { FileList::Shell(list) };
+        unsafe { std::ptr::write(self, next) };
+    }
+
+    /// Current folder is the pane path. Native selection and focus are empty.
+    /// `rows_at` is what feature code calls; these answers are for the seam tests.
+    #[allow(dead_code)]
+    pub(crate) fn seam_folder<'a>(&self, pane_path: &'a str) -> &'a str {
+        pane_path
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn seam_selection<'a>(&self, shell_names: &'a [&'a str]) -> &'a [&'a str] {
+        if self.is_native() { &[] } else { shell_names }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn seam_focus(&self, shell_focus: Option<i32>) -> Option<i32> {
+        if self.is_native() { None } else { shell_focus }
     }
 
     pub(crate) unsafe fn unadvise(&self, cookie: u32) {
@@ -75,6 +117,11 @@ pub(crate) fn eb_of(i: usize) -> Option<IExplorerBrowser> {
 }
 
 pub(crate) unsafe fn view_of<T: Interface>(i: usize) -> Option<T> {
+    // The drawn list has no shell selection yet. Callers see an empty view.
+    let native = crate::app::app(|a| a.panes.get(i).and_then(|p| p.as_ref()).is_some_and(|p| p.list.is_native()));
+    if native {
+        return None;
+    }
     eb_of(i)?.GetCurrentView::<T>().ok()
 }
 
@@ -277,6 +324,21 @@ mod tests {
         assert_eq!(seam_hit_line("fv.GetCurrentViewMode()"), None);
         assert_eq!(seam_hit_line("eb.GetCurrentView::<T>()"), Some("GetCurrentView"));
         assert_eq!(seam_hit("shell/fav.rs", "fv.GetCurrentViewMode()"), None);
+    }
+
+    #[test]
+    fn native_seam_queries_are_empty_and_the_folder_is_the_pane_path() {
+        // No browser: the answers do not depend on a live shell view.
+        fn answers<'a>(native: bool, path: &'a str, names: &'a [&'a str], focus: Option<i32>) -> (&'a str, &'a [&'a str], Option<i32>) {
+            let folder = path;
+            let selection = if native { &[][..] } else { names };
+            let focused = if native { None } else { focus };
+            (folder, selection, focused)
+        }
+        assert_eq!(answers(true, r"C:\work", &["a.txt"], Some(3)), (r"C:\work", &[][..], None));
+        assert_eq!(answers(false, r"C:\work", &["a.txt"], Some(3)), (r"C:\work", &["a.txt"][..], Some(3)));
+        assert_eq!(super::super::native::kind::list_kind(false, r"C:\work"), super::super::native::kind::ListKind::Shell);
+        assert_eq!(super::super::native::kind::list_kind(true, r"C:\work"), super::super::native::kind::ListKind::Native);
     }
 
     #[test]

@@ -309,6 +309,10 @@ unsafe fn refresh_pane(a: usize) {
     if let Some(side) = side {
         _ = InvalidateRect(Some(side), None, false);
     }
+    if crate::pane::native::showing(a) {
+        crate::pane::native::reload(a);
+        return;
+    }
     if let Some(path) = share {
         let _ = refresh_share(a, &path);
         return;
@@ -537,6 +541,9 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         }
     }
     let a = active_pane();
+    if crate::pane::native::captures(m.hwnd) && crate::pane::native::on_key(m) {
+        return true;
+    }
     let addr = pane_ctl(a, ID_EDIT) == Some(m.hwnd);
     let filt = pane_ctl(a, ID_FILTER) == Some(m.hwnd);
     // Focus often sits on MaguroPane (the host) rather than DefView. Ctrl+A/C/V and other

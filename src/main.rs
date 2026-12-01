@@ -179,6 +179,14 @@ fn main() -> Result<()> {
             ..Default::default()
         });
         RegisterClassW(&WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(crate::pane::native::list_proc),
+            hInstance: hinst,
+            hCursor: arrow,
+            lpszClassName: w!("MaguroNativeList"),
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(bar_proc),
             hInstance: hinst,
             lpszClassName: w!("MaguroBar"),
