@@ -1336,7 +1336,7 @@ fn enable_input() -> EnableInput {
         (i, path)
     });
     let recent = crate::pane::recent::locked(pane);
-    let sel = unsafe { crate::view_of::<IFolderView2>(pane).and_then(|fv| fv.ItemCount(SVGIO_SELECTION).ok()).unwrap_or(0) as u32 };
+    let sel = unsafe { crate::pane::rows_at(pane).and_then(|fv| fv.count_selected().ok()).unwrap_or(0) as u32 };
     let clip = state().clip_pasteable;
     EnableInput { selection: sel, folder_can_receive: folder_can_receive(&path, recent), clipboard_pasteable: clip }
 }

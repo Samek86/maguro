@@ -1268,8 +1268,8 @@ unsafe fn apply_find_rename(pane: HWND, job: &FindRename, typed: &str) {
             let cur = app(|a| a.s.paths.get(i).cloned().unwrap_or_default());
             let folder = parent.to_string_lossy();
             if same_dir(&folder, &cur) {
-                if let Some(sv) = view_of::<IShellView>(i) {
-                    _ = sv.Refresh();
+                if let Some(sv) = crate::pane::shell_at(i) {
+                    _ = sv.refresh();
                 }
             }
         }

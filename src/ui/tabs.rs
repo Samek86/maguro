@@ -953,16 +953,16 @@ unsafe fn detach_live_panes(hide: bool) {
     for i in 0..MAXP {
         let got = app(|a| {
             a.panes[i].as_mut().map(|p| {
-                let eb = p.eb.clone();
+                let list = p.list.clone();
                 let cookie = std::mem::take(&mut p.cookie);
-                (eb, cookie, p.hwnd)
+                (list, cookie, p.hwnd)
             })
         });
-        if let Some((eb, cookie, hwnd)) = got {
+        if let Some((list, cookie, hwnd)) = got {
             if cookie != 0 {
-                _ = eb.Unadvise(cookie);
+                list.unadvise(cookie);
             }
-            _ = IUnknown_SetSite(&eb, None);
+            list.clear_site();
             _ = KillTimer(Some(hwnd), TIMER_SETTLE);
             _ = KillTimer(Some(hwnd), TIMER_FILTER);
             if hide {
@@ -974,15 +974,13 @@ unsafe fn detach_live_panes(hide: bool) {
 
 pub(crate) unsafe fn attach_live() {
     for i in 0..MAXP {
-        let eb = app(|a| a.panes[i].as_ref().map(|p| p.eb.clone()));
-        let Some(eb) = eb else { continue };
+        let list = app(|a| a.panes[i].as_ref().map(|p| p.list.clone()));
+        let Some(list) = list else { continue };
         let slot = app(|a| a.panes[i].as_ref().map(|p| p.slot.clone()));
         let Some(slot) = slot else { continue };
         slot.store(i, Ordering::SeqCst);
-        let site: IServiceProvider = Host(slot.clone()).into();
-        _ = IUnknown_SetSite(&eb, &site);
-        let ev: IExplorerBrowserEvents = Events(slot).into();
-        if let Ok(c) = eb.Advise(&ev) {
+        _ = list.site_host(&slot);
+        if let Ok(c) = list.advise_slot(slot) {
             app(|a| {
                 if let Some(p) = a.panes[i].as_mut() {
                     p.cookie = c;

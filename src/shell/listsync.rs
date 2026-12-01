@@ -1106,7 +1106,7 @@ fn views_for(folders: &[String]) -> Vec<View> {
             if panes_showing(std::slice::from_ref(&path), folders).is_empty() {
                 continue;
             }
-            out.push(View { eb: pane.eb.clone(), path, pane: pane.hwnd.0 as isize, slot: Some(i), sited: pane.cookie != 0 });
+            out.push(View { eb: pane.list.browser().clone(), path, pane: pane.hwnd.0 as isize, slot: Some(i), sited: pane.cookie != 0 });
         }
         let tab = a.s.tab;
         for (ti, set) in a.park.iter().enumerate() {
@@ -1120,7 +1120,7 @@ fn views_for(folders: &[String]) -> Vec<View> {
                 if panes_showing(std::slice::from_ref(&path), folders).is_empty() {
                     continue;
                 }
-                out.push(View { eb: pane.eb.clone(), path, pane: pane.hwnd.0 as isize, slot: None, sited: pane.cookie != 0 });
+                out.push(View { eb: pane.list.browser().clone(), path, pane: pane.hwnd.0 as isize, slot: None, sited: pane.cookie != 0 });
             }
         }
         out
@@ -1135,7 +1135,7 @@ fn find_view(pane: isize) -> Option<View> {
                 continue;
             }
             let path = a.s.paths.get(i).cloned().unwrap_or_default();
-            return Some(View { eb: p.eb.clone(), path, pane, slot: Some(i), sited: p.cookie != 0 });
+            return Some(View { eb: p.list.browser().clone(), path, pane, slot: Some(i), sited: p.cookie != 0 });
         }
         let tab = a.s.tab;
         for (ti, set) in a.park.iter().enumerate() {
@@ -1149,7 +1149,7 @@ fn find_view(pane: isize) -> Option<View> {
                     continue;
                 }
                 let path = paths.get(i).cloned().unwrap_or_default();
-                return Some(View { eb: p.eb.clone(), path, pane, slot: None, sited: p.cookie != 0 });
+                return Some(View { eb: p.list.browser().clone(), path, pane, slot: None, sited: p.cookie != 0 });
             }
         }
         None

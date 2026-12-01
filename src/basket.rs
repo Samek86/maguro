@@ -383,8 +383,8 @@ pub(crate) unsafe fn add_active_selection() {
 }
 
 unsafe fn selection_paths(i: usize) -> Vec<String> {
-    let Some(fv) = view_of::<IFolderView2>(i) else { return Vec::new() };
-    let Ok(arr) = fv.GetSelection(false) else { return Vec::new() };
+    let Some(fv) = rows_at(i) else { return Vec::new() };
+    let Ok(arr) = fv.selected_items() else { return Vec::new() };
     let n = arr.GetCount().unwrap_or(0).min(10_000);
     let mut out = Vec::new();
     for k in 0..n {

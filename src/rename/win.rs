@@ -12,6 +12,8 @@ use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
 use crate::imports::*;
+use crate::pane::filelist::FolderRows;
+use crate::pane::{rows_at, shell_at};
 use crate::tf;
 use crate::tr;
 
@@ -1448,8 +1450,8 @@ fn actual_name(dir: &str, name: &str) -> Option<String> {
 unsafe fn refresh_views() {
     let n = crate::app(|a| a.s.panes());
     for i in 0..n {
-        if let Some(sv) = crate::view_of::<IShellView>(i) {
-            let _ = sv.Refresh();
+        if let Some(sv) = shell_at(i) {
+            let _ = sv.refresh();
         }
     }
 }
@@ -2556,7 +2558,7 @@ fn issue_text(issue: Issue) -> &'static str {
 }
 
 unsafe fn collect_pane(i: usize) -> Vec<BatchItem> {
-    let Some(fv) = crate::view_of::<IFolderView2>(i) else { return Vec::new() };
+    let Some(fv) = rows_at(i) else { return Vec::new() };
     // GetSelection only. Walking SVGIO_ALLVIEW with GetSelectionState can report every
     // child of a shell namespace (This PC / user profile) as selected, so the preview
     // listed 3D Objects / Downloads / OneDrive instead of the files the user highlighted (L3).
@@ -2567,9 +2569,9 @@ unsafe fn collect_pane(i: usize) -> Vec<BatchItem> {
     scope_to_folder(&fv, out)
 }
 
-unsafe fn scope_to_folder(fv: &IFolderView2, mut out: Vec<BatchItem>) -> Vec<BatchItem> {
+unsafe fn scope_to_folder(fv: &FolderRows, mut out: Vec<BatchItem>) -> Vec<BatchItem> {
     let Some(folder) = fv
-        .GetFolder::<IShellItem>()
+        .parent_item()
         .ok()
         .and_then(|it| it.GetDisplayName(SIGDN_FILESYSPATH).ok())
         .map(|p| crate::pwstr(p))
@@ -2584,9 +2586,9 @@ unsafe fn scope_to_folder(fv: &IFolderView2, mut out: Vec<BatchItem>) -> Vec<Bat
     out
 }
 
-unsafe fn collect_selection_enum(fv: &IFolderView2) -> Vec<BatchItem> {
-    let Ok(en) = fv.Items::<IEnumIDList>(SVGIO_SELECTION) else { return Vec::new() };
-    let Ok(sf) = fv.GetFolder::<IShellFolder>() else { return Vec::new() };
+unsafe fn collect_selection_enum(fv: &FolderRows) -> Vec<BatchItem> {
+    let Ok(en) = fv.selected_enum() else { return Vec::new() };
+    let Ok(sf) = fv.parent_folder() else { return Vec::new() };
     let mut out = Vec::new();
     loop {
         if out.len() >= 10_000 {
@@ -2620,8 +2622,8 @@ unsafe fn collect_selection_enum(fv: &IFolderView2) -> Vec<BatchItem> {
     out
 }
 
-unsafe fn collect_selection(fv: &IFolderView2) -> Vec<BatchItem> {
-    let Ok(arr) = fv.GetSelection(false) else { return Vec::new() };
+unsafe fn collect_selection(fv: &FolderRows) -> Vec<BatchItem> {
+    let Ok(arr) = fv.selected_items() else { return Vec::new() };
     let n = arr.GetCount().unwrap_or(0).min(10_000);
     let mut out = Vec::new();
     for k in 0..n {

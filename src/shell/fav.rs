@@ -429,7 +429,7 @@ pub(crate) fn properties_verb(verb: &str) -> bool {
 const WM_CTX_RENAME: u32 = WM_APP + 90;
 
 /// The file-pane menu comes from `IShellFolder::GetUIObjectOf`, which has no view site.
-/// `CDefFolderMenu` handles `rename` by calling `IFolderView2::DoRename` on that site, so
+/// `CDefFolderMenu` handles `rename` by calling `DoRename` on that site, so
 /// `InvokeCommand` returns without an edit. F2 reaches the same method on the view itself.
 /// In-place rename of the focused item. The same edit F2 starts. Not batch rename.
 pub(crate) unsafe fn rename_inplace(pane: usize) -> bool {
@@ -440,23 +440,23 @@ unsafe fn begin_shell_rename(pane: usize) -> bool {
     if crate::pane::recent::locked(pane) {
         return false;
     }
-    let Some(fv) = view_of::<IFolderView2>(pane) else { return false };
-    if fv.DoRename().is_ok() {
+    let Some(fv) = rows_at(pane) else { return false };
+    if fv.rename_focused().is_ok() {
         return true;
     }
     focus_view(pane);
-    if fv.DoRename().is_ok() {
+    if fv.rename_focused().is_ok() {
         return true;
     }
-    // Same flags as a new file's edit when the view will not `DoRename`.
-    let Some(sv) = view_of::<IShellView>(pane) else { return false };
-    let Ok(idx) = fv.GetFocusedItem() else { return false };
+    // Same flags as a new file's edit when the view will not rename in place.
+    let Some(sv) = shell_at(pane) else { return false };
+    let Ok(idx) = fv.focused() else { return false };
     if idx < 0 {
         return false;
     }
-    let Ok(pidl) = fv.Item(idx) else { return false };
+    let Ok(pidl) = fv.child_pidl(idx) else { return false };
     let edit = (SVSI_EDIT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32;
-    let ok = sv.SelectItem(pidl, edit).is_ok();
+    let ok = sv.select_pidl(pidl, edit).is_ok();
     CoTaskMemFree(Some(pidl as _));
     ok
 }
@@ -972,8 +972,8 @@ pub(crate) unsafe fn hook_ctx_hwnd(h: HWND, i: usize) {
 }
 
 pub(crate) unsafe fn hook_ctx(i: usize) {
-    let Some(sv) = view_of::<IShellView>(i) else { return };
-    let Ok(view) = sv.GetWindow() else { return };
+    let Some(sv) = shell_at(i) else { return };
+    let Ok(view) = sv.window() else { return };
     hook_ctx_hwnd(view, i);
     let mut after = None;
     loop {
@@ -1007,8 +1007,8 @@ pub(crate) struct LvHit {
 // Right-click on a row the view hasn't selected yet: select it, unless it is already part of
 // a multi-selection (Explorer keeps that selection).
 pub(crate) unsafe fn select_clicked(i: usize, screen: POINT) {
-    let Some(fv) = view_of::<IFolderView2>(i) else { return };
-    let lv = view_list(&fv);
+    let Some(fv) = rows_at(i) else { return };
+    let lv = fv.items_hwnd();
     // Win10's items view has no LVM_HITTEST. The accessible row name is the shell display name.
     if !is_sys_list(lv) {
         select_accessible_row(i, screen);
@@ -1023,17 +1023,17 @@ pub(crate) unsafe fn select_clicked(i: usize, screen: POINT) {
     if idx < 0 {
         return;
     }
-    let Ok(pidl) = fv.Item(idx) else { return };
-    let selected = fv.GetSelectionState(pidl).unwrap_or(0) & SVSI_SELECT.0 as u32 != 0;
+    let Ok(pidl) = fv.child_pidl(idx) else { return };
+    let selected = fv.selection_state(pidl).unwrap_or(0) & SVSI_SELECT.0 as u32 != 0;
     CoTaskMemFree(Some(pidl as _));
     if !selected {
-        _ = fv.SelectItem(idx, (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0) as u32);
+        _ = fv.select_index(idx, (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0) as u32);
     }
 }
 
 pub(crate) unsafe fn selection_pidls(i: usize) -> Vec<*mut ITEMIDLIST> {
-    let Some(fv) = view_of::<IFolderView2>(i) else { return Vec::new() };
-    let Ok(en) = fv.Items::<IEnumIDList>(SVGIO_SELECTION) else { return Vec::new() };
+    let Some(fv) = rows_at(i) else { return Vec::new() };
+    let Ok(en) = fv.selected_enum() else { return Vec::new() };
     let mut out = Vec::new();
     loop {
         let mut slot = [std::ptr::null_mut()];
@@ -1049,8 +1049,8 @@ pub(crate) unsafe fn selection_pidls(i: usize) -> Vec<*mut ITEMIDLIST> {
 
 /// Selected folders and files. The bool is true for a file.
 pub(crate) unsafe fn selected_items(i: usize) -> Vec<(String, bool)> {
-    let Some(fv) = view_of::<IFolderView2>(i) else { return Vec::new() };
-    let Ok(arr) = fv.GetSelection(false) else { return Vec::new() };
+    let Some(fv) = rows_at(i) else { return Vec::new() };
+    let Ok(arr) = fv.selected_items() else { return Vec::new() };
     let n = arr.GetCount().unwrap_or(0).min(500);
     let mut out = Vec::new();
     for k in 0..n {
@@ -1098,8 +1098,8 @@ pub(crate) unsafe fn show_ctx(i: usize, pt: POINT) -> bool {
     crate::pane::marks_overlay::note_menu(true);
     let t_pre = std::time::Instant::now();
     let _open = ClearBridge;
-    let Some(sv) = view_of::<IShellView>(i) else { return false };
-    let owner = sv.GetWindow().unwrap_or_else(|_| app(|a| a.main));
+    let Some(sv) = shell_at(i) else { return false };
+    let owner = sv.window().unwrap_or_else(|_| app(|a| a.main));
     if owner.0.is_null() {
         return false;
     }
@@ -1116,8 +1116,8 @@ pub(crate) unsafe fn show_ctx(i: usize, pt: POINT) -> bool {
     // Same shell menu as an unfiltered click. Disabled commands are removed afterwards.
     // The probe is also how a handler's own menu strings are learned. It is not shown.
     let t_arm = std::time::Instant::now();
-    let _probe = view_of::<IFolderView2>(i)
-        .and_then(|fv| fv.GetFolder::<IShellFolder>().ok())
+    let _probe = rows_at(i)
+        .and_then(|fv| fv.parent_folder().ok())
         .map(|folder| super::ctxmenu::arm_probe(owner, &folder, &refs));
     if super::ctxmenu::needs_filter(targets) {
         super::ctxmenu::arm_strip(targets);
@@ -1125,11 +1125,11 @@ pub(crate) unsafe fn show_ctx(i: usize, pt: POINT) -> bool {
     super::ctxmenu::log_phase("probe-arm", t_arm);
     let t_cm = std::time::Instant::now();
     let cm = if background {
-        sv.GetItemObject::<IContextMenu>(SVGIO_BACKGROUND).ok()
-    } else if let Some(folder) = view_of::<IFolderView2>(i).and_then(|fv| fv.GetFolder::<IShellFolder>().ok()) {
-        folder.GetUIObjectOf::<IContextMenu>(owner, &refs, None).ok().or_else(|| sv.GetItemObject::<IContextMenu>(SVGIO_SELECTION).ok())
+        sv.background_menu().ok()
+    } else if let Some(folder) = rows_at(i).and_then(|fv| fv.parent_folder().ok()) {
+        folder.GetUIObjectOf::<IContextMenu>(owner, &refs, None).ok().or_else(|| sv.selection_menu().ok())
     } else {
-        sv.GetItemObject::<IContextMenu>(SVGIO_SELECTION).ok()
+        sv.selection_menu().ok()
     };
     super::ctxmenu::log_phase("get-cm", t_cm);
     for p in pidls {
@@ -1153,8 +1153,8 @@ pub(crate) unsafe fn show_paths_ctx(i: usize, items: &[(String, bool)], pt: POIN
     }
     crate::pane::marks_overlay::note_menu(true);
     let _open = ClearBridge;
-    let Some(sv) = view_of::<IShellView>(i) else { return false };
-    let owner = sv.GetWindow().unwrap_or_else(|_| app(|a| a.main));
+    let Some(sv) = shell_at(i) else { return false };
+    let owner = sv.window().unwrap_or_else(|_| app(|a| a.main));
     if owner.0.is_null() {
         return false;
     }
@@ -1593,8 +1593,7 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
 unsafe fn eat_list_activation(h: HWND, data: usize) -> bool {
     bind_hwnd(h);
     let pane = pane_of(h).unwrap_or(data);
-    let sv = view_of::<IShellView>(pane);
-    take_default(pane, sv.as_ref())
+    run_default(pane)
 }
 
 fn list_notify_item(lp: LPARAM) -> i32 {
@@ -1618,7 +1617,7 @@ pub(crate) unsafe extern "system" fn ctx_proc(h: HWND, msg: u32, wp: WPARAM, lp:
 }
 unsafe fn ctx_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _a1: usize, data: usize) -> LRESULT {
     if msg == WM_CTX_RENAME {
-        let pane = if view_of::<IShellView>(wp.0).is_some() { wp.0 } else { pane_of(h).unwrap_or(data) };
+        let pane = if shell_at(wp.0).is_some() { wp.0 } else { pane_of(h).unwrap_or(data) };
         if !begin_shell_rename(pane) {
             _ = MessageBeep(MB_ICONWARNING);
         }
@@ -2224,23 +2223,23 @@ pub(crate) unsafe fn explorer_new_folder(i: usize) {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
-    let Some(sv) = view_of::<IShellView>(i) else {
+    let Some(sv) = shell_at(i) else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     };
-    let Ok(cm) = sv.GetItemObject::<IContextMenu>(SVGIO_BACKGROUND) else {
+    let Ok(cm) = sv.background_menu() else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     };
     // The view is the menu's site. Explorer's New folder asks that site to select the new
     // folder and open its name box. Without a site, F7 only creates "New folder".
-    _ = IUnknown_SetSite(&cm, &sv);
+    _ = sv.set_as_site(&cm);
     let Ok(menu) = CreatePopupMenu() else { return };
     let verb = b"NewFolder\0";
     if cm.QueryContextMenu(menu, 0, 1, 0x7fff, CMF_NORMAL).is_ok() {
         let ci = CMINVOKECOMMANDINFO {
             cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
-            hwnd: sv.GetWindow().unwrap_or_default(),
+            hwnd: sv.window().unwrap_or_default(),
             lpVerb: PCSTR(verb.as_ptr()),
             nShow: SW_SHOWNORMAL.0 as i32,
             ..Default::default()
@@ -2260,21 +2259,21 @@ pub(crate) unsafe fn shell_paste(i: usize) {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
-    let Some(sv) = view_of::<IShellView>(i) else {
+    let Some(sv) = shell_at(i) else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     };
-    let Ok(cm) = sv.GetItemObject::<IContextMenu>(SVGIO_BACKGROUND) else {
+    let Ok(cm) = sv.background_menu() else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     };
-    _ = IUnknown_SetSite(&cm, &sv);
+    _ = sv.set_as_site(&cm);
     let Ok(menu) = CreatePopupMenu() else { return };
     let verb = b"paste\0";
     if cm.QueryContextMenu(menu, 0, 1, 0x7fff, CMF_NORMAL).is_ok() {
         let ci = CMINVOKECOMMANDINFO {
             cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
-            hwnd: sv.GetWindow().unwrap_or_default(),
+            hwnd: sv.window().unwrap_or_default(),
             lpVerb: PCSTR(verb.as_ptr()),
             nShow: SW_SHOWNORMAL.0 as i32,
             ..Default::default()
@@ -2308,11 +2307,11 @@ pub(crate) unsafe fn new_folder(i: usize) {
     let full = Path::new(&dir).join(&name);
     let wide: Vec<u16> = full.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
     SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW, Some(wide.as_ptr() as _), None);
-    if let Some(sv) = view_of::<IShellView>(i) {
+    if let Some(sv) = shell_at(i) {
         // The shell can echo this Refresh as SHCNE_UPDATEDIR about two seconds later.
         // Mark it first so that echo does not arm another Refresh over the rename box.
         crate::shell::listsync::note_own_refresh(&dir);
-        _ = sv.Refresh();
+        _ = sv.refresh();
     }
     if let Ok(mut p) = PENDING_NEW.lock() {
         *p = Some(PendingNew { pane: i, name, left: 8 });
@@ -2325,21 +2324,21 @@ pub(crate) unsafe fn new_folder(i: usize) {
 
 // The view lists the new folder a moment after Refresh. Select it and start the shell rename.
 pub(crate) unsafe fn select_new_folder(i: usize, name: &str) -> bool {
-    let Some(fv) = view_of::<IFolderView2>(i) else { return false };
-    let Ok(folder) = fv.GetFolder::<IShellFolder>() else { return false };
+    let Some(fv) = rows_at(i) else { return false };
+    let Ok(folder) = fv.parent_folder() else { return false };
     let mut pidl = std::ptr::null_mut();
     let parsed = folder.ParseDisplayName(HWND::default(), None, &HSTRING::from(name), None, &mut pidl, std::ptr::null_mut());
     if parsed.is_err() || pidl.is_null() {
         return false;
     }
-    let Some(sv) = view_of::<IShellView>(i) else {
+    let Some(sv) = shell_at(i) else {
         CoTaskMemFree(Some(pidl as _));
         return false;
     };
     // SVSI_EDIT is the shell's rename. If this view won't edit, selecting is enough.
     let edit = (SVSI_EDIT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32;
-    let ok = sv.SelectItem(pidl, edit).is_ok()
-        || sv.SelectItem(pidl, (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32).is_ok();
+    let ok = sv.select_pidl(pidl, edit).is_ok()
+        || sv.select_pidl(pidl, (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32).is_ok();
     CoTaskMemFree(Some(pidl as _));
     ok
 }

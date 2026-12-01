@@ -9,10 +9,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES};
-use windows::Win32::UI::Shell::IShellFolder;
 
 use crate::clippath::{self, ClipPlan, Probe};
 use crate::imports::*;
+use crate::pane::{rows_at, shell_at};
 
 /// Not `HOTKEY_ID` (1, Win+Shift+E) and not `DIALOG_HOTKEY_ID` (2).
 pub(crate) const CLIP_HOTKEY_ID: i32 = 3;
@@ -312,23 +312,23 @@ pub(crate) unsafe fn on_select_timer(h: HWND) {
 }
 
 unsafe fn select_named(i: usize, name: &str) -> bool {
-    let Some(fv) = crate::view_of::<IFolderView2>(i) else { return false };
-    if fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0) <= 0 {
+    let Some(fv) = rows_at(i) else { return false };
+    if fv.count_all().unwrap_or(0) <= 0 {
         return false;
     }
-    let Ok(folder) = fv.GetFolder::<IShellFolder>() else { return false };
+    let Ok(folder) = fv.parent_folder() else { return false };
     let mut pidl = std::ptr::null_mut();
     let parsed = folder.ParseDisplayName(HWND::default(), None, &HSTRING::from(name), None, &mut pidl, std::ptr::null_mut());
     if parsed.is_err() || pidl.is_null() {
         return false;
     }
-    let Some(sv) = crate::view_of::<IShellView>(i) else {
+    let Some(sv) = shell_at(i) else {
         CoTaskMemFree(Some(pidl as _));
         return false;
     };
     // No SVSI_EDIT: selecting the clipboard file must not start a rename.
     let flags = (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32;
-    let ok = sv.SelectItem(pidl, flags).is_ok();
+    let ok = sv.select_pidl(pidl, flags).is_ok();
     CoTaskMemFree(Some(pidl as _));
     if ok {
         crate::focus_view(i);

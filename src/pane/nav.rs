@@ -3522,7 +3522,7 @@ unsafe fn on_nav_impl(i: usize, pidl: *const ITEMIDLIST) {
             } else if !refreshing {
                 p.view_watch = None;
             }
-            (p.hwnd, p.eb.clone(), view, cols, group, p.ticket)
+            (p.hwnd, p.list.browser().clone(), view, cols, group, p.ticket)
         })
     });
     if forked {

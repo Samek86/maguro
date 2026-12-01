@@ -1,5 +1,5 @@
-// Maguro: multi-pane file manager. Shell tree on the left, up to 4 columns of up to 4 Explorer views on the right.
-// Each pane hosts the real Explorer control (IExplorerBrowser), so context menus, drag & drop, rename,
+// Maguro: multi-pane file manager. Shell tree on the left, up to 4 columns of up to 4 file lists on the right.
+// Each pane hosts the real Explorer file list, so context menus, drag & drop, rename,
 // thumbnails, columns etc. come from Windows itself.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -322,8 +322,8 @@ fn main() -> Result<()> {
                 match up {
                     Some(RowClick::Up(i, g, svh)) => {
                         let query = || {
-                            let view = view_of::<IShellView>(i).and_then(|v| v.GetWindow().ok()).map(|h| h.0 as isize);
-                            let sel = view_of::<IFolderView2>(i).and_then(|fv| fv.ItemCount(SVGIO_SELECTION).ok()).map(|n| n as u32);
+                            let view = crate::pane::shell_at(i).and_then(|v| v.window().ok()).map(|h| h.0 as isize);
+                            let sel = crate::pane::rows_at(i).and_then(|fv| fv.count_selected().ok()).map(|n| n as u32);
                             (view, sel)
                         };
                         if confirm((g, svh), query, gen) {

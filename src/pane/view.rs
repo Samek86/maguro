@@ -77,7 +77,8 @@ pub(crate) unsafe fn create_pane(i: usize) -> Result<Pane> {
     let pending = Some(app(|a| a.s.cols[i].clone())); // the session's, for the first folder
     // Born under the theme that is current now, so a later switch is the only reason to rebuild.
     let themed = THEME_EPOCH.load(Ordering::Relaxed);
-    Ok(Pane { hwnd: h, eb, cookie, disp: String::new(), pending, settle: None, view_writes: 0, user_width: false, view_watch: None, recover: None, icon: -1, ticket: 0, net: None, slot, themed, theme_keep: None, theme_scroll: None, nav_busy: false, nav_pending: None, tab_left: None, spin: None, list_hwnd: HWND::default() })
+    let list = FileList::shell(eb);
+    Ok(Pane { hwnd: h, list, cookie, disp: String::new(), pending, settle: None, view_writes: 0, user_width: false, view_watch: None, recover: None, icon: -1, ticket: 0, net: None, slot, themed, theme_keep: None, theme_scroll: None, nav_busy: false, nav_pending: None, tab_left: None, spin: None, list_hwnd: HWND::default() })
 }
 
 const EM_GETMARGINS: u32 = 0xD4;
@@ -208,9 +209,9 @@ pub(crate) unsafe fn destroy_pane(i: usize) {
             }
         }
         _ = RevokeDragDrop(p.hwnd);
-        _ = p.eb.Unadvise(p.cookie);
-        _ = IUnknown_SetSite(&p.eb, None);
-        _ = p.eb.Destroy();
+        _ = p.list.browser().Unadvise(p.cookie);
+        _ = IUnknown_SetSite(p.list.browser(), None);
+        _ = p.list.browser().Destroy();
         _ = DestroyWindow(p.hwnd);
     }
     drop(queued);
@@ -262,7 +263,7 @@ pub(crate) unsafe fn move_all(moves: &[(HWND, RECT)], eb: Option<(&IExplorerBrow
 }
 
 pub(crate) unsafe fn layout_pane(h: HWND) {
-    let Some((eb, dpi)) = app(|a| a.panes.iter().flatten().find(|p| p.hwnd == h).map(|p| (p.eb.clone(), a.dpi))) else {
+    let Some((eb, dpi)) = app(|a| a.panes.iter().flatten().find(|p| p.hwnd == h).map(|p| (p.list.browser().clone(), a.dpi))) else {
         return;
     };
     let mut rc = RECT::default();

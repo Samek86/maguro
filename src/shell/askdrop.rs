@@ -603,9 +603,9 @@ unsafe fn shell_fs_path(item: &IShellItem) -> Option<String> {
 /// the list (and any other child that already has a target): a wrapper on the parent
 /// never sees a drop the child window has registered for.
 pub(crate) unsafe fn install_pane_drop(i: usize) {
-    let Some(sv) = view_of::<IShellView>(i) else { return };
-    let Ok(hwnd) = sv.GetWindow() else { return };
-    let Ok(inner) = sv.cast::<IDropTarget>() else { return };
+    let Some(sv) = crate::pane::shell_at(i) else { return };
+    let Ok(hwnd) = sv.window() else { return };
+    let Ok(inner) = sv.drop_target() else { return };
     let Some(slot) = app(|a| a.panes.get(i).and_then(|p| p.as_ref()).map(|p| p.slot.clone())) else { return };
     let _ = SetWindowSubclass(hwnd, Some(drop_watch_proc), DROP_SUB, 0);
     wrap_family(hwnd, &inner, &AskWhere::Pane(slot));
