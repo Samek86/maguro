@@ -1,23 +1,27 @@
-//! Direct2D paint for the visible rows. Text formats are cached.
-//! Layouts are not kept: each paint draws only the rows it was given.
+//! Direct2D paint for the visible rows. Text formats and text layouts are cached.
+//! A small vertical scroll copies the body bitmap and draws only the new band.
 
 use std::sync::OnceLock;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U,
+};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN};
+
+use super::textcache::{self, TextCache};
 use windows::Win32::Graphics::DirectWrite::IDWriteInlineObject;
 use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
 use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHSTOCKICONINFO, SHGSI_ICON, SHGSI_SMALLICON, SIID_DOCNOASSOC, SIID_FOLDER};
@@ -81,6 +85,23 @@ pub(crate) struct Renderer {
     dark_bg: u32,
     w: u32,
     h: u32,
+    /// Layouts for strings this list has already measured. UI thread only.
+    cache: TextCache<IDWriteTextLayout>,
+    font_version: u64,
+    /// A successful present left pixels we can copy. The first frame cannot blit.
+    presented: bool,
+    /// `CopyFromRenderTarget` failed. Later scrolls paint the body instead of retrying.
+    blit_ok: bool,
+    shift_bitmap: Option<ID2D1Bitmap>,
+    shift_w: u32,
+    shift_h: u32,
+    pending_shift: Option<PendingShift>,
+}
+
+struct PendingShift {
+    dst_y: f32,
+    width: f32,
+    height: f32,
 }
 
 /// Factories and text formats, once per process. Called on the UI thread before
@@ -91,8 +112,23 @@ pub(crate) fn warm(dpi: i32) {
     let _ = text_formats(dpi.max(96));
 }
 
+/// Which DirectWrite format a cached layout was built with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextRole {
+    Body = 1,
+    Meta = 2,
+    Head = 3,
+    SizeMeta = 4,
+    SizeHead = 5,
+}
+
+/// Natural width for auto-fit. Wrapping is off, so this only has to be wider than a name.
+const NATURAL_WIDTH: i32 = 16_384;
+
 struct TextFormats {
     dpi: i32,
+    face: &'static str,
+    version: u64,
     body: IDWriteTextFormat,
     meta: IDWriteTextFormat,
     head: IDWriteTextFormat,
@@ -104,6 +140,8 @@ impl Clone for TextFormats {
     fn clone(&self) -> Self {
         Self {
             dpi: self.dpi,
+            face: self.face,
+            version: self.version,
             body: self.body.clone(),
             meta: self.meta.clone(),
             head: self.head.clone(),
@@ -117,20 +155,24 @@ fn text_formats(dpi: i32) -> windows::core::Result<TextFormats> {
     static CACHE: OnceLock<std::sync::Mutex<Option<TextFormats>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(hit) = guard.as_ref().filter(|formats| formats.dpi == dpi) {
+    let face = ui_face();
+    if let Some(hit) = guard.as_ref().filter(|formats| formats.dpi == dpi && formats.face == face) {
         return Ok(hit.clone());
     }
-    let built = build_formats(dpi)?;
+    let version = textcache::bump_font_version();
+    let built = build_formats(dpi, face, version)?;
     *guard = Some(built.clone());
     Ok(built)
 }
 
-fn build_formats(dpi: i32) -> windows::core::Result<TextFormats> {
+fn build_formats(dpi: i32, face: &'static str, version: u64) -> windows::core::Result<TextFormats> {
     let scale = dpi.max(96) as f32 / 96.0;
     let body_px = LIST_FONT_BODY as f32 * scale;
     let meta_px = LIST_FONT_META as f32 * scale;
     Ok(TextFormats {
         dpi,
+        face,
+        version,
         body: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, body_px)?,
         meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, meta_px)?,
         head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, false, body_px)?,
@@ -233,7 +275,7 @@ impl Renderer {
         let folder = stock_bitmap(&target, SIID_FOLDER, icon_px);
         let file = stock_bitmap(&target, SIID_DOCNOASSOC, icon_px);
         super::timing::mark("stock_icons_end");
-        Ok(Self {
+        let mut renderer = Self {
             target,
             body: formats.body,
             meta: formats.meta,
@@ -255,7 +297,125 @@ impl Renderer {
             dark_bg: colors.bg,
             w,
             h,
-        })
+            cache: TextCache::new(),
+            font_version: 0,
+            presented: false,
+            blit_ok: true,
+            shift_bitmap: None,
+            shift_w: 0,
+            shift_h: 0,
+            pending_shift: None,
+        };
+        renderer.sync_text();
+        Ok(renderer)
+    }
+
+    /// True after a present, so a scroll has pixels to copy. A failed copy turns this off.
+    pub(crate) fn can_shift(&self) -> bool {
+        self.presented && self.blit_ok && self.w > 0 && self.h > 0
+    }
+
+    /// Copy the body that stays on screen into a bitmap. The header is not copied.
+    ///
+    /// `ScrollWindowEx` moves the window bits and leaves the HwndRenderTarget's
+    /// retained buffer where it was, so the next present would put the old frame
+    /// back. The copy is the buffer the next `BeginDraw` actually draws on.
+    /// Call this outside `BeginDraw`. A failure falls back to a full paint.
+    pub(crate) fn capture_shift(&mut self, dy: i32, header_h: i32) -> bool {
+        if !self.can_shift() || dy == 0 {
+            return false;
+        }
+        let width = self.w as i32;
+        let height = self.h as i32;
+        let shift = dy.abs();
+        if width <= 0 || header_h < 0 || height <= header_h || shift <= 0 {
+            return false;
+        }
+        let copy_h = height - header_h - shift;
+        if copy_h <= 0 {
+            return false;
+        }
+        let src_y = if dy > 0 { header_h + shift } else { header_h };
+        let dst_y = if dy > 0 { header_h } else { header_h + shift };
+        if src_y < 0 || dst_y < 0 || src_y + copy_h > height {
+            return false;
+        }
+        let need_w = width as u32;
+        let need_h = (height - header_h) as u32;
+        let src = D2D_RECT_U { left: 0, top: src_y as u32, right: need_w, bottom: (src_y + copy_h) as u32 };
+        let fits = self.shift_bitmap.is_some() && self.shift_w >= need_w && self.shift_h >= need_h;
+        if fits && self.copy_shift_src(&src) {
+            self.pending_shift = Some(PendingShift { dst_y: dst_y as f32, width: width as f32, height: copy_h as f32 });
+            return true;
+        }
+        // Ignore-alpha is the window format. Premultiplied is the other bitmap this target accepts.
+        self.shift_bitmap = None;
+        for alpha in [D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED] {
+            if self.alloc_shift_bitmap(need_w, need_h, alpha) && self.copy_shift_src(&src) {
+                self.pending_shift = Some(PendingShift { dst_y: dst_y as f32, width: width as f32, height: copy_h as f32 });
+                return true;
+            }
+            self.shift_bitmap = None;
+        }
+        self.blit_ok = false;
+        self.pending_shift = None;
+        false
+    }
+
+    fn alloc_shift_bitmap(&mut self, width: u32, height: u32, alpha: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE) -> bool {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        match unsafe { self.target.CreateBitmap(D2D_SIZE_U { width, height }, None, 0, &props) } {
+            Ok(bitmap) => {
+                self.shift_bitmap = Some(bitmap);
+                self.shift_w = width;
+                self.shift_h = height;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn copy_shift_src(&self, src: &D2D_RECT_U) -> bool {
+        let origin = D2D_POINT_2U { x: 0, y: 0 };
+        self.shift_bitmap.as_ref().is_some_and(|bitmap| unsafe { bitmap.CopyFromRenderTarget(Some(&origin), &self.target, Some(src)).is_ok() })
+    }
+
+    /// Pixel width of `text` in this column. `None` when DirectWrite cannot build a layout.
+    /// An empty string is 0. The layout is kept when the string, font, width, and DPI match.
+    pub(crate) fn measure_text(&mut self, text: &str, column: usize, header: bool) -> Option<i32> {
+        self.sync_text();
+        if text.is_empty() {
+            return Some(0);
+        }
+        let role = role_of_column(column, header);
+        if let Some(width) = self.cache.width_of(text, role as u8, NATURAL_WIDTH) {
+            return Some(width);
+        }
+        let format = self.role_format(role).clone();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe { dw_factory().CreateTextLayout(&units, &format, NATURAL_WIDTH as f32, 256.0) }.ok()?;
+        super::counters::note_text_layout();
+        let width = layout_width(&layout);
+        self.cache.insert(text, role as u8, NATURAL_WIDTH, layout, width);
+        Some(width)
+    }
+
+    fn sync_text(&mut self) {
+        let Ok(formats) = text_formats(self.dpi) else { return };
+        if formats.version != self.font_version {
+            self.cache.set_font_version(formats.version);
+            self.font_version = formats.version;
+            self.body = formats.body;
+            self.meta = formats.meta;
+            self.head = formats.head;
+            self.size_meta = formats.size_meta;
+            self.size_head = formats.size_head;
+        }
+        self.cache.set_dpi(self.dpi);
     }
 
     fn recolor(&mut self, colors: &ListColors) -> windows::core::Result<()> {
@@ -294,9 +454,19 @@ impl Renderer {
     }
 
     /// `full` clears the client. Otherwise each clip is filled and drawn on its own,
-    /// so a hole between two dirty rows stays as it was.
+    /// so a hole between two dirty rows stays as it was. A captured shift is drawn
+    /// first, and the clips cover the band that shift did not keep.
     pub(crate) fn paint(&mut self, frame: &Frame, clips: &[PxRect], header: bool, full: bool) -> bool {
+        self.sync_text();
+        self.cache.begin_frame();
+        let shift = if full { None } else { self.pending_shift.take() };
+        if full {
+            self.pending_shift = None;
+        }
         unsafe { self.target.BeginDraw() };
+        if let Some(shift) = shift.as_ref() {
+            self.draw_shift(shift);
+        }
         if full {
             unsafe { self.target.Clear(Some(&color(frame.colors.bg))) };
             if header {
@@ -324,9 +494,24 @@ impl Renderer {
                 unsafe { self.target.PopAxisAlignedClip() };
             }
         }
-        match unsafe { self.target.EndDraw(None, None) } {
+        let ok = match unsafe { self.target.EndDraw(None, None) } {
             Err(err) if err.code() == D2DERR_RECREATE_TARGET => false,
             _ => true,
+        };
+        self.presented = ok;
+        if !ok {
+            self.blit_ok = false;
+            self.pending_shift = None;
+        }
+        ok
+    }
+
+    fn draw_shift(&self, shift: &PendingShift) {
+        let Some(bitmap) = self.shift_bitmap.as_ref() else { return };
+        let dest = d2rect(0.0, shift.dst_y, shift.width, shift.dst_y + shift.height);
+        let src = d2rect(0.0, 0.0, shift.width, shift.height);
+        unsafe {
+            let _ = self.target.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&src));
         }
     }
 
@@ -350,7 +535,9 @@ impl Renderer {
         unsafe { self.target.FillRoundedRectangle(&rr, fill) };
     }
 
-    fn header_bar(&self, frame: &Frame) {
+    fn header_bar(&mut self, frame: &Frame) {
+        let text_brush = self.text.clone();
+        let accent = self.accent.clone();
         let width = content_width(&frame.widths).max(frame.client_w.saturating_add(frame.scroll_x)).max(1) as f32;
         let header = d2rect(-frame.scroll_x as f32, 0.0, -frame.scroll_x as f32 + width, frame.header_h as f32);
         fill(&self.target, &header, &self.header);
@@ -361,59 +548,135 @@ impl Renderer {
             let right = left + frame.widths[i];
             let text_right = right - frame.pad_x - if frame.sort.column == column { frame.pad_x + frame.icon / 2 } else { 0 };
             let rect = d2rect((left + frame.pad_x) as f32, 0.0, text_right as f32, frame.header_h as f32);
-            let format = if column == Column::Size { &self.size_head } else { &self.head };
-            draw_str(&self.target, &frame.headers[i], format, &rect, &self.text);
+            self.draw_cached(&frame.headers[i], role_for(column, true), rect, &text_brush);
             if frame.sort.column == column {
                 let arrow = if frame.sort.direction == Direction::Ascending { "\u{25B2}" } else { "\u{25BC}" };
                 let arect = d2rect((right - frame.pad_x - frame.icon) as f32, 0.0, (right - 2) as f32, frame.header_h as f32);
-                draw_str(&self.target, arrow, &self.head, &arect, &self.accent);
+                self.draw_cached(arrow, TextRole::Head, arect, &accent);
             }
         }
     }
 
-    fn rows(&self, frame: &Frame) {
+    fn rows(&mut self, frame: &Frame) {
         for row in &frame.rows {
             let top = frame.header_h + (row.slot as i32 - frame.view_top as i32) * frame.row_h;
             let bottom = top + frame.row_h;
             self.row_back(frame, row.look, top, bottom);
-            self.cell(frame, row, top, Column::Name, &row.name, row.dir);
-            self.cell_str(frame, row, top, Column::DateModified, &row.date);
-            self.cell_str(frame, row, top, Column::Type, &row.kind);
-            self.cell_str(frame, row, top, Column::Size, &row.size);
+            self.cell(frame, top, Column::Name, &row.name, row.dir);
+            self.cell_str(frame, top, Column::DateModified, &row.date);
+            self.cell_str(frame, top, Column::Type, &row.kind);
+            self.cell_str(frame, top, Column::Size, &row.size);
         }
     }
 
-    fn cell(&self, frame: &Frame, _row: &RowPaint, top: i32, column: Column, units: &[u16], dir: bool) {
+    fn cell(&mut self, frame: &Frame, top: i32, column: Column, units: &[u16], dir: bool) {
         let i = super::layout::col_index(column);
         let left = col_left(&frame.widths, i) - frame.scroll_x;
         let mut text_left = left + frame.pad_x;
         if column == Column::Name {
-            let icon = if dir { self.folder.as_ref() } else { self.file.as_ref() };
+            let icon = if dir { self.folder.clone() } else { self.file.clone() };
             if let Some(bitmap) = icon {
                 let y = top as f32 + (frame.row_h - frame.icon) as f32 / 2.0;
                 let dest = d2rect(text_left as f32, y, (text_left + frame.icon) as f32, y + frame.icon as f32);
-                unsafe { let _ = self.target.DrawBitmap(bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
+                unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
             }
             text_left += frame.icon + frame.icon_gap;
         }
         let right = left + frame.widths[i] - frame.pad_x;
         let rect = d2rect(text_left as f32, top as f32, right as f32, (top + frame.row_h) as f32);
-        draw_units(&self.target, units, &self.body, &rect, &self.text);
+        let brush = self.text.clone();
+        let text = String::from_utf16_lossy(units);
+        self.draw_cached(&text, role_for(column, false), rect, &brush);
     }
 
-    fn cell_str(&self, frame: &Frame, _row: &RowPaint, top: i32, column: Column, text: &str) {
+    fn cell_str(&mut self, frame: &Frame, top: i32, column: Column, text: &str) {
         let i = super::layout::col_index(column);
         let left = col_left(&frame.widths, i) - frame.scroll_x + frame.pad_x;
         let right = col_left(&frame.widths, i) - frame.scroll_x + frame.widths[i] - frame.pad_x;
         let rect = d2rect(left as f32, top as f32, right as f32, (top + frame.row_h) as f32);
-        let format = if column == Column::Size { &self.size_meta } else { &self.meta };
-        draw_str(&self.target, text, format, &rect, &self.sub);
+        let brush = self.sub.clone();
+        self.draw_cached(text, role_for(column, false), rect, &brush);
     }
 
-    fn centered(&self, text: &str, frame: &Frame) {
+    fn centered(&mut self, text: &str, frame: &Frame) {
         let rect = d2rect(0.0, frame.header_h as f32, self.w as f32, self.h as f32);
-        draw_str(&self.target, text, &self.body, &rect, &self.sub);
+        let brush = self.sub.clone();
+        self.draw_cached(text, TextRole::Body, rect, &brush);
     }
+
+    fn draw_cached(&mut self, text: &str, role: TextRole, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+        if text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let max_w = (rect.right - rect.left).round().max(1.0) as i32;
+        let max_h = (rect.bottom - rect.top).max(1.0);
+        if let Some(layout) = self.cache.peek(text, role as u8, max_w).cloned() {
+            self.draw_layout(&layout, rect.left, rect.top, brush);
+            return;
+        }
+        let format = self.role_format(role).clone();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let Ok(layout) = (unsafe { dw_factory().CreateTextLayout(&units, &format, max_w as f32, max_h) }) else {
+            draw_units(&self.target, &units, &format, &rect, brush);
+            return;
+        };
+        super::counters::note_text_layout();
+        let width = layout_width(&layout);
+        self.draw_layout(&layout, rect.left, rect.top, brush);
+        self.cache.insert(text, role as u8, max_w, layout, width);
+    }
+
+    fn draw_layout(&self, layout: &IDWriteTextLayout, x: f32, y: f32, brush: &ID2D1SolidColorBrush) {
+        // `Vector2` lives in a crate this package does not name. It is two f32 fields.
+        let origin = unsafe { std::mem::transmute::<[f32; 2], _>([x, y]) };
+        unsafe {
+            self.target.DrawTextLayout(origin, layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    fn role_format(&self, role: TextRole) -> &IDWriteTextFormat {
+        match role {
+            TextRole::Body => &self.body,
+            TextRole::Meta => &self.meta,
+            TextRole::Head => &self.head,
+            TextRole::SizeMeta => &self.size_meta,
+            TextRole::SizeHead => &self.size_head,
+        }
+    }
+}
+
+fn role_of_column(column: usize, header: bool) -> TextRole {
+    let size = column == super::layout::col_index(Column::Size);
+    let name = column == super::layout::col_index(Column::Name);
+    if header {
+        if size { TextRole::SizeHead } else { TextRole::Head }
+    } else if size {
+        TextRole::SizeMeta
+    } else if name {
+        TextRole::Body
+    } else {
+        TextRole::Meta
+    }
+}
+
+fn role_for(column: Column, header: bool) -> TextRole {
+    if header {
+        if column == Column::Size { TextRole::SizeHead } else { TextRole::Head }
+    } else if column == Column::Size {
+        TextRole::SizeMeta
+    } else if column == Column::Name {
+        TextRole::Body
+    } else {
+        TextRole::Meta
+    }
+}
+
+fn layout_width(layout: &IDWriteTextLayout) -> i32 {
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+        return 0;
+    }
+    metrics.widthIncludingTrailingWhitespace.ceil().max(0.0) as i32
 }
 
 fn solid(target: &ID2D1HwndRenderTarget, rgb: u32) -> windows::core::Result<ID2D1SolidColorBrush> {
@@ -434,14 +697,6 @@ fn line(target: &ID2D1HwndRenderTarget, x0: f32, y0: f32, x1: f32, y1: f32, brus
     let top = y0.min(y1);
     let bottom = y0.max(y1).max(top + 1.0);
     fill(target, &d2rect(left, top, right, bottom), brush);
-}
-
-fn draw_str(target: &ID2D1HwndRenderTarget, text: &str, format: &IDWriteTextFormat, rect: &D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
-    if text.is_empty() || rect.right <= rect.left {
-        return;
-    }
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    draw_units(target, &wide, format, rect, brush);
 }
 
 fn draw_units(target: &ID2D1HwndRenderTarget, units: &[u16], format: &IDWriteTextFormat, rect: &D2D_RECT_F, brush: &ID2D1SolidColorBrush) {

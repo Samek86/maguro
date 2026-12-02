@@ -5,6 +5,7 @@
 //! directory: [`enumerate`] posts snapshots and [`model`] sorts them.
 
 mod counters;
+mod textcache;
 pub(crate) mod enumerate;
 pub(crate) mod format;
 pub(crate) mod kind;
