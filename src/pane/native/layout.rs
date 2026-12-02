@@ -819,6 +819,7 @@ mod tests {
             include_str!("kind.rs"),
             include_str!("timing.rs"),
             include_str!("textcache.rs"),
+            include_str!("grid.rs"),
         );
         assert!(!src.contains("SetTimer"), "the native list must not arm a timer to repaint");
     }

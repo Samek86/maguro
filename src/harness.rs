@@ -45,7 +45,7 @@ use windows::core::Interface;
 
 use crate::imports::*;
 use crate::pane::native::{
-    arm_counters, armed, channel_focus, channel_scroll, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, showing, ChannelPick, ChannelScroll, ChannelView,
+    arm_counters, armed, channel_focus, channel_mode, channel_scroll, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, showing, ChannelPick, ChannelScroll, ChannelView,
 };
 
 pub(crate) const WM_HARNESS: u32 = WM_APP + 142;
@@ -310,7 +310,7 @@ fn handle_line(line: &str) -> String {
             crate::pane::native::icons::reset_stats();
             icons_reply()
         }
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -477,6 +477,7 @@ fn dispatch_ui(line: &str) -> String {
         "ready" => ready_reply(),
         "navigate" => navigate_reply(&value),
         "scroll" => scroll_reply(&value),
+        "view" => view_reply(&value),
         "shot" => shot_reply(&value),
         other => fail(&format!("unknown command: {other}")),
     }
@@ -569,6 +570,11 @@ fn info_reply() -> String {
         "row_height": row_h,
         "header_height": view.as_ref().map(|view| json!(view.header_h)).unwrap_or(Value::Null),
         "columns": columns,
+        "view": view.as_ref().map(|view| json!(view.mode)).unwrap_or(Value::Null),
+        "cell_w": view.as_ref().map(|view| json!(view.cell_w)).unwrap_or(Value::Null),
+        "cell_h": view.as_ref().map(|view| json!(view.cell_h)).unwrap_or(Value::Null),
+        "icon_px": view.as_ref().map(|view| json!(view.icon_px)).unwrap_or(Value::Null),
+        "grid_columns": view.as_ref().map(|view| json!(view.grid_columns)).unwrap_or(Value::Null),
         "main_hwnd": hwnd_bits(main),
         "list_hwnd": hwnd_bits(list),
     }))
@@ -600,6 +606,20 @@ fn navigate_reply(value: &Value) -> String {
         }
     }
     finish(body)
+}
+
+fn view_reply(value: &Value) -> String {
+    let Some(mode) = value.get("mode").and_then(|item| item.as_str()).filter(|mode| !mode.is_empty()) else {
+        return fail("view needs a mode");
+    };
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    match channel_mode(hwnd, mode) {
+        Ok(view) => finish(visible_body(&view)),
+        Err(message) => fail(&message),
+    }
 }
 
 fn scroll_reply(value: &Value) -> String {
@@ -718,12 +738,18 @@ fn visible_body(view: &ChannelView) -> Value {
     let rows: Vec<Value> = view
         .rows
         .iter()
-        .map(|row| json!({"index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder}))
+        .map(|row| json!({"index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder, "row": row.row, "col": row.col}))
         .collect();
     json!({
         "kind": "native",
         "path": view.path,
+        "view": view.mode,
+        "cell_w": view.cell_w,
+        "cell_h": view.cell_h,
+        "icon_px": view.icon_px,
+        "columns": view.grid_columns,
         "start": view.visible_start,
+        "end": view.visible_end,
         "count": rows.len(),
         "total": view.total,
         "rows": rows,

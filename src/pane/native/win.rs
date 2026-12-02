@@ -16,6 +16,7 @@ use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, Kind, List
 use crate::pane::native::icons::{self, IconState, RowAsk, WM_NATIVE_ICON};
 use crate::pane::native::format::{format_filetime, format_size};
 use crate::pane::native::kind::{self, list_kind, ListKind};
+use crate::pane::native::grid::{self, Mode};
 use crate::pane::native::layout::{
     self, anchor_row, autofit_span, clamp_hscroll, clamp_top, content_width, hit_test, hover_rows, invalidate_rects, list_colors, metrics, move_cursor, next_sort, page_rows, row_invalidate_rect, row_look,
     row_style, rows_touching, scroll_paint, update_covers_most, visible_band, wheel_rows, BlitBand, Cursor, FullReason, Hit, Move, PxRect, ScrollBox, ScrollPaint,
@@ -98,6 +99,10 @@ struct State {
     icon_force: bool,
     /// Last scheduled prefetch window: start, end, generation, pixel size.
     icon_span: (u32, u32, u64, u32),
+    /// Details, or one of the four icon sizes. Kept for this pane until the session ends.
+    view: Mode,
+    /// Leftover Ctrl+wheel delta, in the same units as a notch of 120.
+    mode_carry: i32,
 }
 
 impl State {
@@ -143,8 +148,21 @@ impl State {
             icons_timed: false,
             icon_force: true,
             icon_span: (0, 0, 0, 0),
+            view: saved_mode(pane),
+            mode_carry: 0,
         }
     }
+
+    fn icon(&self) -> bool {
+        self.view.is_icon()
+    }
+}
+
+fn saved_mode(pane: usize) -> Mode {
+    crate::app(|a| {
+        let (mode, icon) = a.s.views.get(pane).copied().unwrap_or((4, 16));
+        grid::from_shell(mode, icon).unwrap_or(Mode::Details)
+    })
 }
 
 fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -694,7 +712,12 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
             return true;
         }
         if key == VK_LEFT || key == VK_RIGHT {
-            hscroll_key(hwnd, if key == VK_LEFT { -48 } else { 48 });
+            let icon = with_state(hwnd, |st| st.icon()).unwrap_or(false);
+            if icon {
+                move_icon(hwnd, if key == VK_LEFT { grid::Step::Left } else { grid::Step::Right });
+            } else {
+                hscroll_key(hwnd, if key == VK_LEFT { -48 } else { 48 });
+            }
             return true;
         }
         if key == VK_F2 {
@@ -748,6 +771,19 @@ fn fallback_key(hwnd: HWND, gesture: Gesture, repeat: bool) -> bool {
 }
 
 fn move_key(hwnd: HWND, mv: Move) {
+    let icon = with_state(hwnd, |st| st.icon()).unwrap_or(false);
+    if icon {
+        let step = match mv {
+            Move::Up => grid::Step::Up,
+            Move::Down => grid::Step::Down,
+            Move::PageUp => grid::Step::PageUp,
+            Move::PageDown => grid::Step::PageDown,
+            Move::Home => grid::Step::Home,
+            Move::End => grid::Step::End,
+        };
+        move_icon(hwnd, step);
+        return;
+    }
     let before = with_state(hwnd, |st| {
         let old_focus = st.focus;
         let old_top = st.top;
@@ -773,6 +809,119 @@ fn hscroll_key(hwnd: HWND, delta: i32) {
     sync_bars(hwnd);
     invalidate_full(hwnd, "scroll");
     let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+struct IconGeom {
+    grid: grid::Grid,
+    page_rows: usize,
+    body_h: i32,
+}
+
+fn icon_geom(hwnd: HWND, st: &State) -> IconGeom {
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let grid = grid::layout(st.view, st.dpi, rc.right, st.rows.len());
+    let body_h = rc.bottom.max(0);
+    IconGeom { page_rows: grid::full_rows(body_h, grid.cell_h), body_h, grid }
+}
+
+fn reflow_icon(hwnd: HWND, st: &mut State) {
+    let g = icon_geom(hwnd, st);
+    st.scroll_x = 0;
+    st.top = grid::reflow_top(st.top, st.focus, st.rows.len(), g.grid.columns, g.page_rows);
+    st.anchor = st.rows.get(st.top).copied();
+    st.icon_force = true;
+}
+
+fn move_icon(hwnd: HWND, step: grid::Step) {
+    let before = with_state(hwnd, |st| {
+        let g = icon_geom(hwnd, st);
+        let old = (st.top, st.focus);
+        let focus = grid::move_item(st.focus, st.rows.len(), g.grid.columns, g.page_rows, step);
+        st.focus = focus;
+        st.top = grid::reveal_top(focus, st.top, st.rows.len(), g.grid.columns, g.page_rows);
+        st.anchor = st.rows.get(st.top).copied();
+        old
+    });
+    if let Some((old_top, old_focus)) = before {
+        finish_scroll(hwnd, old_top, old_focus);
+    }
+    let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+fn on_mode_wheel(hwnd: HWND, delta: i32) {
+    if route::route(Gesture::Wheel) != Route::Handle {
+        return;
+    }
+    let next = with_state(hwnd, |st| {
+        let notches = grid::take_notches(&mut st.mode_carry, delta);
+        if notches == 0 {
+            return None;
+        }
+        let mode = grid::step(st.view, notches);
+        (mode != st.view).then_some(mode)
+    })
+    .flatten();
+    if let Some(mode) = next {
+        apply_mode(hwnd, mode);
+    }
+}
+
+fn apply_mode(hwnd: HWND, mode: Mode) {
+    let pane = with_state(hwnd, |st| {
+        if st.view == mode {
+            return None;
+        }
+        st.view = mode;
+        st.scroll_x = 0;
+        st.icon_force = true;
+        st.icon_span = (0, 0, 0, 0);
+        st.icons_timed = false;
+        if mode.is_icon() {
+            let g = icon_geom(hwnd, st);
+            st.top = grid::top_for_focus(st.focus, st.rows.len(), g.grid.columns, g.page_rows);
+        } else {
+            let page = body_page(hwnd, st.dpi);
+            st.top = layout::reveal(st.focus, st.focus, page, st.rows.len());
+        }
+        st.anchor = st.rows.get(st.top).copied();
+        if let Some(renderer) = st.renderer.as_mut() {
+            renderer.drop_shell();
+        }
+        icons::bump_pixel_generation();
+        Some(st.pane)
+    })
+    .flatten();
+    if let Some(pane) = pane {
+        let (shell_mode, icon) = mode.shell();
+        crate::app(|app| {
+            if pane < app.s.views.len() {
+                app.s.views[pane] = (shell_mode, icon);
+            }
+        });
+    }
+    invalidate_full(hwnd, "view");
+    sync_bars(hwnd);
+    let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+/// The pane's drawn mode, as the shell `(mode, icon size)` pair. `None` when this hwnd is not showing.
+pub(crate) fn mode_pair(pane: usize) -> Option<(i32, i32)> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| st.view.shell())
+}
+
+/// View menu and the harness. Session memory only: folder-view persistence is a later change.
+pub(crate) fn set_pane_mode(pane: usize, mode: Mode) -> bool {
+    if !showing(pane) {
+        return false;
+    }
+    let hwnd = native_hwnd(pane);
+    if hwnd.0.is_null() {
+        return false;
+    }
+    apply_mode(hwnd, mode);
+    true
 }
 
 static PENDING_TOP: Mutex<Option<(usize, String)>> = Mutex::new(None);
@@ -868,6 +1017,9 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     st.icon_force = true;
                     icons::bump_pixel_generation();
                 }
+                if st.icon() {
+                    reflow_icon(hwnd, st);
+                }
             });
             sync_bars(hwnd);
             invalidate_full(hwnd, if msg == WM_DPICHANGED { "dpi" } else { "size" });
@@ -919,7 +1071,13 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            on_wheel(hwnd, ((wp.0 >> 16) & 0xffff) as u16 as i16 as i32);
+            let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as i32;
+            let keys = (wp.0 & 0xffff) as u32;
+            if keys & MK_CONTROL.0 != 0 {
+                on_mode_wheel(hwnd, delta);
+            } else {
+                on_wheel(hwnd, delta);
+            }
             LRESULT(0)
         }
         WM_VSCROLL => {
@@ -1134,8 +1292,15 @@ fn apply_model(hwnd: HWND, st: &mut State, model: ListModel) {
     let mut rc = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
     let m = metrics(st.dpi);
-    let page = page_rows((rc.bottom - m.header_h).max(0), m.row_h);
-    st.top = anchor_row(&st.rows, st.anchor, page);
+    if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let page_items = g.page_rows.saturating_mul(g.grid.columns.max(1)).max(1);
+        let raw = anchor_row(&st.rows, st.anchor, page_items);
+        st.top = grid::reflow_top(raw, st.focus, st.rows.len(), g.grid.columns, g.page_rows);
+    } else {
+        let page = page_rows((rc.bottom - m.header_h).max(0), m.row_h);
+        st.top = anchor_row(&st.rows, st.anchor, page);
+    }
     if st.rows.is_empty() {
         st.focus = 0;
     } else if st.focus >= st.rows.len() {
@@ -1418,9 +1583,15 @@ fn on_wheel(hwnd: HWND, delta: i32) {
     let before = with_state(hwnd, |st| {
         let old = (st.top, st.focus);
         let steps = wheel_rows(&mut st.wheel, delta, lines);
-        let page = body_page(hwnd, st.dpi);
-        let delta_rows = if lines < 0 { steps * page as i32 } else { steps };
-        scroll_rows(st, delta_rows, page);
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            let delta_rows = if lines < 0 { steps * g.page_rows as i32 } else { steps * lines.max(0) };
+            scroll_icon(st, delta_rows, &g);
+        } else {
+            let page = body_page(hwnd, st.dpi);
+            let delta_rows = if lines < 0 { steps * page as i32 } else { steps };
+            scroll_rows(st, delta_rows, page);
+        }
         old
     });
     if let Some((old_top, old_focus)) = before {
@@ -1439,32 +1610,62 @@ fn on_vscroll(hwnd: HWND, code: u32) {
     }
     let before = with_state(hwnd, |st| {
         let old = (st.top, st.focus);
-        let page = body_page(hwnd, st.dpi);
-        let count = st.rows.len();
-        let mut info = scroll_info(st.top as i32, count as i32, page as u32);
-        if bar_is(code, SB_THUMBTRACK) || bar_is(code, SB_THUMBPOSITION) {
-            info.fMask = SIF_TRACKPOS;
-            unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut info); }
-            st.top = clamp_top(info.nTrackPos.max(0) as usize, count, page);
-        } else {
-            let delta: i32 = if bar_is(code, SB_LINEUP) {
-                -1
-            } else if bar_is(code, SB_LINEDOWN) {
-                1
-            } else if bar_is(code, SB_PAGEUP) {
-                -(page as i32)
-            } else if bar_is(code, SB_PAGEDOWN) {
-                page as i32
-            } else if bar_is(code, SB_TOP) {
-                i32::MIN / 4
-            } else if bar_is(code, SB_BOTTOM) {
-                i32::MAX / 4
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            let columns = g.grid.columns.max(1);
+            let rows = g.grid.rows.max(1);
+            if bar_is(code, SB_THUMBTRACK) || bar_is(code, SB_THUMBPOSITION) {
+                let mut info = scroll_info((st.top / columns) as i32, rows as i32, g.page_rows as u32);
+                info.fMask = SIF_TRACKPOS;
+                unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut info); }
+                st.top = grid::clamp_top((info.nTrackPos.max(0) as usize).saturating_mul(columns), st.rows.len(), columns, g.page_rows);
+                st.anchor = st.rows.get(st.top).copied();
             } else {
-                0
-            };
-            scroll_rows(st, delta, page);
+                let delta: i32 = if bar_is(code, SB_LINEUP) {
+                    -1
+                } else if bar_is(code, SB_LINEDOWN) {
+                    1
+                } else if bar_is(code, SB_PAGEUP) {
+                    -(g.page_rows as i32)
+                } else if bar_is(code, SB_PAGEDOWN) {
+                    g.page_rows as i32
+                } else if bar_is(code, SB_TOP) {
+                    i32::MIN / 4
+                } else if bar_is(code, SB_BOTTOM) {
+                    i32::MAX / 4
+                } else {
+                    0
+                };
+                scroll_icon(st, delta, &g);
+            }
+        } else {
+            let page = body_page(hwnd, st.dpi);
+            let count = st.rows.len();
+            let mut info = scroll_info(st.top as i32, count as i32, page as u32);
+            if bar_is(code, SB_THUMBTRACK) || bar_is(code, SB_THUMBPOSITION) {
+                info.fMask = SIF_TRACKPOS;
+                unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut info); }
+                st.top = clamp_top(info.nTrackPos.max(0) as usize, count, page);
+            } else {
+                let delta: i32 = if bar_is(code, SB_LINEUP) {
+                    -1
+                } else if bar_is(code, SB_LINEDOWN) {
+                    1
+                } else if bar_is(code, SB_PAGEUP) {
+                    -(page as i32)
+                } else if bar_is(code, SB_PAGEDOWN) {
+                    page as i32
+                } else if bar_is(code, SB_TOP) {
+                    i32::MIN / 4
+                } else if bar_is(code, SB_BOTTOM) {
+                    i32::MAX / 4
+                } else {
+                    0
+                };
+                scroll_rows(st, delta, page);
+            }
+            st.anchor = st.rows.get(st.top).copied();
         }
-        st.anchor = st.rows.get(st.top).copied();
         old
     });
     if let Some((old_top, old_focus)) = before {
@@ -1474,7 +1675,7 @@ fn on_vscroll(hwnd: HWND, code: u32) {
 }
 
 fn on_hscroll(hwnd: HWND, code: u32) {
-    if bar_is(code, SB_ENDSCROLL) {
+    if bar_is(code, SB_ENDSCROLL) || with_state(hwnd, |st| st.icon()).unwrap_or(false) {
         return;
     }
     with_state(hwnd, |st| {
@@ -1507,6 +1708,26 @@ fn on_hscroll(hwnd: HWND, code: u32) {
     // The header moves with the columns, so this is not a body blit.
     sync_bars(hwnd);
     invalidate_full(hwnd, "scroll");
+}
+
+fn scroll_icon(st: &mut State, delta_rows: i32, g: &IconGeom) {
+    let columns = g.grid.columns.max(1);
+    let row = st.top / columns;
+    let next = if delta_rows < 0 { row.saturating_sub((-delta_rows) as usize) } else { row.saturating_add(delta_rows as usize) };
+    st.top = grid::clamp_top(next.saturating_mul(columns), st.rows.len(), columns, g.page_rows);
+    st.anchor = st.rows.get(st.top).copied();
+    let count = st.rows.len();
+    if count == 0 {
+        st.focus = 0;
+        return;
+    }
+    let page_items = g.page_rows.saturating_mul(columns).max(1);
+    let last = st.top.saturating_add(page_items).saturating_sub(1);
+    if st.focus < st.top {
+        st.focus = st.top;
+    } else if st.focus > last {
+        st.focus = last.min(count - 1);
+    }
 }
 
 fn scroll_rows(st: &mut State, delta: i32, page: usize) {
@@ -1546,16 +1767,31 @@ fn sync_bars(hwnd: HWND) {
     with_state(hwnd, |st| {
         let mut rc = RECT::default();
         let _ = unsafe { GetClientRect(hwnd, &mut rc) };
-        let page = body_page(hwnd, st.dpi);
-        st.top = clamp_top(st.top, st.rows.len(), page);
-        let mut info = scroll_info(st.top as i32, st.rows.len() as i32, page as u32);
-        unsafe { SetScrollInfo(hwnd, SB_VERT, &info, true) };
-        let content = content_width(&st.widths);
-        st.scroll_x = clamp_hscroll(st.scroll_x, content, rc.right);
-        info.nMax = (content - 1).max(0);
-        info.nPage = rc.right.max(1) as u32;
-        info.nPos = st.scroll_x;
-        unsafe { SetScrollInfo(hwnd, SB_HORZ, &info, true) };
+        let mut info;
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            let columns = g.grid.columns.max(1);
+            st.top = grid::clamp_top(st.top, st.rows.len(), columns, g.page_rows);
+            st.scroll_x = 0;
+            let rows = g.grid.rows.max(1);
+            info = scroll_info((st.top / columns) as i32, rows as i32, g.page_rows as u32);
+            unsafe { SetScrollInfo(hwnd, SB_VERT, &info, true) };
+            info.nMax = 0;
+            info.nPage = 1;
+            info.nPos = 0;
+            unsafe { SetScrollInfo(hwnd, SB_HORZ, &info, true) };
+        } else {
+            let page = body_page(hwnd, st.dpi);
+            st.top = clamp_top(st.top, st.rows.len(), page);
+            info = scroll_info(st.top as i32, st.rows.len() as i32, page as u32);
+            unsafe { SetScrollInfo(hwnd, SB_VERT, &info, true) };
+            let content = content_width(&st.widths);
+            st.scroll_x = clamp_hscroll(st.scroll_x, content, rc.right);
+            info.nMax = (content - 1).max(0);
+            info.nPage = rc.right.max(1) as u32;
+            info.nPos = st.scroll_x;
+            unsafe { SetScrollInfo(hwnd, SB_HORZ, &info, true) };
+        }
     });
 }
 
@@ -1567,12 +1803,22 @@ fn body_page(hwnd: HWND, dpi: i32) -> usize {
 }
 
 fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
+    if st.icon() {
+        let g = icon_geom(hwnd, st);
+        return match grid::hit_cell(x, y, st.top, &g.grid) {
+            Some(index) => Hit::Row(index),
+            None => Hit::None,
+        };
+    }
     let _ = hwnd;
     let m = metrics(st.dpi);
     hit_test(x, y, st.scroll_x, st.top, &m, &st.widths, st.rows.len())
 }
 
 fn cursor_on_divider(hwnd: HWND) -> bool {
+    if with_state(hwnd, |st| st.icon()).unwrap_or(false) {
+        return false;
+    }
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt) }.is_err() {
         return false;
@@ -1642,16 +1888,25 @@ fn finish_scroll(hwnd: HWND, old_top: usize, old_focus: usize) {
     };
     let step = with_state(hwnd, |st| {
         let m = metrics(st.dpi);
-        let delta_rows = st.top as i32 - old_top as i32;
         let focus_changed = st.focus != old_focus;
-        if delta_rows == 0 {
-            return ScrollStep::Stay(focus_changed);
-        }
         let can = st.renderer.as_ref().is_some_and(|renderer| renderer.can_shift()) && !st.paint_all;
         let force = if can { None } else { Some(FullReason::Blocked(if st.renderer.is_none() { "device" } else { "data" })) };
-        let view = ScrollBox { row_h: m.row_h, header_h: m.header_h, client_w: rc.right, client_h: rc.bottom, inflate: m.inflate };
-        let delta_px = delta_rows.saturating_mul(m.row_h);
-        ScrollStep::Move { paint: scroll_paint(delta_px, view, force), focus_changed, new_focus: st.focus }
+        let paint = if st.icon() {
+            let g = icon_geom(hwnd, st);
+            if st.top == old_top {
+                return ScrollStep::Stay(focus_changed);
+            }
+            grid::scroll_delta(old_top, st.top, g.grid.columns, g.grid.cell_h, rc.right, rc.bottom, m.inflate, force)
+        } else {
+            let delta_rows = st.top as i32 - old_top as i32;
+            if delta_rows == 0 {
+                return ScrollStep::Stay(focus_changed);
+            }
+            let view = ScrollBox { row_h: m.row_h, header_h: m.header_h, client_w: rc.right, client_h: rc.bottom, inflate: m.inflate };
+            let delta_px = delta_rows.saturating_mul(m.row_h);
+            scroll_paint(delta_px, view, force)
+        };
+        ScrollStep::Move { paint, focus_changed, new_focus: st.focus }
     });
     match step {
         None => invalidate_full(hwnd, "scroll"),
@@ -1712,6 +1967,19 @@ fn invalidate_rows(hwnd: HWND, rows: &[Option<usize>], why: &'static str) {
             return None;
         }
         mark_paint(st, why, false);
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            let inflate = metrics(st.dpi).inflate;
+            let mut out = Vec::new();
+            for row in rows.iter().copied().flatten() {
+                if let Some(rect) = grid::dirty_rect(row, st.top, &g.grid, rc.right, rc.bottom, inflate) {
+                    if !out.contains(&rect) {
+                        out.push(rect);
+                    }
+                }
+            }
+            return Some(out);
+        }
         let m = metrics(st.dpi);
         Some(invalidate_rects(rows, st.top, &m, rc.right, rc.bottom))
     })
@@ -1743,13 +2011,21 @@ fn schedule_from(hwnd: HWND, st: &mut State) {
     let m = metrics(st.dpi);
     let mut rc = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
-    let body = (rc.bottom - m.header_h).max(0);
-    let page = page_rows(body, m.row_h).max(1);
     let count = st.rows.len();
-    let (v0, v1) = visible_band(st.top, body, m.row_h, count);
+    let (body, page, v0, v1, px) = if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, count);
+        let page = g.page_rows.saturating_mul(g.grid.columns.max(1)).max(1);
+        (g.body_h, page, range.start, range.end, g.grid.icon.max(1) as u32)
+    } else {
+        let body = (rc.bottom - m.header_h).max(0);
+        let page = page_rows(body, m.row_h).max(1);
+        let (v0, v1) = visible_band(st.top, body, m.row_h, count);
+        (body, page, v0, v1, icons::icon_px(st.dpi))
+    };
+    let _ = body;
     let p0 = v0.saturating_sub(page);
     let p1 = v1.saturating_add(page).min(count);
-    let px = icons::icon_px(st.dpi);
     let span = (p0 as u32, p1 as u32, st.icon_gen, px);
     if st.icon_span == span && !st.icon_force {
         return;
@@ -1775,11 +2051,24 @@ fn schedule_from(hwnd: HWND, st: &mut State) {
 }
 
 fn icon_band(hwnd: HWND, st: &State) -> (usize, usize) {
+    if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, st.rows.len());
+        return (range.start, range.end);
+    }
     let m = metrics(st.dpi);
     let mut rc = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
     let body = (rc.bottom - m.header_h).max(0);
     visible_band(st.top, body, m.row_h, st.rows.len())
+}
+
+fn icon_edge(st: &State) -> u32 {
+    if st.icon() { px_icon(st) } else { icons::icon_px(st.dpi) }
+}
+
+fn px_icon(st: &State) -> u32 {
+    crate::px(st.dpi, st.view.icon_dip()).max(1) as u32
 }
 
 fn icon_at(st: &State, row: usize, px: u32) -> IconState {
@@ -1807,7 +2096,7 @@ fn apply_icons(hwnd: HWND) {
         if refresh {
             st.icon_force = true;
         }
-        let px = icons::icon_px(st.dpi);
+        let px = icon_edge(st);
         let (v0, v1) = icon_band(hwnd, st);
         let mut rows = Vec::new();
         for row in v0..v1 {
@@ -1851,7 +2140,7 @@ fn icons_ready(hwnd: HWND, st: &State) -> bool {
     if v0 == v1 {
         return false;
     }
-    let px = icons::icon_px(st.dpi);
+    let px = icon_edge(st);
     (v0..v1).all(|row| icons::icon_settled(icon_at(st, row, px)))
 }
 
@@ -1887,8 +2176,9 @@ fn paint(hwnd: HWND) {
         st.paint_all = false;
         st.paint_why = "";
         let m = metrics(st.dpi);
-        let header_hit = update.top < m.header_h && update.bottom > 0;
-        (all, why, blit, m.header_h, header_hit, update)
+        let header_h = if st.icon() { 0 } else { m.header_h };
+        let header_hit = !st.icon() && update.top < m.header_h && update.bottom > 0;
+        (all, why, blit, header_h, header_hit, update)
     });
     let Some((mut all, why, blit, header_h, header_hit, update)) = decided else {
         unsafe { let _ = DeleteObject(region.into()); }
@@ -1904,22 +2194,36 @@ fn paint(hwnd: HWND) {
     }
     let planned = with_state(hwnd, |st| {
         let m = metrics(st.dpi);
+        let icon = st.icon();
+        let g = icon.then(|| icon_geom(hwnd, st));
         let rows = if all {
-            let (start, end) = visible_band(st.top, (rc.bottom - m.header_h).max(0), m.row_h, st.rows.len());
-            (start..end).collect::<Vec<_>>()
+            if let Some(g) = g.as_ref() {
+                let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, st.rows.len());
+                (range.start..range.end).collect::<Vec<_>>()
+            } else {
+                let (start, end) = visible_band(st.top, (rc.bottom - m.header_h).max(0), m.row_h, st.rows.len());
+                (start..end).collect::<Vec<_>>()
+            }
+        } else if let Some(g) = g.as_ref() {
+            grid::cells_touching(&[update], st.top, &g.grid, rc.right, rc.bottom)
         } else if kind == COMPLEXREGION {
             visible_rows_in_region(region, st.top, st.rows.len(), &m, rc.right, rc.bottom)
         } else {
             rows_touching(&[update], st.top, st.rows.len(), &m, rc.right, rc.bottom)
         };
-        let header = all || header_hit;
+        let header = !icon && (all || header_hit);
         let mut clips = Vec::new();
         if !all {
             if header {
                 clips.push(PxRect { left: 0, top: 0, right: rc.right, bottom: m.header_h.max(1) });
             }
             for &row in &rows {
-                if let Some(rect) = row_invalidate_rect(row, st.top, &m, rc.right, rc.bottom) {
+                let rect = if let Some(g) = g.as_ref() {
+                    grid::dirty_rect(row, st.top, &g.grid, rc.right, rc.bottom, m.inflate)
+                } else {
+                    row_invalidate_rect(row, st.top, &m, rc.right, rc.bottom)
+                };
+                if let Some(rect) = rect {
                     clips.push(rect);
                 }
             }
@@ -1998,7 +2302,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
             let attrs = item.map(|item| item.attrs).unwrap_or(0);
             let link = item.is_some_and(|item| item.kind == Kind::Link);
             let hidden = icons::is_hidden(attrs);
-            let px = icons::icon_px(st.dpi);
+            let px = icon_edge(st);
             let icon = row_icon(&st.path, &String::from_utf16_lossy(&name), attrs, link, px);
             let (icon_index, icon_overlay, icon_ready) = match icon {
                 IconState::Ready(id) => (id.index, id.overlay, true),
@@ -2030,18 +2334,24 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
     } else {
         None
     };
+    let icon_view = st.icon();
+    let g = icon_view.then(|| grid::layout(st.view, st.dpi, width, st.rows.len()));
     Frame {
         rows,
         view_top: st.top,
         widths: st.widths,
-        scroll_x: st.scroll_x,
-        header_h: m.header_h,
-        row_h: m.row_h,
+        scroll_x: if icon_view { 0 } else { st.scroll_x },
+        header_h: if icon_view { 0 } else { m.header_h },
+        row_h: g.as_ref().map(|g| g.cell_h).unwrap_or(m.row_h),
         radius: m.radius,
-        icon: m.icon,
+        icon: g.as_ref().map(|g| g.icon).unwrap_or(m.icon),
         icon_gap: m.icon_gap,
         pad_x: m.pad_x,
         client_w: width,
+        icon_view,
+        columns: g.as_ref().map(|g| g.columns).unwrap_or(1),
+        cell_w: g.as_ref().map(|g| g.cell_w).unwrap_or(0),
+        label_lines: g.as_ref().map(|g| g.lines).unwrap_or(1),
         colors: list_colors(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed)),
         sort: st.sort,
         headers: header_texts(),
@@ -2067,6 +2377,8 @@ pub(crate) struct ChannelRow {
     pub kind: String,
     pub size: String,
     pub folder: bool,
+    pub row: usize,
+    pub col: usize,
 }
 
 /// Snapshot of one drawn list. `None` from [`channel_view`] means the hwnd is not ours.
@@ -2077,6 +2389,7 @@ pub(crate) struct ChannelView {
     pub top: usize,
     pub total: usize,
     pub visible_start: usize,
+    pub visible_end: usize,
     pub rows: Vec<ChannelRow>,
     pub painted: bool,
     pub listing_complete: bool,
@@ -2086,6 +2399,13 @@ pub(crate) struct ChannelView {
     pub row_h: i32,
     pub header_h: i32,
     pub widths: [i32; 4],
+    /// `details`, `small`, `medium`, `large`, or `extra`.
+    pub mode: String,
+    pub cell_w: i32,
+    pub cell_h: i32,
+    pub icon_px: i32,
+    /// Grid columns. Details is 1: each row is one cell.
+    pub grid_columns: usize,
 }
 
 impl ChannelView {
@@ -2121,6 +2441,16 @@ pub(crate) fn flush_list(hwnd: HWND) {
     unsafe { let _ = UpdateWindow(hwnd); }
 }
 
+pub(crate) fn channel_mode(hwnd: HWND, name: &str) -> std::result::Result<ChannelView, String> {
+    let mode = grid::parse(name).ok_or_else(|| "view mode must be details, small, medium, large, or extra".to_string())?;
+    if with_state(hwnd, |_| ()).is_none() {
+        return Err("native list is not showing".to_string());
+    }
+    apply_mode(hwnd, mode);
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
 pub(crate) fn channel_view(hwnd: HWND) -> Option<ChannelView> {
     with_state(hwnd, |st| view_of(hwnd, st))
 }
@@ -2133,7 +2463,13 @@ pub(crate) fn channel_scroll(hwnd: HWND, how: ChannelScroll) -> std::result::Res
         let count = st.rows.len();
         let next = match &how {
             ChannelScroll::Delta(delta) => {
-                if *delta < 0 {
+                if st.icon() {
+                    let g = icon_geom(hwnd, st);
+                    let columns = g.grid.columns.max(1);
+                    let row = old_top / columns;
+                    let moved = if *delta < 0 { row.saturating_sub((-*delta) as usize) } else { row.saturating_add(*delta as usize) };
+                    grid::clamp_top(moved.saturating_mul(columns), count, columns, g.page_rows)
+                } else if *delta < 0 {
                     st.top.saturating_sub((-*delta) as usize)
                 } else {
                     st.top.saturating_add(*delta as usize)
@@ -2147,7 +2483,17 @@ pub(crate) fn channel_scroll(hwnd: HWND, how: ChannelScroll) -> std::result::Res
             }
             ChannelScroll::Name(name) => find_name(st, name).ok_or_else(|| format!("no row named {name}"))?,
         };
-        st.top = clamp_top(next, count, page);
+        st.top = if st.icon() {
+            match &how {
+                ChannelScroll::Delta(_) => next,
+                _ => {
+                    let g = icon_geom(hwnd, st);
+                    grid::top_for_focus(next, count, g.grid.columns, g.page_rows)
+                }
+            }
+        } else {
+            clamp_top(next, count, page)
+        };
         st.anchor = st.rows.get(st.top).copied();
         Ok((old_top, old_focus))
     });
@@ -2173,7 +2519,12 @@ pub(crate) fn channel_focus(hwnd: HWND, how: ChannelPick) -> std::result::Result
         let old = st.focus;
         let old_top = st.top;
         st.focus = index;
-        st.top = layout::reveal(st.focus, st.top, page, count);
+        st.top = if st.icon() {
+            let g = icon_geom(hwnd, st);
+            grid::reveal_top(st.focus, st.top, count, g.grid.columns, g.page_rows)
+        } else {
+            layout::reveal(st.focus, st.top, page, count)
+        };
         st.anchor = st.rows.get(st.top).copied();
         Ok((old, index, old_top, st.top))
     });
@@ -2203,8 +2554,16 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
     let m = metrics(st.dpi);
     let mut rc = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
-    let body_h = (rc.bottom - m.header_h).max(0);
-    let (start, end) = on_screen(st.top, body_h, m.row_h, st.rows.len());
+    let icon = st.icon();
+    let g = icon.then(|| icon_geom(hwnd, st));
+    let (start, end, cell_w, cell_h, icon_px, columns, header_h, row_h) = if let Some(g) = g.as_ref() {
+        let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, st.rows.len());
+        (range.start, range.end, g.grid.cell_w, g.grid.cell_h, g.grid.icon, g.grid.columns, 0, g.grid.cell_h)
+    } else {
+        let body_h = (rc.bottom - m.header_h).max(0);
+        let (start, end) = on_screen(st.top, body_h, m.row_h, st.rows.len());
+        (start, end, rc.right.max(0), m.row_h, icons::icon_px(st.dpi) as i32, 1, m.header_h, m.row_h)
+    };
     let mut rows = Vec::new();
     if let Some(model) = st.model.as_ref() {
         let listing = model.listing();
@@ -2215,6 +2574,7 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
             let folder = item.is_some_and(|item| item.is_dir != 0);
             let name = listing.name(index).unwrap_or_default();
             let written = item.map(|item| item.written).unwrap_or(0);
+            let (cell_row, cell_col) = if columns <= 1 { (row, 0) } else { grid::cell_of(row, columns) };
             rows.push(ChannelRow {
                 index: row,
                 name,
@@ -2222,8 +2582,10 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
                 kind: model.type_label(index).to_string(),
                 size: format_size(item.map(|item| item.size).unwrap_or(0), folder, None),
                 folder,
+                row: cell_row,
+                col: cell_col,
             });
-            if rows.len() == 200 {
+            if rows.len() == 4096 {
                 break;
             }
         }
@@ -2243,15 +2605,21 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
         top: st.top,
         total: st.rows.len(),
         visible_start: start,
+        visible_end: end,
         rows,
         painted,
         listing_complete,
         types_ready,
         failed: st.failed,
         dpi: st.dpi,
-        row_h: m.row_h,
-        header_h: m.header_h,
+        row_h,
+        header_h,
         widths: st.widths,
+        mode: st.view.name().to_string(),
+        cell_w,
+        cell_h,
+        icon_px,
+        grid_columns: columns,
     }
 }
 

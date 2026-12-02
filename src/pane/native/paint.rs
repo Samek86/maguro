@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN};
@@ -61,6 +61,12 @@ pub(crate) struct Frame {
     pub icon_gap: i32,
     pub pad_x: i32,
     pub client_w: i32,
+    /// Icon view. Details leaves this false and ignores the cell fields.
+    pub icon_view: bool,
+    pub columns: usize,
+    pub cell_w: i32,
+    /// 1 for small-icon tiles, 2 for medium and larger.
+    pub label_lines: u8,
     pub colors: ListColors,
     pub sort: SortSpec,
     pub headers: [String; 4],
@@ -75,6 +81,8 @@ pub(crate) struct Renderer {
     head: IDWriteTextFormat,
     size_meta: IDWriteTextFormat,
     size_head: IDWriteTextFormat,
+    tile: IDWriteTextFormat,
+    label: IDWriteTextFormat,
     bg: ID2D1SolidColorBrush,
     header: ID2D1SolidColorBrush,
     text: ID2D1SolidColorBrush,
@@ -86,6 +94,8 @@ pub(crate) struct Renderer {
     accent: ID2D1SolidColorBrush,
     folder: Option<ID2D1Bitmap>,
     file: Option<ID2D1Bitmap>,
+    /// Generic shell placeholders at the icon-view size. Keyed by (folder, px).
+    stocks: std::collections::HashMap<(u8, u32), ID2D1Bitmap>,
     /// Shell bitmaps for this device, keyed by image index, overlay, and pixel size.
     shell: std::collections::HashMap<(i32, u8, u32), ID2D1Bitmap>,
     dpi: i32,
@@ -127,6 +137,8 @@ enum TextRole {
     Head = 3,
     SizeMeta = 4,
     SizeHead = 5,
+    Tile = 6,
+    Label = 7,
 }
 
 /// Natural width for auto-fit. Wrapping is off, so this only has to be wider than a name.
@@ -141,6 +153,8 @@ struct TextFormats {
     head: IDWriteTextFormat,
     size_meta: IDWriteTextFormat,
     size_head: IDWriteTextFormat,
+    tile: IDWriteTextFormat,
+    label: IDWriteTextFormat,
 }
 
 impl Clone for TextFormats {
@@ -154,6 +168,8 @@ impl Clone for TextFormats {
             head: self.head.clone(),
             size_meta: self.size_meta.clone(),
             size_head: self.size_head.clone(),
+            tile: self.tile.clone(),
+            label: self.label.clone(),
         }
     }
 }
@@ -185,7 +201,24 @@ fn build_formats(dpi: i32, face: &'static str, version: u64) -> windows::core::R
         head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, false, body_px)?,
         size_meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, true, meta_px)?,
         size_head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, true, body_px)?,
+        tile: name_format(body_px, false)?,
+        label: name_format(body_px, true)?,
     })
+}
+
+/// Icon-view name. `wrap` is the two-line centred label. Otherwise one leading line.
+fn name_format(dip: f32, wrap: bool) -> windows::core::Result<IDWriteTextFormat> {
+    let format = text_format(DWRITE_FONT_WEIGHT_NORMAL, false, dip)?;
+    unsafe {
+        let _ = format.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
+        let _ = format.SetParagraphAlignment(if wrap { DWRITE_PARAGRAPH_ALIGNMENT_NEAR } else { DWRITE_PARAGRAPH_ALIGNMENT_CENTER });
+        let _ = format.SetTextAlignment(if wrap { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING });
+        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+        if let Ok(sign) = dw_factory().CreateEllipsisTrimmingSign(&format) {
+            let _ = format.SetTrimming(&trim, &sign);
+        }
+    }
+    Ok(format)
 }
 
 fn d2d_factory() -> &'static ID2D1Factory {
@@ -289,6 +322,8 @@ impl Renderer {
             head: formats.head,
             size_meta: formats.size_meta,
             size_head: formats.size_head,
+            tile: formats.tile,
+            label: formats.label,
             bg,
             header,
             text,
@@ -300,6 +335,7 @@ impl Renderer {
             accent,
             folder,
             file,
+            stocks: std::collections::HashMap::new(),
             shell: std::collections::HashMap::new(),
             dpi,
             dark_bg: colors.bg,
@@ -422,6 +458,8 @@ impl Renderer {
             self.head = formats.head;
             self.size_meta = formats.size_meta;
             self.size_head = formats.size_head;
+            self.tile = formats.tile;
+            self.label = formats.label;
         }
         self.cache.set_dpi(self.dpi);
     }
@@ -565,7 +603,17 @@ impl Renderer {
         }
     }
 
+    /// Drop device bitmaps after a mode change. The pixel cache keeps the bytes.
+    pub(crate) fn drop_shell(&mut self) {
+        self.shell.clear();
+        self.stocks.clear();
+    }
+
     fn rows(&mut self, frame: &Frame) {
+        if frame.icon_view {
+            self.icon_cells(frame);
+            return;
+        }
         for row in &frame.rows {
             let top = frame.header_h + (row.slot as i32 - frame.view_top as i32) * frame.row_h;
             let bottom = top + frame.row_h;
@@ -664,6 +712,93 @@ impl Renderer {
         }
     }
 
+    fn icon_cells(&mut self, frame: &Frame) {
+        let columns = frame.columns.max(1);
+        for row in &frame.rows {
+            let col = row.slot % columns;
+            let grid_row = row.slot / columns;
+            let top_row = frame.view_top / columns;
+            if grid_row < top_row {
+                continue;
+            }
+            let x = col as i32 * frame.cell_w;
+            let y = (grid_row - top_row) as i32 * frame.row_h;
+            self.cell_back(frame, row.look, x, y);
+            if frame.label_lines <= 1 {
+                self.tile_cell(frame, row, x, y);
+            } else {
+                self.grid_cell(frame, row, x, y);
+            }
+        }
+    }
+
+    fn cell_back(&self, frame: &Frame, look: RowLook, x: i32, y: i32) {
+        let fill = match look {
+            RowLook::Normal => return,
+            RowLook::Hover => &self.hover,
+            RowLook::SelectedFocus => &self.sel_focus,
+            RowLook::SelectedIdle => &self.sel_idle,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: d2rect(x as f32 + 1.0, y as f32 + 1.0, (x + frame.cell_w) as f32 - 1.0, (y + frame.row_h) as f32 - 1.0),
+            radiusX: frame.radius as f32,
+            radiusY: frame.radius as f32,
+        };
+        if rr.rect.bottom <= rr.rect.top || rr.rect.right <= rr.rect.left {
+            return;
+        }
+        unsafe { self.target.FillRoundedRectangle(&rr, fill) };
+    }
+
+    fn tile_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32) {
+        let icon = frame.icon.max(1);
+        let left = x + frame.pad_x;
+        self.draw_glyph(frame, row, left as f32, y as f32 + (frame.row_h - icon) as f32 / 2.0, icon);
+        let text_left = left + icon + frame.icon_gap;
+        let text_right = x + frame.cell_w - frame.pad_x;
+        let rect = d2rect(text_left as f32, y as f32, text_right as f32, (y + frame.row_h) as f32);
+        let brush = self.text.clone();
+        let text = String::from_utf16_lossy(&row.name);
+        self.draw_cached(&text, TextRole::Tile, rect, &brush);
+    }
+
+    fn grid_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32) {
+        let icon = frame.icon.max(1);
+        let pad = frame.pad_x.min(frame.cell_w / 4).max(1);
+        let gap = (frame.icon_gap / 2).max(1);
+        let glyph_x = x as f32 + (frame.cell_w - icon) as f32 / 2.0;
+        let glyph_y = y as f32 + pad as f32;
+        self.draw_glyph(frame, row, glyph_x, glyph_y, icon);
+        let text_top = glyph_y + icon as f32 + gap as f32;
+        let text_bottom = (y + frame.row_h - pad) as f32;
+        let rect = d2rect((x + pad) as f32, text_top, (x + frame.cell_w - pad) as f32, text_bottom);
+        let brush = self.text.clone();
+        let text = String::from_utf16_lossy(&row.name);
+        self.draw_cached(&text, TextRole::Label, rect, &brush);
+    }
+
+    fn draw_glyph(&mut self, _frame: &Frame, row: &RowPaint, x: f32, y: f32, icon: i32) {
+        let px = icon.max(1) as u32;
+        let shell = if row.icon_ready { self.shell_bitmap(row.icon_index, row.icon_overlay, px) } else { None };
+        let bitmap = shell.or_else(|| self.placeholder(row.dir, px));
+        let Some(bitmap) = bitmap else { return };
+        let dest = d2rect(x, y, x + icon as f32, y + icon as f32);
+        let opacity = if row.hidden { super::icons::GHOST_OPACITY } else { 1.0 };
+        unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
+    }
+
+    /// Generic shell folder or document at `px`, until the real icon arrives.
+    fn placeholder(&mut self, dir: bool, px: u32) -> Option<ID2D1Bitmap> {
+        let key = (u8::from(dir), px);
+        if let Some(bitmap) = self.stocks.get(&key) {
+            return Some(bitmap.clone());
+        }
+        let id = if dir { SIID_FOLDER } else { SIID_DOCNOASSOC };
+        let bitmap = stock_bitmap(&self.target, id, px)?;
+        self.stocks.insert(key, bitmap.clone());
+        Some(bitmap)
+    }
+
     fn role_format(&self, role: TextRole) -> &IDWriteTextFormat {
         match role {
             TextRole::Body => &self.body,
@@ -671,6 +806,8 @@ impl Renderer {
             TextRole::Head => &self.head,
             TextRole::SizeMeta => &self.size_meta,
             TextRole::SizeHead => &self.size_head,
+            TextRole::Tile => &self.tile,
+            TextRole::Label => &self.label,
         }
     }
 }

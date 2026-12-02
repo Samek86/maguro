@@ -28,6 +28,9 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_OVERLAYINDEX, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE, SHIL_LARGE,
     SHIL_SMALL,
 };
+
+/// `SHIL_JUMBO`. The windows binding this crate uses does not name it; the value is 4.
+const SHIL_JUMBO: i32 = 4;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON, PostMessageW};
 
@@ -37,7 +40,11 @@ use super::model::shared_ext;
 /// Current-generation bitmap cap. The older generation is dropped whole when this or [`BYTE_CAP`] is hit.
 pub(crate) const ITEM_CAP: usize = 512;
 /// Premultiplied BGRA bytes kept across both generations.
-pub(crate) const BYTE_CAP: usize = 4 * 1024 * 1024;
+/// A 16 px icon is 1 KiB. A 256 px jumbo icon is 256 KiB, so one extra-large
+/// viewport plus the prefetch band of distinct files is several megabytes.
+/// 24 MiB holds about 90 jumbo icons before the older generation is dropped.
+/// The current generation is kept even when it alone is over this cap.
+pub(crate) const BYTE_CAP: usize = 24 * 1024 * 1024;
 /// Explorer draws hidden icons faded. Half opacity in the Direct2D draw.
 pub(crate) const GHOST_OPACITY: f32 = 0.5;
 
@@ -56,6 +63,7 @@ pub(crate) enum ImageListKind {
     Small,
     Large,
     Extra,
+    Jumbo,
 }
 
 /// Sizes reported by the system image lists, in pixels.
@@ -64,6 +72,7 @@ pub(crate) struct ListSizes {
     pub small: u32,
     pub large: u32,
     pub extra: u32,
+    pub jumbo: u32,
 }
 
 /// Extension cache, or one lookup of the real path.
@@ -171,15 +180,22 @@ pub(crate) fn icon_px(dpi: i32) -> u32 {
 }
 
 /// Exact list size wins. Otherwise the smallest list that is larger than `target`, so the worker can downscale.
+/// 96 px large icons come from the 256 px jumbo list. A size past jumbo is scaled up from it.
 pub(crate) fn choose_list(target: u32, sizes: ListSizes) -> (ImageListKind, u32) {
-    let options = [(ImageListKind::Small, sizes.small), (ImageListKind::Large, sizes.large), (ImageListKind::Extra, sizes.extra)];
-    if let Some(hit) = options.into_iter().find(|(_, px)| *px == target && *px > 0) {
+    let options = [
+        (ImageListKind::Small, sizes.small),
+        (ImageListKind::Large, sizes.large),
+        (ImageListKind::Extra, sizes.extra),
+        (ImageListKind::Jumbo, sizes.jumbo),
+    ];
+    let live: Vec<_> = options.into_iter().filter(|(_, px)| *px > 0).collect();
+    if let Some(hit) = live.iter().copied().find(|(_, px)| *px == target) {
         return hit;
     }
-    if let Some(hit) = options.into_iter().filter(|(_, px)| *px > target).min_by_key(|(_, px)| *px) {
+    if let Some(hit) = live.iter().copied().filter(|(_, px)| *px > target).min_by_key(|(_, px)| *px) {
         return hit;
     }
-    options.into_iter().max_by_key(|(_, px)| *px).unwrap_or((ImageListKind::Small, target.max(1)))
+    live.into_iter().max_by_key(|(_, px)| *px).unwrap_or((ImageListKind::Small, target.max(1)))
 }
 
 pub(crate) fn is_hidden(attrs: u32) -> bool {
@@ -1043,10 +1059,53 @@ fn raster(index: i32, overlay: u8, target: u32) -> Option<Vec<u8>> {
     } else {
         premultiply_bgra(&mut base);
     }
-    if src_px != target {
-        base = downscale_bgra(&base, src_px, src_px, target, target);
+    Some(fit_icon(&base, src_px, target))
+}
+
+/// A jumbo image-list slot sometimes holds a small glyph in the corner.
+/// Scale that glyph to the cell. A folder or exe that already fills the slot is left whole.
+fn fit_icon(pixels: &[u8], side: u32, target: u32) -> Vec<u8> {
+    if side == 0 || target == 0 || pixels.len() < (side as usize * side as usize * 4) {
+        return Vec::new();
     }
-    Some(base)
+    let whole = if side == target { pixels.to_vec() } else { downscale_bgra(pixels, side, side, target, target) };
+    let Some((x0, y0, x1, y1)) = opaque_bounds(pixels, side) else { return whole };
+    let bw = x1.saturating_sub(x0);
+    let bh = y1.saturating_sub(y0);
+    if bw == 0 || bh == 0 || bw * 2 >= side && bh * 2 >= side {
+        return whole;
+    }
+    let mut crop = vec![0u8; (bw * bh * 4) as usize];
+    for y in 0..bh {
+        let src = (((y0 + y) * side + x0) * 4) as usize;
+        let dst = (y * bw * 4) as usize;
+        let n = (bw * 4) as usize;
+        if src + n <= pixels.len() && dst + n <= crop.len() {
+            crop[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
+        }
+    }
+    downscale_bgra(&crop, bw, bh, target, target)
+}
+
+fn opaque_bounds(pixels: &[u8], side: u32) -> Option<(u32, u32, u32, u32)> {
+    let mut min_x = side;
+    let mut min_y = side;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut any = false;
+    for y in 0..side {
+        for x in 0..side {
+            let i = ((y * side + x) * 4 + 3) as usize;
+            if pixels.get(i).copied().unwrap_or(0) > 16 {
+                any = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + 1);
+                max_y = max_y.max(y + 1);
+            }
+        }
+    }
+    any.then_some((min_x, min_y, max_x, max_y))
 }
 
 fn live_list(target: u32) -> Option<(ImageListKind, u32)> {
@@ -1054,6 +1113,7 @@ fn live_list(target: u32) -> Option<(ImageListKind, u32)> {
         small: list_edge(ImageListKind::Small).unwrap_or(16),
         large: list_edge(ImageListKind::Large).unwrap_or(32),
         extra: list_edge(ImageListKind::Extra).unwrap_or(48),
+        jumbo: list_edge(ImageListKind::Jumbo).unwrap_or(256),
     };
     let (kind, px) = choose_list(target, sizes);
     (px > 0).then_some((kind, px))
@@ -1070,11 +1130,12 @@ fn list_edge(kind: ImageListKind) -> Option<u32> {
 
 fn image_list(kind: ImageListKind) -> Option<IImageList> {
     let id = match kind {
-        ImageListKind::Small => SHIL_SMALL,
-        ImageListKind::Large => SHIL_LARGE,
-        ImageListKind::Extra => SHIL_EXTRALARGE,
+        ImageListKind::Small => SHIL_SMALL as i32,
+        ImageListKind::Large => SHIL_LARGE as i32,
+        ImageListKind::Extra => SHIL_EXTRALARGE as i32,
+        ImageListKind::Jumbo => SHIL_JUMBO,
     };
-    unsafe { SHGetImageList(id as i32).ok() }
+    unsafe { SHGetImageList(id).ok() }
 }
 
 fn hicon_straight(icon: HICON, px: u32) -> Option<Vec<u8>> {
@@ -1159,12 +1220,71 @@ mod tests {
 
     #[test]
     fn size_choice_prefers_exact_then_the_next_larger_list() {
-        let sizes = ListSizes { small: 16, large: 32, extra: 48 };
+        let sizes = ListSizes { small: 16, large: 32, extra: 48, jumbo: 256 };
         assert_eq!(choose_list(16, sizes).0, ImageListKind::Small);
         assert_eq!(choose_list(20, sizes), (ImageListKind::Large, 32));
         assert_eq!(choose_list(24, sizes).0, ImageListKind::Large);
         assert_eq!(choose_list(32, sizes), (ImageListKind::Large, 32));
         assert_eq!(choose_list(40, sizes), (ImageListKind::Extra, 48));
+        assert_eq!(choose_list(48, sizes), (ImageListKind::Extra, 48));
+        assert_eq!(choose_list(96, sizes), (ImageListKind::Jumbo, 256));
+        assert_eq!(choose_list(256, sizes), (ImageListKind::Jumbo, 256));
+        assert_eq!(choose_list(384, sizes).0, ImageListKind::Jumbo);
+    }
+
+    #[test]
+    fn a_corner_glyph_is_scaled_to_the_cell_and_a_full_icon_is_not() {
+        let mut sparse = vec![0u8; 8 * 8 * 4];
+        for y in 0..2 {
+            for x in 0..2 {
+                let i = ((y * 8 + x) * 4) as usize;
+                sparse[i..i + 4].copy_from_slice(&[10, 20, 30, 255]);
+            }
+        }
+        let fitted = fit_icon(&sparse, 8, 4);
+        assert_eq!(fitted.len(), 4 * 4 * 4);
+        assert!(fitted.chunks(4).all(|p| p[3] == 255), "the glyph fills the cell");
+        let mut full = vec![0u8; 4 * 4 * 4];
+        for px in full.chunks_exact_mut(4) {
+            px.copy_from_slice(&[1, 2, 3, 255]);
+        }
+        full[3] = 0;
+        let kept = fit_icon(&full, 4, 4);
+        assert_eq!(kept.len(), 16 * 4);
+        assert_eq!(kept[7], 255, "a nearly full icon stays in place");
+    }
+
+    #[test]
+    fn the_pixel_cache_keeps_a_separate_entry_per_size() {
+        let mut index = IndexCache::new();
+        let mut pixels = PixelCache::new();
+        index.insert_ext(".txt".into(), Slot::Icon(IconId { index: 5, overlay: 0 }));
+        pixels.insert_ready(5, 0, 16, vec![1, 2, 3, 4]);
+        let small = decide(&index, &mut pixels, "a.txt", FILE, false, r"C:\box", 16);
+        assert!(small.hit && small.work.is_empty());
+        let large = decide(&index, &mut pixels, "a.txt", FILE, false, r"C:\box", 96);
+        assert!(!large.hit);
+        assert_eq!(large.work, vec![Work::Raster { index: 5, overlay: 0, shared: true }]);
+        let raster = Work::Raster { index: 5, overlay: 0, shared: true };
+        assert_ne!(raster.dedup(16), raster.dedup(96));
+        pixels.insert_ready(5, 0, 96, vec![9, 9, 9, 9]);
+        assert_eq!(pixels.len(), 2);
+        assert_eq!(pixels.copy(5, 0, 16).as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(pixels.copy(5, 0, 96).as_deref(), Some(&[9, 9, 9, 9][..]));
+    }
+
+    #[test]
+    fn the_byte_cap_drops_a_jumbo_sized_older_generation() {
+        let mut cache = PixelCache::new();
+        cache.insert_ready(1, 0, 256, vec![7u8; BYTE_CAP]);
+        assert!(cache.bytes() >= BYTE_CAP);
+        assert_eq!(cache.len(), 1);
+        cache.bump();
+        cache.insert_ready(2, 0, 16, vec![1, 2, 3, 4]);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.copy(1, 0, 256).is_none());
+        assert_eq!(cache.copy(2, 0, 16).as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(cache.cold(), 0);
     }
 
     #[test]

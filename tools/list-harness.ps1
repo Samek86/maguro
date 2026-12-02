@@ -87,6 +87,10 @@ function Send-Harness([string]$PipeLeaf, [string]$Body, [int]$TimeoutMs) {
 function Convert-Command([string]$CommandName, [string]$RawJson, [string]$ShotPath, [int]$TimeoutSec) {
     if (-not [string]::IsNullOrWhiteSpace($RawJson)) { return $RawJson.Trim() }
     $body = @{ v = 1; cmd = $CommandName }
+    if ($CommandName -like 'view *') {
+        $body.cmd = 'view'
+        $body.mode = $CommandName.Substring(5).Trim()
+    }
     if ($CommandName -eq 'shot') {
         if ([string]::IsNullOrWhiteSpace($ShotPath)) { throw '-Shot is required with -Command shot' }
         $body.path = $ShotPath
