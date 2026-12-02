@@ -125,6 +125,18 @@ pub(crate) fn label_lines(mode: Mode) -> u8 {
     if matches!(mode, Mode::Medium | Mode::Large | Mode::ExtraLarge) { 2 } else { 1 }
 }
 
+/// Top-left of the square icon box. The box is `icon` px on a side and starts `pad` below the cell.
+pub(crate) fn icon_box_origin(cell_x: i32, cell_y: i32, cell_w: i32, pad: i32, icon: i32) -> (i32, i32) {
+    let icon = icon.max(1);
+    (cell_x + (cell_w - icon) / 2, cell_y.saturating_add(pad.max(0)))
+}
+
+/// Where the name starts. The icon box has a fixed height, so this does not
+/// depend on the bitmap that is centred inside the box.
+pub(crate) fn label_top(cell_y: i32, pad: i32, icon: i32, gap: i32) -> i32 {
+    cell_y.saturating_add(pad.max(0)).saturating_add(icon.max(0)).saturating_add(gap.max(0))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Grid {
     pub columns: usize,
@@ -430,6 +442,42 @@ mod tests {
         // Toward zero, same as the details wheel. -110 is not yet a notch; -120 is.
         assert_eq!(take_notches(&mut carry, -130), -1);
         assert_eq!(carry, 0);
+    }
+
+    /// Centre a picture that already fits. Used only to show the label does not follow it.
+    fn centre_in_box(edge: i32, img_w: i32, img_h: i32) -> (i32, i32, i32, i32) {
+        let w = img_w.min(edge);
+        let h = img_h.min(edge);
+        ((edge - w) / 2, (edge - h) / 2, w, h)
+    }
+
+    #[test]
+    fn label_y_is_independent_of_the_drawn_image_size() {
+        let cell_y = 40;
+        let pad = 8;
+        let icon = 96;
+        let gap = 6;
+        let label = label_top(cell_y, pad, icon, gap);
+        assert_eq!(label, cell_y + pad + icon + gap);
+        let (box_x, box_y) = icon_box_origin(10, cell_y, 144, pad, icon);
+        assert_eq!((box_x, box_y), (10 + (144 - 96) / 2, cell_y + pad));
+        // A 16 px glyph and a wide thumbnail sit at different places in the box.
+        let small = centre_in_box(icon, 16, 16);
+        let wide = centre_in_box(icon, 96, 32);
+        assert_ne!(small.1, wide.1);
+        assert!(small.3 < wide.3);
+        // The name starts at the box bottom plus the gap, for both pictures.
+        assert_eq!(label_top(cell_y, pad, icon, gap), label);
+        assert_eq!(box_y + icon + gap, label);
+        assert!(box_y + small.1 + small.3 <= label);
+        assert!(box_y + wide.1 + wide.3 <= label);
+        // Medium and extra-large use the same rule with their own box.
+        assert_eq!(label_top(0, 8, 48, 4), 8 + 48 + 4);
+        assert_eq!(label_top(0, 8, 256, 8), 8 + 256 + 8);
+        let tiny = centre_in_box(256, 16, 16);
+        let full = centre_in_box(256, 256, 256);
+        assert_eq!(label_top(0, 8, 256, 8), 8 + 256 + 8);
+        assert_ne!(tiny.1 + tiny.3, full.1 + full.3);
     }
 
     #[test]
