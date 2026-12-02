@@ -99,6 +99,10 @@ function Convert-Command([string]$CommandName, [string]$RawJson, [string]$ShotPa
         $body.cmd = 'toggle-group'
         $body.id = $CommandName.Substring(13).Trim()
     }
+    if ($CommandName -like 'open *') {
+        $body.cmd = 'open'
+        $body.index = [int]$CommandName.Substring(5).Trim()
+    }
     if ($CommandName -eq 'shot') {
         if ([string]::IsNullOrWhiteSpace($ShotPath)) { throw '-Shot is required with -Command shot' }
         $body.path = $ShotPath

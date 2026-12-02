@@ -45,7 +45,7 @@ use windows::core::Interface;
 
 use crate::imports::*;
 use crate::pane::native::{
-    arm_counters, armed, channel_focus, channel_group, channel_mode, channel_scroll, channel_state, channel_toggle_group, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, showing, ChannelPick, ChannelScroll, ChannelView,
+    arm_counters, armed, channel_focus, channel_group, channel_mode, channel_open, channel_scroll, channel_state, channel_toggle_group, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, showing, ChannelPick, ChannelScroll, ChannelView,
 };
 
 pub(crate) const WM_HARNESS: u32 = WM_APP + 142;
@@ -315,7 +315,7 @@ fn handle_line(line: &str) -> String {
             crate::pane::native::thumbs::reset_stats();
             thumbs_reply()
         }
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -484,6 +484,8 @@ fn dispatch_ui(line: &str) -> String {
         "scroll" => scroll_reply(&value),
         "view" => view_reply(&value),
         "state" => state_reply(),
+        "open" => open_reply(&value),
+        "up" => up_reply(),
         "group" => group_reply(&value),
         "toggle-group" => toggle_group_reply(&value),
         "shot" => shot_reply(&value),
@@ -626,6 +628,31 @@ fn view_reply(value: &Value) -> String {
     };
     match channel_mode(hwnd, mode) {
         Ok(view) => finish(visible_body(&view)),
+        Err(message) => fail(&message),
+    }
+}
+
+fn open_reply(value: &Value) -> String {
+    let Some(index) = value.get("index").and_then(|item| item.as_u64()) else {
+        return fail("open needs an index");
+    };
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    match channel_open(hwnd, index as usize) {
+        Ok(view) => finish(json!({"path": view.path, "focus": view.focus, "focus_name": view.focus_name, "top": view.top})),
+        Err(message) => fail(&message),
+    }
+}
+
+fn up_reply() -> String {
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    match channel_up(hwnd) {
+        Ok(view) => finish(json!({"path": view.path, "focus": view.focus, "focus_name": view.focus_name, "top": view.top})),
         Err(message) => fail(&message),
     }
 }
