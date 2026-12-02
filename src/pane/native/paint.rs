@@ -83,6 +83,7 @@ pub(crate) struct Renderer {
     size_head: IDWriteTextFormat,
     tile: IDWriteTextFormat,
     label: IDWriteTextFormat,
+    center: IDWriteTextFormat,
     bg: ID2D1SolidColorBrush,
     header: ID2D1SolidColorBrush,
     text: ID2D1SolidColorBrush,
@@ -139,6 +140,7 @@ enum TextRole {
     SizeHead = 5,
     Tile = 6,
     Label = 7,
+    Center = 8,
 }
 
 /// Natural width for auto-fit. Wrapping is off, so this only has to be wider than a name.
@@ -155,6 +157,7 @@ struct TextFormats {
     size_head: IDWriteTextFormat,
     tile: IDWriteTextFormat,
     label: IDWriteTextFormat,
+    center: IDWriteTextFormat,
 }
 
 impl Clone for TextFormats {
@@ -170,6 +173,7 @@ impl Clone for TextFormats {
             size_head: self.size_head.clone(),
             tile: self.tile.clone(),
             label: self.label.clone(),
+            center: self.center.clone(),
         }
     }
 }
@@ -203,6 +207,7 @@ fn build_formats(dpi: i32, face: &'static str, version: u64) -> windows::core::R
         size_head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, true, body_px)?,
         tile: name_format(body_px, false)?,
         label: name_format(body_px, true)?,
+        center: centered_line(body_px)?,
     })
 }
 
@@ -213,6 +218,21 @@ fn name_format(dip: f32, wrap: bool) -> windows::core::Result<IDWriteTextFormat>
         let _ = format.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
         let _ = format.SetParagraphAlignment(if wrap { DWRITE_PARAGRAPH_ALIGNMENT_NEAR } else { DWRITE_PARAGRAPH_ALIGNMENT_CENTER });
         let _ = format.SetTextAlignment(if wrap { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING });
+        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+        if let Ok(sign) = dw_factory().CreateEllipsisTrimmingSign(&format) {
+            let _ = format.SetTrimming(&trim, &sign);
+        }
+    }
+    Ok(format)
+}
+
+/// One centred line. Wrapping a layout is much slower, so a name that fits uses this.
+fn centered_line(dip: f32) -> windows::core::Result<IDWriteTextFormat> {
+    let format = text_format(DWRITE_FONT_WEIGHT_NORMAL, false, dip)?;
+    unsafe {
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
         if let Ok(sign) = dw_factory().CreateEllipsisTrimmingSign(&format) {
             let _ = format.SetTrimming(&trim, &sign);
@@ -324,6 +344,7 @@ impl Renderer {
             size_head: formats.size_head,
             tile: formats.tile,
             label: formats.label,
+            center: formats.center,
             bg,
             header,
             text,
@@ -460,6 +481,7 @@ impl Renderer {
             self.size_head = formats.size_head;
             self.tile = formats.tile;
             self.label = formats.label;
+            self.center = formats.center;
         }
         self.cache.set_dpi(self.dpi);
     }
@@ -774,7 +796,11 @@ impl Renderer {
         let rect = d2rect((x + pad) as f32, text_top, (x + frame.cell_w - pad) as f32, text_bottom);
         let brush = self.text.clone();
         let text = String::from_utf16_lossy(&row.name);
-        self.draw_cached(&text, TextRole::Label, rect, &brush);
+        // A wrapping layout is several times a single line. Names that fit stay on the fast path.
+        let em = (LIST_FONT_BODY * frame.dpi.max(96) / 96).max(1);
+        let estimate = text.chars().count() as i32 * em;
+        let role = if estimate > (rect.right - rect.left) as i32 { TextRole::Label } else { TextRole::Center };
+        self.draw_cached(&text, role, rect, &brush);
     }
 
     fn draw_glyph(&mut self, _frame: &Frame, row: &RowPaint, x: f32, y: f32, icon: i32) {
@@ -794,7 +820,7 @@ impl Renderer {
             return Some(bitmap.clone());
         }
         let id = if dir { SIID_FOLDER } else { SIID_DOCNOASSOC };
-        let bitmap = stock_bitmap(&self.target, id, px)?;
+        let bitmap = if px <= 16 { stock_bitmap(&self.target, id, px) } else { stock_centered(&self.target, id, px) }?;
         self.stocks.insert(key, bitmap.clone());
         Some(bitmap)
     }
@@ -808,6 +834,7 @@ impl Renderer {
             TextRole::SizeHead => &self.size_head,
             TextRole::Tile => &self.tile,
             TextRole::Label => &self.label,
+            TextRole::Center => &self.center,
         }
     }
 }
@@ -875,6 +902,20 @@ fn draw_units(target: &ID2D1HwndRenderTarget, units: &[u16], format: &IDWriteTex
     }
 }
 
+/// Small stock glyph centred in a larger box. The placeholder is not stretched up to the cell.
+fn stock_centered(target: &ID2D1HwndRenderTarget, id: windows::Win32::UI::Shell::SHSTOCKICONID, px: u32) -> Option<ID2D1Bitmap> {
+    let mut info = SHSTOCKICONINFO { cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+    if unsafe { SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_SMALLICON, &mut info) }.is_err() {
+        return None;
+    }
+    let icon = info.hIcon;
+    let bitmap = icon_bitmap_at(target, icon, px, 16);
+    if !icon.0.is_null() {
+        unsafe { let _ = DestroyIcon(icon); }
+    }
+    bitmap
+}
+
 fn stock_bitmap(target: &ID2D1HwndRenderTarget, id: windows::Win32::UI::Shell::SHSTOCKICONID, px: u32) -> Option<ID2D1Bitmap> {
     let mut info = SHSTOCKICONINFO { cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
     if unsafe { SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_SMALLICON, &mut info) }.is_err() {
@@ -889,29 +930,35 @@ fn stock_bitmap(target: &ID2D1HwndRenderTarget, id: windows::Win32::UI::Shell::S
 }
 
 fn icon_bitmap(target: &ID2D1HwndRenderTarget, icon: HICON, px: u32) -> Option<ID2D1Bitmap> {
-    if icon.0.is_null() || px == 0 {
+    icon_bitmap_at(target, icon, px, px)
+}
+
+fn icon_bitmap_at(target: &ID2D1HwndRenderTarget, icon: HICON, box_px: u32, draw_px: u32) -> Option<ID2D1Bitmap> {
+    if icon.0.is_null() || box_px == 0 || draw_px == 0 {
         return None;
     }
+    let draw_px = draw_px.min(box_px);
+    let origin = ((box_px - draw_px) / 2) as i32;
     unsafe {
         let dc = CreateCompatibleDC(None);
         if dc.is_invalid() {
             return None;
         }
-        let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: px as i32, biHeight: -(px as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+        let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: box_px as i32, biHeight: -(box_px as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
         let Ok(dib) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
             let _ = DeleteDC(dc);
             return None;
         };
         let old = SelectObject(dc, dib.into());
-        let _ = DrawIconEx(dc, 0, 0, icon, px as i32, px as i32, 0, None, DI_NORMAL);
-        premultiply(bits as *mut u32, (px * px) as usize);
+        let _ = DrawIconEx(dc, origin, origin, icon, draw_px as i32, draw_px as i32, 0, None, DI_NORMAL);
+        premultiply(bits as *mut u32, (box_px * box_px) as usize);
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
             dpiX: 96.0,
             dpiY: 96.0,
         };
-        let bitmap = target.CreateBitmap(D2D_SIZE_U { width: px, height: px }, Some(bits as *const _), px * 4, &props).ok();
+        let bitmap = target.CreateBitmap(D2D_SIZE_U { width: box_px, height: box_px }, Some(bits as *const _), box_px * 4, &props).ok();
         SelectObject(dc, old);
         let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(dib.0));
         let _ = DeleteDC(dc);

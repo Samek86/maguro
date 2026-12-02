@@ -7,13 +7,12 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Layouts kept at once. A screen is a few dozen rows by four columns, and
-/// auto-fit looks at about five pages, so 768 covers the visible window plus
-/// a few scrolls of history.
-pub(crate) const TEXT_CACHE_CAP: usize = 768;
+/// Layouts kept at once. Details is a few dozen rows by four columns.
+/// Large icons add about thirty new names per page, so this holds a long scroll
+/// without dropping the generation on every page.
+pub(crate) const TEXT_CACHE_CAP: usize = 2048;
 /// UTF-8 bytes of the key plus [`TEXT_ENTRY_OVERHEAD`] per entry.
-/// 1 MiB is above the count cap for ordinary names and long type strings.
-pub(crate) const TEXT_CACHE_BYTES: usize = 1024 * 1024;
+pub(crate) const TEXT_CACHE_BYTES: usize = 2 * 1024 * 1024;
 /// Stand-in for the DirectWrite layout object. The string itself is counted separately.
 pub(crate) const TEXT_ENTRY_OVERHEAD: usize = 512;
 
@@ -144,12 +143,7 @@ impl<T> TextCache<T> {
             return;
         }
         let current = self.generation;
-        let mut older: Vec<Key> = self.map.iter().filter(|(_, slot)| slot.generation != current).map(|(key, _)| key.clone()).collect();
-        older.sort_by(|a, b| {
-            let gen_a = self.map[a].generation;
-            let gen_b = self.map[b].generation;
-            gen_a.cmp(&gen_b).then(a.text.cmp(&b.text)).then(a.role.cmp(&b.role))
-        });
+        let older: Vec<Key> = self.map.iter().filter(|(_, slot)| slot.generation != current).map(|(key, _)| key.clone()).collect();
         for key in older {
             if !self.over() {
                 return;
@@ -159,8 +153,7 @@ impl<T> TextCache<T> {
         if !self.over() {
             return;
         }
-        let mut live: Vec<Key> = self.map.keys().cloned().collect();
-        live.sort_by(|a, b| a.text.cmp(&b.text).then(a.max_width.cmp(&b.max_width)).then(a.role.cmp(&b.role)));
+        let live: Vec<Key> = self.map.keys().cloned().collect();
         for key in live {
             if !self.over() || self.map.len() <= 1 {
                 break;
@@ -248,8 +241,8 @@ mod tests {
         assert!(cache.peek("a", 1, 10).is_none(), "the older entry is the one over the byte cap");
         assert!(cache.bytes() <= one * 2);
         assert!(cache.len() <= 2);
-        assert_eq!(TEXT_CACHE_CAP, 768);
-        assert_eq!(TEXT_CACHE_BYTES, 1024 * 1024);
+        assert_eq!(TEXT_CACHE_CAP, 2048);
+        assert_eq!(TEXT_CACHE_BYTES, 2 * 1024 * 1024);
         assert_eq!(TEXT_ENTRY_OVERHEAD, 512);
     }
 }

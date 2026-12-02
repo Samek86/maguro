@@ -822,7 +822,7 @@ fn icon_geom(hwnd: HWND, st: &State) -> IconGeom {
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
     let grid = grid::layout(st.view, st.dpi, rc.right, st.rows.len());
     let body_h = rc.bottom.max(0);
-    IconGeom { page_rows: grid::full_rows(body_h, grid.cell_h), body_h, grid }
+    IconGeom { page_rows: grid::page_step(body_h, grid.cell_h), body_h, grid }
 }
 
 fn reflow_icon(hwnd: HWND, st: &mut State) {
@@ -2205,7 +2205,7 @@ fn paint(hwnd: HWND) {
                 (start..end).collect::<Vec<_>>()
             }
         } else if let Some(g) = g.as_ref() {
-            grid::cells_touching(&[update], st.top, &g.grid, rc.right, rc.bottom)
+            icon_cells_in_region(region, st.top, &g.grid, g.body_h, rc.right, rc.bottom)
         } else if kind == COMPLEXREGION {
             visible_rows_in_region(region, st.top, st.rows.len(), &m, rc.right, rc.bottom)
         } else {
@@ -2270,6 +2270,27 @@ fn paint(hwnd: HWND) {
         invalidate_full(hwnd, "device");
     }
     note_icons(hwnd);
+}
+
+fn icon_cells_in_region(region: HRGN, top: usize, g: &grid::Grid, body_h: i32, client_w: i32, client_h: i32) -> Vec<usize> {
+    let range = grid::visible_range(top, body_h, g.cell_h, g.columns, g.count);
+    let mut out = Vec::new();
+    for index in range.start..range.end {
+        let Some(rect) = grid::cell_rect(index, top, g, client_w, client_h) else { continue };
+        let band = RECT {
+            left: rect.left.max(0),
+            top: rect.top.max(0),
+            right: rect.right.min(client_w),
+            bottom: rect.bottom.min(client_h),
+        };
+        if band.right <= band.left || band.bottom <= band.top {
+            continue;
+        }
+        if unsafe { RectInRegion(region, &band).as_bool() } {
+            out.push(index);
+        }
+    }
+    out
 }
 
 fn visible_rows_in_region(region: HRGN, top: usize, count: usize, m: &layout::Metrics, client_w: i32, client_h: i32) -> Vec<usize> {

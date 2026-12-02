@@ -161,6 +161,17 @@ pub(crate) fn full_rows(body_h: i32, cell_h: i32) -> usize {
     if cell_h <= 0 { 1 } else { (body_h.max(0) / cell_h).max(1) as usize }
 }
 
+/// Rows a Page Down moves. One full cell row stays on screen when the body is taller than a cell,
+/// so the scroll can blit that row instead of repainting the grid.
+pub(crate) fn page_step(body_h: i32, cell_h: i32) -> usize {
+    let full = full_rows(body_h, cell_h);
+    if cell_h <= 0 || body_h <= cell_h {
+        return 1;
+    }
+    let shift = (full as i32).saturating_mul(cell_h);
+    if body_h.saturating_sub(shift) >= cell_h { full } else { full.saturating_sub(1).max(1) }
+}
+
 /// Items `[start, end)` whose cells intersect the body. `top` is the first visible item, aligned to a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Range {
@@ -326,22 +337,6 @@ pub(crate) fn dirty_rect(index: usize, top: usize, g: &Grid, client_w: i32, clie
     })
 }
 
-pub(crate) fn cells_touching(updates: &[PxRect], top: usize, g: &Grid, client_w: i32, client_h: i32) -> Vec<usize> {
-    let range = visible_range(top, client_h, g.cell_h, g.columns, g.count);
-    let mut out = Vec::new();
-    for index in range.start..range.end {
-        let Some(body) = cell_rect(index, top, g, client_w, client_h) else { continue };
-        if updates.iter().copied().any(|update| intersects(body, update)) {
-            out.push(index);
-        }
-    }
-    out
-}
-
-fn intersects(a: PxRect, b: PxRect) -> bool {
-    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
-}
-
 /// Pixel shift of a vertical scroll, when both ends sit on a row boundary.
 /// `None` means the scroll is not a whole number of grid rows.
 pub(crate) fn row_delta_px(old_top: usize, new_top: usize, columns: usize, cell_h: i32) -> Option<i32> {
@@ -461,6 +456,11 @@ mod tests {
         assert!(matches!(page, ScrollPaint::Full(FullReason::Jump)), "{page:?}");
         let skew = scroll_delta(1, 5, 4, 160, 800, 640, 2, None);
         assert!(matches!(skew, ScrollPaint::Full(FullReason::Unaligned)));
+        // 700 px body, 160 px cells: a 4-row jump leaves only a partial cell, so Page Down
+        // moves 3 rows and a full cell row stays to be blitted.
+        assert_eq!(page_step(700, 160), 3);
+        let kept = scroll_delta(0, 3 * 4, 4, 160, 800, 700, 2, None);
+        assert!(matches!(kept, ScrollPaint::Blit(_)), "{kept:?}");
         assert_eq!(from_shell(4, 16), Some(Mode::Details));
         assert_eq!(from_shell(2, 16), Some(Mode::Small));
         assert_eq!(from_shell(1, 48), Some(Mode::Medium));

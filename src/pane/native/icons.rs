@@ -16,8 +16,11 @@ use std::time::Duration;
 
 use windows::core::HSTRING;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetObjectW, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HGDIOBJ,
 };
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, GetIconInfo, PostMessageW, DI_NORMAL, HICON, ICONINFO};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_UNPINNED, FILE_FLAGS_AND_ATTRIBUTES,
@@ -31,8 +34,6 @@ use windows::Win32::UI::Shell::{
 
 /// `SHIL_JUMBO`. The windows binding this crate uses does not name it; the value is 4.
 const SHIL_JUMBO: i32 = 4;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON, PostMessageW};
 
 use super::enumerate::assert_not_ui_thread;
 use super::model::shared_ext;
@@ -67,6 +68,7 @@ pub(crate) enum ImageListKind {
 }
 
 /// Sizes reported by the system image lists, in pixels.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ListSizes {
     pub small: u32,
@@ -179,8 +181,8 @@ pub(crate) fn icon_px(dpi: i32) -> u32 {
     (16 * dpi / 96).max(1)
 }
 
-/// Exact list size wins. Otherwise the smallest list that is larger than `target`, so the worker can downscale.
-/// 96 px large icons come from the 256 px jumbo list. A size past jumbo is scaled up from it.
+/// Exact list size wins. Otherwise the smallest list that is larger than `target`.
+#[cfg(test)]
 pub(crate) fn choose_list(target: u32, sizes: ListSizes) -> (ImageListKind, u32) {
     let options = [
         (ImageListKind::Small, sizes.small),
@@ -323,15 +325,6 @@ fn bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
 fn sample(src: &[u8], sw: u32, x: u32, y: u32, c: usize) -> u8 {
     let i = ((y * sw + x) * 4) as usize + c;
     src.get(i).copied().unwrap_or(0)
-}
-
-fn src_over(dst: &mut [u8], src: &[u8]) {
-    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-        let inv = 255 - s[3] as u32;
-        for c in 0..4 {
-            d[c] = (s[c] as u32 + d[c] as u32 * inv / 255) as u8;
-        }
-    }
 }
 
 pub(crate) fn child_path(dir: &str, name: &str) -> String {
@@ -1027,75 +1020,180 @@ fn shell_lookup(path: &str, attr: u32, real: bool) -> Option<IconId> {
     }
 }
 
+/// Real icon pixels, cropped to the non-transparent bounds. Never a stretched canvas.
+struct Glyph {
+    pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+}
+
 fn raster(index: i32, overlay: u8, target: u32) -> Option<Vec<u8>> {
     assert_not_ui_thread();
     if target == 0 || index < 0 {
         return None;
     }
-    let (mut base, mut over, src_px) = {
+    let (base, over) = {
         let _gate = shell_gate().lock().unwrap_or_else(|err| err.into_inner());
-        let (kind, src_px) = live_list(target)?;
-        let list = image_list(kind)?;
-        let icon = unsafe { list.GetIcon(index, ILD_TRANSPARENT.0).ok()? };
-        let base = hicon_straight(icon, src_px)?;
-        unsafe { let _ = DestroyIcon(icon); }
-        let over = if overlay > 0 {
-            let drawn = unsafe { list.GetOverlayImage(overlay as i32).ok() }.and_then(|ov_index| {
-                let ov_icon = unsafe { list.GetIcon(ov_index, ILD_TRANSPARENT.0).ok()? };
-                let pixels = hicon_straight(ov_icon, src_px);
-                unsafe { let _ = DestroyIcon(ov_icon); }
-                pixels
-            });
-            drawn
-        } else {
-            None
-        };
-        (base, over, src_px)
+        let base = best_glyph(index, target)?;
+        let over = if overlay > 0 { best_overlay(overlay, target) } else { None };
+        (base, over)
     };
-    if let Some(over_px) = over.as_mut() {
-        premultiply_bgra(over_px);
-        premultiply_bgra(&mut base);
-        src_over(&mut base, over_px);
-    } else {
-        premultiply_bgra(&mut base);
-    }
-    Some(fit_icon(&base, src_px, target))
+    Some(compose(&base, over.as_ref(), target))
 }
 
-/// A jumbo image-list slot sometimes holds a small glyph in the corner.
-/// Scale that glyph to the cell. A folder or exe that already fills the slot is left whole.
-fn fit_icon(pixels: &[u8], side: u32, target: u32) -> Vec<u8> {
-    if side == 0 || target == 0 || pixels.len() < (side as usize * side as usize * 4) {
-        return Vec::new();
-    }
-    let whole = if side == target { pixels.to_vec() } else { downscale_bgra(pixels, side, side, target, target) };
-    let Some((x0, y0, x1, y1)) = opaque_bounds(pixels, side) else { return whole };
-    let bw = x1.saturating_sub(x0);
-    let bh = y1.saturating_sub(y0);
-    if bw == 0 || bh == 0 || bw * 2 >= side && bh * 2 >= side {
-        return whole;
-    }
-    let mut crop = vec![0u8; (bw * bh * 4) as usize];
-    for y in 0..bh {
-        let src = (((y0 + y) * side + x0) * 4) as usize;
-        let dst = (y * bw * 4) as usize;
-        let n = (bw * 4) as usize;
-        if src + n <= pixels.len() && dst + n <= crop.len() {
-            crop[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
+/// Largest real frame. A jumbo slot that only holds a small glyph in the corner loses to that glyph's true size.
+fn best_glyph(index: i32, target: u32) -> Option<Glyph> {
+    let order = [ImageListKind::Jumbo, ImageListKind::Extra, ImageListKind::Large, ImageListKind::Small];
+    let mut best: Option<Glyph> = None;
+    for kind in order {
+        let Some(glyph) = glyph_from_list(kind, index) else { continue };
+        let real = glyph.w.max(glyph.h);
+        if real == 0 {
+            continue;
+        }
+        let better = best.as_ref().is_none_or(|prev| real > prev.w.max(prev.h));
+        if better {
+            let enough = real >= target;
+            best = Some(glyph);
+            if enough {
+                break;
+            }
         }
     }
-    downscale_bgra(&crop, bw, bh, target, target)
+    best
 }
 
-fn opaque_bounds(pixels: &[u8], side: u32) -> Option<(u32, u32, u32, u32)> {
-    let mut min_x = side;
-    let mut min_y = side;
+fn best_overlay(slot: u8, target: u32) -> Option<Glyph> {
+    let order = [ImageListKind::Jumbo, ImageListKind::Extra, ImageListKind::Large, ImageListKind::Small];
+    let mut best: Option<Glyph> = None;
+    for kind in order {
+        let Some(list) = image_list(kind) else { continue };
+        let Ok(ov_index) = (unsafe { list.GetOverlayImage(slot as i32) }) else { continue };
+        let Some(glyph) = glyph_from_image(&list, ov_index, list_edge(kind).unwrap_or(0)) else { continue };
+        let real = glyph.w.max(glyph.h);
+        if real == 0 {
+            continue;
+        }
+        let better = best.as_ref().is_none_or(|prev| real > prev.w.max(prev.h));
+        if better {
+            let enough = real >= target / 2;
+            best = Some(glyph);
+            if enough {
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn glyph_from_list(kind: ImageListKind, index: i32) -> Option<Glyph> {
+    let list = image_list(kind)?;
+    let edge = list_edge(kind).unwrap_or(0);
+    glyph_from_image(&list, index, edge)
+}
+
+fn glyph_from_image(list: &IImageList, index: i32, edge: u32) -> Option<Glyph> {
+    if edge == 0 || index < 0 {
+        return None;
+    }
+    let icon = unsafe { list.GetIcon(index, ILD_TRANSPARENT.0).ok()? };
+    let native = hicon_edge(icon).unwrap_or(edge).max(1);
+    let mut raw = hicon_straight(icon, native)?;
+    unsafe { let _ = DestroyIcon(icon); }
+    premultiply_bgra(&mut raw);
+    crop_glyph(&raw, native, native)
+}
+
+fn hicon_edge(icon: HICON) -> Option<u32> {
+    let mut info = ICONINFO::default();
+    unsafe { GetIconInfo(icon, &mut info).ok()? };
+    let color = info.hbmColor;
+    let mask = info.hbmMask;
+    let bmp = if color.is_invalid() { mask } else { color };
+    let mut bm = BITMAP::default();
+    let n = unsafe { GetObjectW(HGDIOBJ(bmp.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) };
+    if !color.is_invalid() {
+        let _ = unsafe { DeleteObject(HGDIOBJ(color.0)) };
+    }
+    if !mask.is_invalid() {
+        let _ = unsafe { DeleteObject(HGDIOBJ(mask.0)) };
+    }
+    (n != 0 && bm.bmWidth > 0).then_some(bm.bmWidth.unsigned_abs().max(bm.bmHeight.unsigned_abs()))
+}
+
+fn crop_glyph(pixels: &[u8], width: u32, height: u32) -> Option<Glyph> {
+    let (x0, y0, x1, y1) = opaque_bounds(pixels, width, height)?;
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let src = (((y0 + y) * width + x0) * 4) as usize;
+        let dst = (y * w * 4) as usize;
+        let n = (w * 4) as usize;
+        if src + n <= pixels.len() && dst + n <= out.len() {
+            out[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
+        }
+    }
+    Some(Glyph { pixels: out, w, h })
+}
+
+/// Square `target` canvas. The glyph is centred at its real size, or area-averaged down when it is larger.
+/// It is never scaled up. The shortcut overlay sits inside that box, bottom-left.
+/// Small icons keep a badge near half the icon. Larger icons stay near a quarter, which is how Explorer draws them.
+fn compose(base: &Glyph, overlay: Option<&Glyph>, target: u32) -> Vec<u8> {
+    let mut canvas = vec![0u8; (target.max(1) * target.max(1) * 4) as usize];
+    if target == 0 {
+        return canvas;
+    }
+    let (bw, bh, base_px) = fit_down(base, target);
+    if bw == 0 || bh == 0 {
+        return canvas;
+    }
+    let x = (target - bw) / 2;
+    let y = (target - bh) / 2;
+    blit_over(&mut canvas, target, &base_px, bw, bh, x as i32, y as i32);
+    if let Some(overlay) = overlay {
+        let max_edge = overlay_cap(bw.min(bh));
+        let (ow, oh, ov_px) = fit_down(overlay, max_edge);
+        if ow > 0 && oh > 0 {
+            let ox = x as i32;
+            let oy = y as i32 + bh as i32 - oh as i32;
+            blit_over(&mut canvas, target, &ov_px, ow, oh, ox, oy);
+        }
+    }
+    canvas
+}
+
+/// Explorer's shortcut badge is about half of a 16 px icon and about a quarter of a large one.
+fn overlay_cap(icon: u32) -> u32 {
+    if icon <= 32 { (icon / 2).max(1) } else { (icon / 4).max(1) }
+}
+
+/// Scale down so the longer side is at most `max_edge`. A smaller glyph is unchanged.
+fn fit_down(glyph: &Glyph, max_edge: u32) -> (u32, u32, Vec<u8>) {
+    let max_edge = max_edge.max(1);
+    let real = glyph.w.max(glyph.h).max(1);
+    if real <= max_edge {
+        return (glyph.w, glyph.h, glyph.pixels.clone());
+    }
+    let w = (glyph.w * max_edge / real).max(1);
+    let h = (glyph.h * max_edge / real).max(1);
+    let pixels = downscale_bgra(&glyph.pixels, glyph.w, glyph.h, w, h);
+    (w, h, pixels)
+}
+
+fn opaque_bounds(pixels: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    let mut min_x = width;
+    let mut min_y = height;
     let mut max_x = 0u32;
     let mut max_y = 0u32;
     let mut any = false;
-    for y in 0..side {
-        for x in 0..side {
-            let i = ((y * side + x) * 4 + 3) as usize;
+    for y in 0..height {
+        for x in 0..width {
+            let i = ((y * width + x) * 4 + 3) as usize;
             if pixels.get(i).copied().unwrap_or(0) > 16 {
                 any = true;
                 min_x = min_x.min(x);
@@ -1108,15 +1206,28 @@ fn opaque_bounds(pixels: &[u8], side: u32) -> Option<(u32, u32, u32, u32)> {
     any.then_some((min_x, min_y, max_x, max_y))
 }
 
-fn live_list(target: u32) -> Option<(ImageListKind, u32)> {
-    let sizes = ListSizes {
-        small: list_edge(ImageListKind::Small).unwrap_or(16),
-        large: list_edge(ImageListKind::Large).unwrap_or(32),
-        extra: list_edge(ImageListKind::Extra).unwrap_or(48),
-        jumbo: list_edge(ImageListKind::Jumbo).unwrap_or(256),
-    };
-    let (kind, px) = choose_list(target, sizes);
-    (px > 0).then_some((kind, px))
+fn blit_over(dst: &mut [u8], dst_w: u32, src: &[u8], sw: u32, sh: u32, x: i32, y: i32) {
+    for row in 0..sh {
+        let dy = y + row as i32;
+        if dy < 0 || dy >= dst_w as i32 {
+            continue;
+        }
+        for col in 0..sw {
+            let dx = x + col as i32;
+            if dx < 0 || dx >= dst_w as i32 {
+                continue;
+            }
+            let si = ((row * sw + col) * 4) as usize;
+            let di = ((dy as u32 * dst_w + dx as u32) * 4) as usize;
+            if si + 3 >= src.len() || di + 3 >= dst.len() {
+                continue;
+            }
+            let inv = 255 - src[si + 3] as u32;
+            for c in 0..4 {
+                dst[di + c] = (src[si + c] as u32 + dst[di + c] as u32 * inv / 255) as u8;
+            }
+        }
+    }
 }
 
 fn list_edge(kind: ImageListKind) -> Option<u32> {
@@ -1233,25 +1344,49 @@ mod tests {
     }
 
     #[test]
-    fn a_corner_glyph_is_scaled_to_the_cell_and_a_full_icon_is_not() {
-        let mut sparse = vec![0u8; 8 * 8 * 4];
-        for y in 0..2 {
-            for x in 0..2 {
-                let i = ((y * 8 + x) * 4) as usize;
-                sparse[i..i + 4].copy_from_slice(&[10, 20, 30, 255]);
-            }
+    fn a_small_glyph_stays_its_real_size_and_a_larger_one_scales_down() {
+        let glyph = Glyph { pixels: vec![10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255], w: 2, h: 2 };
+        let placed = compose(&glyph, None, 8);
+        assert_eq!(placed.len(), 8 * 8 * 4);
+        let opaque = placed.chunks(4).filter(|p| p[3] > 16).count();
+        assert_eq!(opaque, 4, "the 2 px glyph is not scaled up");
+        assert_eq!(placed[(3 * 8 + 3) * 4 + 3], 255, "it sits in the centre");
+        assert_eq!(placed[3], 0, "the corner of the box stays empty");
+        let mut big_px = vec![0u8; 4 * 4 * 4];
+        for px in big_px.chunks_exact_mut(4) {
+            px.copy_from_slice(&[9, 8, 7, 255]);
         }
-        let fitted = fit_icon(&sparse, 8, 4);
-        assert_eq!(fitted.len(), 4 * 4 * 4);
-        assert!(fitted.chunks(4).all(|p| p[3] == 255), "the glyph fills the cell");
-        let mut full = vec![0u8; 4 * 4 * 4];
-        for px in full.chunks_exact_mut(4) {
+        let big = Glyph { pixels: big_px, w: 4, h: 4 };
+        let down = compose(&big, None, 2);
+        assert_eq!(down.chunks(4).filter(|p| p[3] > 16).count(), 4);
+        let mut arrow = vec![0u8; 6 * 6 * 4];
+        for px in arrow.chunks_exact_mut(4) {
             px.copy_from_slice(&[1, 2, 3, 255]);
         }
-        full[3] = 0;
-        let kept = fit_icon(&full, 4, 4);
-        assert_eq!(kept.len(), 16 * 4);
-        assert_eq!(kept[7], 255, "a nearly full icon stays in place");
+        let overlay = Glyph { pixels: arrow, w: 6, h: 6 };
+        let with_badge = compose(&big, Some(&overlay), 8);
+        // Icon is 4 px centred at (2, 2). A small icon's badge is half of that (2 px), inside the icon.
+        let badge = (4 * 8 + 2) * 4;
+        assert!(with_badge[badge + 3] > 16, "badge sits at the icon's bottom-left");
+        assert_eq!(with_badge[(2 * 8 + 2) * 4], 9, "the top of the icon stays the base glyph");
+        assert_eq!(with_badge[(6 * 8 + 2) * 4 + 3], 0, "the badge does not spill under the icon");
+        let mut huge_px = vec![0u8; 64 * 64 * 4];
+        for px in huge_px.chunks_exact_mut(4) {
+            px.copy_from_slice(&[9, 8, 7, 255]);
+        }
+        let huge = Glyph { pixels: huge_px, w: 64, h: 64 };
+        let mut plate = vec![0u8; 40 * 40 * 4];
+        for px in plate.chunks_exact_mut(4) {
+            px.copy_from_slice(&[1, 2, 3, 255]);
+        }
+        let plate = Glyph { pixels: plate, w: 40, h: 40 };
+        let large = compose(&huge, Some(&plate), 64);
+        assert_eq!(large[(63 * 64) * 4], 1, "the badge reaches the icon's bottom-left");
+        assert_eq!(large[(48 * 64) * 4], 1, "a large icon's badge is a quarter of the icon");
+        assert_eq!(large[(47 * 64) * 4], 9, "the row above that badge stays the icon");
+        assert_eq!(overlay_cap(16), 8);
+        assert_eq!(overlay_cap(96), 24);
+        assert_eq!(overlay_cap(256), 64);
     }
 
     #[test]
