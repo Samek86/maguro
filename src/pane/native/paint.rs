@@ -38,6 +38,11 @@ pub(crate) struct RowPaint {
     pub kind: String,
     pub size: String,
     pub dir: bool,
+    pub hidden: bool,
+    /// System image-list index. Negative means the generic placeholder.
+    pub icon_index: i32,
+    pub icon_overlay: u8,
+    pub icon_ready: bool,
     pub look: RowLook,
     /// Index in the filtered view, not the position inside `Frame::rows`.
     pub slot: usize,
@@ -81,6 +86,8 @@ pub(crate) struct Renderer {
     accent: ID2D1SolidColorBrush,
     folder: Option<ID2D1Bitmap>,
     file: Option<ID2D1Bitmap>,
+    /// Shell bitmaps for this device, keyed by image index, overlay, and pixel size.
+    shell: std::collections::HashMap<(i32, u8, u32), ID2D1Bitmap>,
     dpi: i32,
     dark_bg: u32,
     w: u32,
@@ -293,6 +300,7 @@ impl Renderer {
             accent,
             folder,
             file,
+            shell: std::collections::HashMap::new(),
             dpi,
             dark_bg: colors.bg,
             w,
@@ -562,31 +570,53 @@ impl Renderer {
             let top = frame.header_h + (row.slot as i32 - frame.view_top as i32) * frame.row_h;
             let bottom = top + frame.row_h;
             self.row_back(frame, row.look, top, bottom);
-            self.cell(frame, top, Column::Name, &row.name, row.dir);
+            self.cell(frame, top, Column::Name, row);
             self.cell_str(frame, top, Column::DateModified, &row.date);
             self.cell_str(frame, top, Column::Type, &row.kind);
             self.cell_str(frame, top, Column::Size, &row.size);
         }
     }
 
-    fn cell(&mut self, frame: &Frame, top: i32, column: Column, units: &[u16], dir: bool) {
+    fn cell(&mut self, frame: &Frame, top: i32, column: Column, row: &RowPaint) {
         let i = super::layout::col_index(column);
         let left = col_left(&frame.widths, i) - frame.scroll_x;
         let mut text_left = left + frame.pad_x;
         if column == Column::Name {
-            let icon = if dir { self.folder.clone() } else { self.file.clone() };
+            let px = frame.icon.max(1) as u32;
+            let shell = if row.icon_ready { self.shell_bitmap(row.icon_index, row.icon_overlay, px) } else { None };
+            let icon = shell.or_else(|| if row.dir { self.folder.clone() } else { self.file.clone() });
             if let Some(bitmap) = icon {
                 let y = top as f32 + (frame.row_h - frame.icon) as f32 / 2.0;
                 let dest = d2rect(text_left as f32, y, (text_left + frame.icon) as f32, y + frame.icon as f32);
-                unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
+                let opacity = if row.hidden { super::icons::GHOST_OPACITY } else { 1.0 };
+                unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
             }
             text_left += frame.icon + frame.icon_gap;
         }
         let right = left + frame.widths[i] - frame.pad_x;
         let rect = d2rect(text_left as f32, top as f32, right as f32, (top + frame.row_h) as f32);
         let brush = self.text.clone();
-        let text = String::from_utf16_lossy(units);
+        let text = String::from_utf16_lossy(&row.name);
         self.draw_cached(&text, role_for(column, false), rect, &brush);
+    }
+
+    /// Device bitmap for one shell icon. Recreated after device loss because the renderer is new.
+    fn shell_bitmap(&mut self, index: i32, overlay: u8, px: u32) -> Option<ID2D1Bitmap> {
+        if index < 0 || px == 0 {
+            return None;
+        }
+        let key = (index, overlay, px);
+        if self.shell.contains_key(&key) {
+            if super::icons::touch_pixels(index, overlay, px) {
+                return self.shell.get(&key).cloned();
+            }
+            self.shell.remove(&key);
+            return None;
+        }
+        let pixels = super::icons::copy_pixels(index, overlay, px)?;
+        let bitmap = bitmap_from_bgra(&self.target, &pixels, px)?;
+        self.shell.insert(key, bitmap.clone());
+        Some(bitmap)
     }
 
     fn cell_str(&mut self, frame: &Frame, top: i32, column: Column, text: &str) {
@@ -750,6 +780,18 @@ fn icon_bitmap(target: &ID2D1HwndRenderTarget, icon: HICON, px: u32) -> Option<I
         let _ = DeleteDC(dc);
         bitmap
     }
+}
+
+fn bitmap_from_bgra(target: &ID2D1HwndRenderTarget, pixels: &[u8], px: u32) -> Option<ID2D1Bitmap> {
+    if px == 0 || pixels.len() < (px * px * 4) as usize {
+        return None;
+    }
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    unsafe { target.CreateBitmap(D2D_SIZE_U { width: px, height: px }, Some(pixels.as_ptr() as *const _), px * 4, &props).ok() }
 }
 
 fn premultiply(pixels: *mut u32, n: usize) {

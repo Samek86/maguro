@@ -12,7 +12,8 @@ use windows::Win32::UI::Controls::SetScrollInfo;
 
 use crate::imports::*;
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
-use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, ListingRequest, Phase, ReadLimits, StreamTiming};
+use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, Kind, ListingRequest, Phase, ReadLimits, StreamTiming};
+use crate::pane::native::icons::{self, IconState, RowAsk, WM_NATIVE_ICON};
 use crate::pane::native::format::{format_filetime, format_size};
 use crate::pane::native::kind::{self, list_kind, ListKind};
 use crate::pane::native::layout::{
@@ -89,6 +90,14 @@ struct State {
     paint_all: bool,
     /// Pixel shift of the body for the next paint. Positive moves existing pixels up.
     blit_dy: Option<i32>,
+    /// Bumped on each navigation so a stale icon result is ignored.
+    icon_gen: u64,
+    /// `top / page`. Moving a viewport starts a new bitmap generation.
+    icon_epoch: u64,
+    icons_timed: bool,
+    icon_force: bool,
+    /// Last scheduled prefetch window: start, end, generation, pixel size.
+    icon_span: (u32, u32, u64, u32),
 }
 
 impl State {
@@ -129,6 +138,11 @@ impl State {
             paint_why: "full",
             paint_all: true,
             blit_dy: None,
+            icon_gen: 1,
+            icon_epoch: 0,
+            icons_timed: false,
+            icon_force: true,
+            icon_span: (0, 0, 0, 0),
         }
     }
 }
@@ -505,6 +519,13 @@ fn start_listing(hwnd: HWND, path: &str) {
         st.timed_complete = false;
         st.timed_draw = false;
         st.painted_rows = false;
+        st.icons_timed = false;
+        st.icon_epoch = 0;
+        st.icon_force = true;
+        st.icon_span = (0, 0, 0, 0);
+        st.icon_gen = st.icon_gen.wrapping_add(1).max(1);
+        icons::retire(st.icon_gen);
+        icons::bump_pixel_generation();
         st.show_hidden = unsafe { crate::hidden() };
         st.filter = crate::filter_of(st.pane);
         st.inflight = None;
@@ -621,7 +642,10 @@ pub(crate) unsafe fn on_hidden_changed() {
         with_state(hwnd, |st| {
             st.show_hidden = show;
             rebuild_rows(st);
+            st.icons_timed = false;
+            st.icon_force = true;
         });
+        schedule_icons(hwnd);
         sync_bars(hwnd);
         invalidate_full(hwnd, "data");
     }
@@ -830,6 +854,10 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             paint(hwnd);
             LRESULT(0)
         }
+        WM_NATIVE_ICON => {
+            apply_icons(hwnd);
+            LRESULT(0)
+        }
         WM_SIZE | WM_DPICHANGED => {
             let dpi = if msg == WM_DPICHANGED { ((wp.0 >> 16) & 0xffff) as i32 } else { GetDpiForWindow(hwnd) as i32 }.max(96);
             with_state(hwnd, |st| {
@@ -837,6 +865,8 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     st.widths = scale_widths(&st.widths, st.dpi, dpi);
                     st.dpi = dpi;
                     st.renderer = None;
+                    st.icon_force = true;
+                    icons::bump_pixel_generation();
                 }
             });
             sync_bars(hwnd);
@@ -1112,6 +1142,8 @@ fn apply_model(hwnd: HWND, st: &mut State, model: ListModel) {
         st.focus = st.rows.len() - 1;
     }
     note_timing(st);
+    st.icon_force = true;
+    schedule_from(hwnd, st);
 }
 
 fn rebuild_rows(st: &mut State) {
@@ -1700,7 +1732,131 @@ fn invalidate_rows(hwnd: HWND, rows: &[Option<usize>], why: &'static str) {
     }
 }
 
+fn schedule_icons(hwnd: HWND) {
+    with_state(hwnd, |st| schedule_from(hwnd, st));
+}
+
+fn schedule_from(hwnd: HWND, st: &mut State) {
+    if st.model.is_none() || st.rows.is_empty() {
+        return;
+    }
+    let m = metrics(st.dpi);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let body = (rc.bottom - m.header_h).max(0);
+    let page = page_rows(body, m.row_h).max(1);
+    let count = st.rows.len();
+    let (v0, v1) = visible_band(st.top, body, m.row_h, count);
+    let p0 = v0.saturating_sub(page);
+    let p1 = v1.saturating_add(page).min(count);
+    let px = icons::icon_px(st.dpi);
+    let span = (p0 as u32, p1 as u32, st.icon_gen, px);
+    if st.icon_span == span && !st.icon_force {
+        return;
+    }
+    let epoch = (st.top / page) as u64;
+    if epoch != st.icon_epoch {
+        st.icon_epoch = epoch;
+        icons::bump_pixel_generation();
+    }
+    st.icon_force = false;
+    st.icon_span = span;
+    let Some(model) = st.model.as_ref() else { return };
+    let listing = model.listing();
+    let mut asks = Vec::with_capacity(p1.saturating_sub(p0));
+    for row in p0..p1 {
+        let Some(index) = st.rows.get(row).copied() else { continue };
+        let index = index as usize;
+        let Some(item) = listing.items().get(index) else { continue };
+        let Some(name) = listing.name(index) else { continue };
+        asks.push(RowAsk { row: row as u32, name, attrs: item.attrs, link: item.kind == Kind::Link });
+    }
+    icons::request(hwnd.0 as isize, st.icon_gen, &st.path, &asks, (v0 as u32, v1 as u32), (p0 as u32, p1 as u32), px);
+}
+
+fn icon_band(hwnd: HWND, st: &State) -> (usize, usize) {
+    let m = metrics(st.dpi);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let body = (rc.bottom - m.header_h).max(0);
+    visible_band(st.top, body, m.row_h, st.rows.len())
+}
+
+fn icon_at(st: &State, row: usize, px: u32) -> IconState {
+    let Some(model) = st.model.as_ref() else { return IconState::Missing };
+    let Some(index) = st.rows.get(row).copied() else { return IconState::Missing };
+    let index = index as usize;
+    let listing = model.listing();
+    let Some(item) = listing.items().get(index) else { return IconState::Missing };
+    let Some(name) = listing.name(index) else { return IconState::Missing };
+    icons::lookup(&st.path, &name, item.attrs, item.kind == Kind::Link, px)
+}
+
+fn row_icon(dir: &str, name: &str, attrs: u32, link: bool, px: u32) -> IconState {
+    icons::lookup(dir, name, attrs, link, px)
+}
+
+fn apply_icons(hwnd: HWND) {
+    let gen = with_state(hwnd, |st| st.icon_gen).unwrap_or(0);
+    let arrivals = icons::drain(hwnd.0 as isize, gen);
+    if arrivals.is_empty() {
+        return;
+    }
+    let refresh = arrivals.iter().any(|item| item.index < 0);
+    let rows = with_state(hwnd, |st| {
+        if refresh {
+            st.icon_force = true;
+        }
+        let px = icons::icon_px(st.dpi);
+        let (v0, v1) = icon_band(hwnd, st);
+        let mut rows = Vec::new();
+        for row in v0..v1 {
+            let state = icon_at(st, row, px);
+            let hit = arrivals.iter().any(|item| {
+                item.index >= 0 && item.px == px && matches!(state, IconState::Ready(_)) && icons::same_icon(state, item.index, item.overlay)
+            });
+            if hit {
+                rows.push(Some(row));
+            }
+        }
+        rows
+    });
+    if refresh {
+        schedule_icons(hwnd);
+    }
+    if let Some(rows) = rows {
+        if !rows.is_empty() {
+            invalidate_rows(hwnd, &rows, "icon");
+        }
+    }
+}
+
+fn note_icons(hwnd: HWND) {
+    with_state(hwnd, |st| {
+        if st.icons_timed || st.t0 == 0 || !(st.complete || st.failed) {
+            return;
+        }
+        if icons_ready(hwnd, st) {
+            st.icons_timed = true;
+            timing::write_line(st.t0, "icons_done");
+        }
+    });
+}
+
+fn icons_ready(hwnd: HWND, st: &State) -> bool {
+    if st.rows.is_empty() {
+        return st.complete || st.failed;
+    }
+    let (v0, v1) = icon_band(hwnd, st);
+    if v0 == v1 {
+        return false;
+    }
+    let px = icons::icon_px(st.dpi);
+    (v0..v1).all(|row| icons::icon_settled(icon_at(st, row, px)))
+}
+
 fn paint(hwnd: HWND) {
+    schedule_icons(hwnd);
     let Some(rc) = client_box(hwnd) else {
         counters::note_paint(0);
         return;
@@ -1809,6 +1965,7 @@ fn paint(hwnd: HWND) {
         with_state(hwnd, |st| st.renderer = None);
         invalidate_full(hwnd, "device");
     }
+    note_icons(hwnd);
 }
 
 fn visible_rows_in_region(region: HRGN, top: usize, count: usize, m: &layout::Metrics, client_w: i32, client_h: i32) -> Vec<usize> {
@@ -1838,6 +1995,15 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
             let dir = item.is_some_and(|item| item.is_dir != 0);
             let name = listing.name_units(index).unwrap_or_default().to_vec();
             let written = item.map(|item| item.written).unwrap_or(0);
+            let attrs = item.map(|item| item.attrs).unwrap_or(0);
+            let link = item.is_some_and(|item| item.kind == Kind::Link);
+            let hidden = icons::is_hidden(attrs);
+            let px = icons::icon_px(st.dpi);
+            let icon = row_icon(&st.path, &String::from_utf16_lossy(&name), attrs, link, px);
+            let (icon_index, icon_overlay, icon_ready) = match icon {
+                IconState::Ready(id) => (id.index, id.overlay, true),
+                _ => (-1, 0, false),
+            };
             let selected = st.focus == row && !st.rows.is_empty();
             let look = row_look(selected, focused, st.hover == Some(row));
             // The paint brushes use this same look. The call keeps the colour table live.
@@ -1848,6 +2014,10 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
                 kind: model.type_label(index).to_string(),
                 size: format_size(item.map(|item| item.size).unwrap_or(0), dir, None),
                 dir,
+                hidden,
+                icon_index,
+                icon_overlay,
+                icon_ready,
                 look,
                 slot: row,
             });

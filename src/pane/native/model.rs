@@ -855,6 +855,17 @@ fn extension_units(units: &[u16]) -> Option<&[u16]> {
     }
 }
 
+/// Extension the type-name cache uses, including the dot, lowercased.
+/// A leading dot (`.gitignore`) and a trailing dot have none. The icon resolver
+/// uses this so a file is classified once. It does not call `AssocQueryStringW`.
+pub(crate) fn shared_ext(name: &str) -> Option<String> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let ext = extension_units(&units)?;
+    let mut text = String::from_utf16_lossy(ext);
+    text.make_ascii_lowercase();
+    Some(text)
+}
+
 fn label_for_cache_key(key: &str) -> String {
     if let Some(hit) = load_cache(key) {
         return hit;
@@ -1309,6 +1320,30 @@ mod tests {
         assert_eq!(&got[..2], ["dir_a", "dir_b"]);
         let txt: Vec<_> = got.iter().filter(|name| name.ends_with(".txt")).cloned().collect();
         assert_eq!(txt, ["a.txt", "z.txt"]);
+    }
+
+    /// Explorer's Type column is the extension, including types whose icon is per file.
+    #[test]
+    fn per_file_extensions_share_one_type_name() {
+        let exe = type_name(".exe");
+        assert_eq!(exe, type_name(".EXE"));
+        assert_eq!(exe, type_name("exe"));
+        let lnk = type_name(".lnk");
+        assert_eq!(lnk, type_name(".LNK"));
+        assert_ne!(exe, lnk);
+        let mut listing = Listing::new();
+        listing.push_synthetic("a.exe", 1, 1, false);
+        listing.push_synthetic("b.EXE", 1, 1, false);
+        listing.push_synthetic("c.lnk", 1, 1, false);
+        let types = type_keys(&listing, None);
+        assert_eq!(types.label(0), types.label(1));
+        assert_eq!(types.label(0), exe);
+        assert_eq!(types.label(2), lnk);
+        assert_eq!(shared_ext("a.EXE").as_deref(), Some(".exe"));
+        assert_eq!(shared_ext("shortcut.LNK").as_deref(), Some(".lnk"));
+        assert_eq!(shared_ext("readme"), None);
+        assert_eq!(shared_ext(".gitignore"), None);
+        assert_eq!(shared_ext("file."), None);
     }
 
     #[test]
