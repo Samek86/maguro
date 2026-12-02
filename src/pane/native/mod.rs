@@ -4,6 +4,7 @@
 //! Special folders stay on the Explorer list. The UI thread does not read the
 //! directory: [`enumerate`] posts snapshots and [`model`] sorts them.
 
+mod counters;
 pub(crate) mod enumerate;
 pub(crate) mod format;
 pub(crate) mod kind;
@@ -14,10 +15,11 @@ mod route;
 pub(crate) mod timing;
 mod win;
 
+pub(crate) use counters::{arm as arm_counters, armed, reset as reset_counters, snapshot as counter_snapshot};
 pub(crate) use enumerate::mark_ui_thread;
 pub(crate) use win::{
-    captures, go_back, go_forward, go_parent, list_proc, note_shell_arrival, on_hidden_changed, on_key, open_folder, paint_if_pending, prime_native, reload, restyle_all, row_count, set_filter, shell_deferred, showing,
-    take_pending_top, wants_native,
+    captures, channel_focus, channel_scroll, channel_view, flush_list, go_back, go_forward, go_parent, list_hwnd, list_proc, note_shell_arrival, on_hidden_changed, on_key, open_folder, paint_if_pending, prime_native,
+    reload, restyle_all, row_count, set_filter, shell_deferred, showing, take_pending_top, wants_native, ChannelPick, ChannelScroll, ChannelView,
 };
 
 /// Direct2D and DirectWrite, once, on the UI thread, before the first folder.

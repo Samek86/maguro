@@ -188,7 +188,9 @@ fn text_format(weight: DWRITE_FONT_WEIGHT, align_right: bool, dip: f32) -> windo
 
 fn create_format(face: &str, weight: DWRITE_FONT_WEIGHT, dip: f32, locale: PCWSTR) -> windows::core::Result<IDWriteTextFormat> {
     let wide: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe { dw_factory().CreateTextFormat(PCWSTR(wide.as_ptr()), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, dip, locale) }
+    let format = unsafe { dw_factory().CreateTextFormat(PCWSTR(wide.as_ptr()), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, dip, locale) }?;
+    super::counters::note_text_layout();
+    Ok(format)
 }
 
 impl Renderer {

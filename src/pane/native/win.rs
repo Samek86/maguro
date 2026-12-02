@@ -22,6 +22,7 @@ use crate::pane::native::layout::{
 use crate::pane::native::model::{request_model, Column, ListModel, ModelRequest, ModelSlot, SortSpec};
 use crate::pane::native::paint::{Frame, Renderer, RowPaint};
 use crate::pane::native::route::{self, shown_rows, Gesture, Route};
+use crate::pane::native::counters;
 use crate::pane::native::timing;
 
 const WM_NATIVE_ENUM: u32 = WM_APP + 140;
@@ -549,6 +550,7 @@ unsafe fn pump_first_paint(hwnd: HWND) {
         if with_state(hwnd, |st| st.saw_first).unwrap_or(true) {
             // UpdateWindow skips a window that was shown with SWP_NOREDRAW.
             // Invalidate and paint here, while this navigate is still on the clock.
+            counters::note_invalidate();
             let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
                 Some(hwnd),
                 None,
@@ -1565,6 +1567,7 @@ fn mark_paint(st: &mut State, why: &'static str, all: bool) {
 
 fn invalidate_full(hwnd: HWND, why: &'static str) {
     with_state(hwnd, |st| mark_paint(st, why, true));
+    counters::note_invalidate();
     unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
 }
 
@@ -1576,10 +1579,12 @@ fn invalidate_header(hwnd: HWND, why: &'static str) {
     });
     let Some(header_h) = header_h else { return };
     if with_state(hwnd, |st| st.paint_all).unwrap_or(false) {
+        counters::note_invalidate();
         unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
         return;
     }
     let band = RECT { left: 0, top: 0, right: rc.right, bottom: header_h.max(1) };
+    counters::note_invalidate();
     unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
 }
 
@@ -1595,9 +1600,13 @@ fn invalidate_rows(hwnd: HWND, rows: &[Option<usize>], why: &'static str) {
     })
     .flatten();
     match rects {
-        None => unsafe { let _ = InvalidateRect(Some(hwnd), None, false); },
+        None => {
+            counters::note_invalidate();
+            unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        }
         Some(rects) if rects.is_empty() => {}
         Some(rects) => {
+            counters::note_invalidate();
             for rect in rects {
                 let band = RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
                 unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
@@ -1607,7 +1616,10 @@ fn invalidate_rows(hwnd: HWND, rows: &[Option<usize>], why: &'static str) {
 }
 
 fn paint(hwnd: HWND) {
-    let Some(rc) = client_box(hwnd) else { return };
+    let Some(rc) = client_box(hwnd) else {
+        counters::note_paint(0);
+        return;
+    };
     let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
     let kind = unsafe { GetUpdateRgn(hwnd, region, false) };
     let mut bounds = RECT::default();
@@ -1651,7 +1663,10 @@ fn paint(hwnd: HWND) {
         (frame, clips, all, header || all, why, rows.len())
     });
     unsafe { let _ = DeleteObject(region.into()); }
-    let Some((frame, clips, full, header, why, drawn)) = planned else { return };
+    let Some((frame, clips, full, header, why, drawn)) = planned else {
+        counters::note_paint(0);
+        return;
+    };
     let colors = frame.colors;
     let dpi = frame.dpi;
     let ok = with_state(hwnd, |st| {
@@ -1677,6 +1692,7 @@ fn paint(hwnd: HWND) {
         }
         painted
     });
+    counters::note_paint(drawn as u64);
     if timing::enabled() {
         timing::write_paint(why, drawn, timing::elapsed_us(started, timing::now()));
     }
@@ -1762,6 +1778,206 @@ fn header_texts() -> [String; 4] {
         crate::tr(crate::Key::ListColType).to_string(),
         crate::tr(crate::Key::Size).to_string(),
     ]
+}
+
+/// One column row the test channel can read. Text matches what paint draws.
+pub(crate) struct ChannelRow {
+    pub index: usize,
+    pub name: String,
+    pub date: String,
+    pub kind: String,
+    pub size: String,
+    pub folder: bool,
+}
+
+/// Snapshot of one drawn list. `None` from [`channel_view`] means the hwnd is not ours.
+pub(crate) struct ChannelView {
+    pub path: String,
+    pub focus: usize,
+    pub focus_name: String,
+    pub top: usize,
+    pub total: usize,
+    pub visible_start: usize,
+    pub rows: Vec<ChannelRow>,
+    pub painted: bool,
+    pub listing_complete: bool,
+    pub types_ready: bool,
+    pub failed: bool,
+    pub dpi: i32,
+    pub row_h: i32,
+    pub header_h: i32,
+    pub widths: [i32; 4],
+}
+
+impl ChannelView {
+    pub(crate) fn ready(&self) -> bool {
+        self.painted && self.listing_complete
+    }
+
+    pub(crate) fn focus_shown(&self) -> bool {
+        self.total > 0 && !self.failed
+    }
+}
+
+pub(crate) enum ChannelScroll {
+    Delta(i32),
+    Index(usize),
+    Name(String),
+}
+
+pub(crate) enum ChannelPick {
+    Index(usize),
+    Name(String),
+}
+
+pub(crate) fn list_hwnd(pane: usize) -> HWND {
+    native_hwnd(pane)
+}
+
+/// Paint anything the list already invalidated, so a query matches the window.
+pub(crate) fn flush_list(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe { let _ = UpdateWindow(hwnd); }
+}
+
+pub(crate) fn channel_view(hwnd: HWND) -> Option<ChannelView> {
+    with_state(hwnd, |st| view_of(hwnd, st))
+}
+
+pub(crate) fn channel_scroll(hwnd: HWND, how: ChannelScroll) -> std::result::Result<ChannelView, String> {
+    let page = with_state(hwnd, |st| body_page(hwnd, st.dpi)).ok_or_else(|| "native list is not showing".to_string())?;
+    let moved = with_state(hwnd, |st| {
+        let count = st.rows.len();
+        let next = match &how {
+            ChannelScroll::Delta(delta) => {
+                if *delta < 0 {
+                    st.top.saturating_sub((-*delta) as usize)
+                } else {
+                    st.top.saturating_add(*delta as usize)
+                }
+            }
+            ChannelScroll::Index(index) => {
+                if count == 0 || *index >= count {
+                    return Err(format!("row {index} is outside 0..{count}"));
+                }
+                *index
+            }
+            ChannelScroll::Name(name) => find_name(st, name).ok_or_else(|| format!("no row named {name}"))?,
+        };
+        st.top = clamp_top(next, count, page);
+        st.anchor = st.rows.get(st.top).copied();
+        Ok(())
+    });
+    moved.ok_or_else(|| "native list is not showing".to_string())??;
+    sync_bars(hwnd);
+    invalidate_full(hwnd, "scroll");
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+pub(crate) fn channel_focus(hwnd: HWND, how: ChannelPick) -> std::result::Result<ChannelView, String> {
+    let page = with_state(hwnd, |st| body_page(hwnd, st.dpi)).ok_or_else(|| "native list is not showing".to_string())?;
+    let moved = with_state(hwnd, |st| {
+        let count = st.rows.len();
+        let index = match &how {
+            ChannelPick::Index(index) => {
+                if count == 0 || *index >= count {
+                    return Err(format!("row {index} is outside 0..{count}"));
+                }
+                *index
+            }
+            ChannelPick::Name(name) => find_name(st, name).ok_or_else(|| format!("no row named {name}"))?,
+        };
+        let old = st.focus;
+        let old_top = st.top;
+        st.focus = index;
+        st.top = layout::reveal(st.focus, st.top, page, count);
+        st.anchor = st.rows.get(st.top).copied();
+        Ok((old, index, old_top, st.top))
+    });
+    let (old, index, old_top, top) = moved.ok_or_else(|| "native list is not showing".to_string())??;
+    sync_bars(hwnd);
+    if top != old_top {
+        invalidate_full(hwnd, "scroll");
+    } else {
+        invalidate_rows(hwnd, &[Some(old), Some(index)], "focus");
+    }
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+fn find_name(st: &State, name: &str) -> Option<usize> {
+    let model = st.model.as_ref()?;
+    let listing = model.listing();
+    st.rows.iter().position(|&index| listing.name(index as usize).is_some_and(|row| row.eq_ignore_ascii_case(name)))
+}
+
+fn on_screen(top: usize, body_h: i32, row_h: i32, count: usize) -> (usize, usize) {
+    if count == 0 || row_h <= 0 || body_h <= 0 {
+        let start = top.min(count);
+        return (start, start);
+    }
+    let shown = (body_h as usize).div_ceil(row_h as usize);
+    let start = top.min(count);
+    (start, start.saturating_add(shown).min(count))
+}
+
+fn view_of(hwnd: HWND, st: &State) -> ChannelView {
+    let m = metrics(st.dpi);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let body_h = (rc.bottom - m.header_h).max(0);
+    let (start, end) = on_screen(st.top, body_h, m.row_h, st.rows.len());
+    let mut rows = Vec::new();
+    if let Some(model) = st.model.as_ref() {
+        let listing = model.listing();
+        for row in start..end {
+            let Some(&index) = st.rows.get(row) else { continue };
+            let index = index as usize;
+            let item = listing.items().get(index);
+            let folder = item.is_some_and(|item| item.is_dir != 0);
+            let name = listing.name(index).unwrap_or_default();
+            let written = item.map(|item| item.written).unwrap_or(0);
+            rows.push(ChannelRow {
+                index: row,
+                name,
+                date: format_filetime(written, None),
+                kind: model.type_label(index).to_string(),
+                size: format_size(item.map(|item| item.size).unwrap_or(0), folder, None),
+                folder,
+            });
+            if rows.len() == 200 {
+                break;
+            }
+        }
+    }
+    let focus_name = if st.rows.is_empty() {
+        String::new()
+    } else {
+        st.model.as_ref().and_then(|model| st.rows.get(st.focus).and_then(|&index| model.listing().name(index as usize))).unwrap_or_default()
+    };
+    let types_ready = st.failed || st.rows.is_empty() || st.model.as_ref().is_some_and(|model| model.types_ready());
+    let painted = st.painted_rows || st.timed_draw;
+    let listing_complete = st.failed || (st.complete && types_ready);
+    ChannelView {
+        path: st.path.clone(),
+        focus: st.focus,
+        focus_name,
+        top: st.top,
+        total: st.rows.len(),
+        visible_start: start,
+        rows,
+        painted,
+        listing_complete,
+        types_ready,
+        failed: st.failed,
+        dpi: st.dpi,
+        row_h: m.row_h,
+        header_h: m.header_h,
+        widths: st.widths,
+    }
 }
 
 #[cfg(test)]
@@ -1878,6 +2094,76 @@ mod tests {
             assert!(!labeled(model, &listing, true).is_empty(), "folder type");
             assert!(!labeled(model, &listing, false).is_empty(), "file type");
         });
+    }
+
+    /// A real directory, not a synthetic listing. Type text is what the channel
+    /// reports for the visible rows, which is the same string paint draws.
+    #[test]
+    fn a_temp_folder_reports_type_text_for_a_folder_and_a_file() {
+        let dir = std::env::temp_dir().join(format!("maguro-list-channel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("SubFolder")).unwrap();
+        std::fs::write(dir.join("note.txt"), b"hello").unwrap();
+        let _cleanup = DirGuard(&dir);
+        let window = list_window();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(window.0, None, 0, 0, 800, 600, windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE);
+        }
+        let (generation, token, slot) = with_state(window.0, |st| {
+            st.path = dir.display().to_string();
+            st.t0 = 0;
+            st.saw_first = false;
+            st.complete = false;
+            st.painted_rows = false;
+            st.timed_draw = false;
+            let generation = st.generation.bump();
+            (generation, st.generation.token(), Arc::clone(&st.enum_slot))
+        })
+        .unwrap();
+        let worker = crate::pane::native::enumerate::request_listing(crate::pane::native::enumerate::ListingRequest {
+            dir: dir.clone(),
+            generation,
+            token,
+            hwnd: window.0.0 as isize,
+            msg: WM_NATIVE_ENUM,
+            slot,
+            timing: crate::pane::native::enumerate::StreamTiming::standard(),
+            limits: crate::pane::native::enumerate::ReadLimits::standard(),
+            t0: 0,
+            on_item: None,
+        });
+        let ready = pump_models(window.0, Duration::from_secs(15), |st| {
+            st.complete && st.rows.len() >= 2 && st.model.as_ref().is_some_and(|model| model.types_ready())
+        });
+        let _ = worker.join();
+        assert!(ready, "listing did not become ready");
+        invalidate_and_paint(window.0);
+        let view = super::channel_view(window.0).expect("view");
+        let mut box_rc = windows::Win32::Foundation::RECT::default();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(window.0, &mut box_rc) };
+        assert!(view.ready(), "painted={} complete={} rows={} total={} client={}x{}", view.painted, view.listing_complete, view.rows.len(), view.total, box_rc.right, box_rc.bottom);
+        let folder = view.rows.iter().find(|row| row.folder).expect("folder row");
+        let file = view.rows.iter().find(|row| !row.folder).expect("file row");
+        assert_eq!(folder.name, "SubFolder");
+        assert_eq!(file.name, "note.txt");
+        assert!(!folder.kind.is_empty(), "folder type blank");
+        assert!(!file.kind.is_empty(), "file type blank");
+        assert!(folder.size.is_empty(), "folder size should be blank, got {}", folder.size);
+        assert!(!file.size.is_empty(), "file size blank");
+    }
+
+    fn invalidate_and_paint(hwnd: HWND) {
+        // Call the paint path directly. The window proc swallows a panic, which
+        // would leave `painted` false and hide the failure.
+        super::invalidate_full(hwnd, "data");
+        super::paint(hwnd);
+    }
+
+    struct DirGuard<'a>(&'a std::path::Path);
+    impl Drop for DirGuard<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0);
+        }
     }
 
     fn labeled(model: &crate::pane::native::model::ListModel, listing: &Listing, dir: bool) -> String {
