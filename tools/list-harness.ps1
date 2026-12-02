@@ -107,7 +107,7 @@ function Convert-Command([string]$CommandName, [string]$RawJson, [string]$ShotPa
         if ([string]::IsNullOrWhiteSpace($ShotPath)) { throw '-Shot is required with -Command shot' }
         $body.path = $ShotPath
         $body.target = 'main'
-    } elseif ($CommandName -eq 'wait') {
+    } elseif ($CommandName -eq 'wait' -or $CommandName -eq 'wait-quiet') {
         $body.timeout_ms = [Math]::Max(1, $TimeoutSec) * 1000
     }
     return ($body | ConvertTo-Json -Compress -Depth 5)

@@ -406,6 +406,28 @@ impl Book {
     fn len(&self) -> usize {
         self.high.len() + self.low.len()
     }
+
+    fn drop_paths(&mut self, keys: &[String]) -> u64 {
+        let mut dropped = 0;
+        dropped += drop_paths_in(&mut self.high, &mut self.pending, keys);
+        dropped += drop_paths_in(&mut self.low, &mut self.pending, keys);
+        dropped
+    }
+}
+
+fn drop_paths_in(queue: &mut VecDeque<Job>, pending: &mut HashSet<String>, keys: &[String]) -> u64 {
+    let mut kept = VecDeque::new();
+    let mut dropped = 0u64;
+    while let Some(job) = queue.pop_front() {
+        if keys.iter().any(|key| job.path.eq_ignore_ascii_case(key)) {
+            pending.remove(&job.dedup);
+            dropped += 1;
+        } else {
+            kept.push_back(job);
+        }
+    }
+    *queue = kept;
+    dropped
 }
 
 fn retain_queue(queue: &mut VecDeque<Job>, pending: &mut HashSet<String>, gen: u64, lo: u32, hi: u32) -> u64 {
@@ -468,6 +490,16 @@ fn ensure_pool() {
             let _ = std::thread::Builder::new().name(format!("maguro-thumb-{i}")).spawn(worker);
         }
     });
+}
+
+/// Drop queued thumbnail reads for names that left the folder.
+pub(crate) fn forget(dir: &str, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let keys: Vec<String> = names.iter().map(|name| path_key(dir, name)).collect();
+    let mut rt = runtime();
+    rt.dropped += rt.book.drop_paths(&keys);
 }
 
 /// Drop queued work for the previous view. The next [`request`] sets the window.

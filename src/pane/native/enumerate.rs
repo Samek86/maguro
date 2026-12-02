@@ -211,6 +211,19 @@ fn is_name_surrogate(tag: u32) -> bool {
     tag & NAME_SURROGATE != 0
 }
 
+/// Directory bit, and a link when the reparse tag is a name surrogate.
+pub(crate) fn kind_of(attrs: u32, reparse_tag: u32) -> (Kind, bool) {
+    let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    let kind = if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && is_name_surrogate(reparse_tag) {
+        Kind::Link
+    } else if is_dir {
+        Kind::Dir
+    } else {
+        Kind::File
+    };
+    (kind, is_dir)
+}
+
 /// Drive letter (`C:`) or UNC share (`\\server\share`), or empty when there is neither.
 pub(crate) fn volume_key(path: &str) -> String {
     let path = path.trim_end_matches(['\\', '/', '*']);
@@ -361,6 +374,23 @@ impl Listing {
 
     fn snapshot(&self) -> Arc<Self> {
         Arc::new(self.clone())
+    }
+
+    /// One row from a watch update. `None` when the name cannot be stored.
+    pub(crate) fn push_record(&mut self, name: &str, written: u64, created: u64, size: u64, attrs: u32, kind: Kind, is_dir: bool) -> bool {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let Some((name_off, name_len)) = self.push_units(&units) else { return false };
+        self.items.push(Item {
+            written,
+            created,
+            size: if is_dir { 0 } else { size },
+            attrs,
+            name_off,
+            name_len,
+            kind,
+            is_dir: u8::from(is_dir),
+        });
+        true
     }
 
     /// `None` when `units` contains a NUL. The name is not stored.
@@ -673,15 +703,7 @@ fn push_item(data: &WIN32_FIND_DATAW, listing: &mut Listing) -> bool {
         return false;
     };
     let attrs = data.dwFileAttributes;
-    let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-    let reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
-    let kind = if reparse && is_name_surrogate(data.dwReserved0) {
-        Kind::Link
-    } else if is_dir {
-        Kind::Dir
-    } else {
-        Kind::File
-    };
+    let (kind, is_dir) = kind_of(attrs, data.dwReserved0);
     let size = if is_dir { 0 } else { ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64 };
     listing.items.push(Item {
         written: filetime(data.ftLastWriteTime),
