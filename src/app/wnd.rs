@@ -152,6 +152,9 @@ fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             return DefWindowProcW(h, msg, wp, lp);
         }
         match msg {
+            msg if msg == crate::harness::WM_HARNESS => {
+                return crate::harness::on_ui(lp);
+            }
             // While the user drags the window edge, lay the panes out once at the end (same cost reason as splitters).
             WM_SIZE => {
                 let kind = wp.0 as u32;

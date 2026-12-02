@@ -1287,6 +1287,9 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = m.wParam.0 as u16;
+            // A posted harness key is marked here, before the window proc runs.
+            // Unset harness: one relaxed load, then the key path is unchanged.
+            crate::harness::note_posted_key(m.hwnd, vk);
             if vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0 {
                 refresh_pane_drag();
             }

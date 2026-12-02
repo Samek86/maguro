@@ -33,6 +33,7 @@ mod remote;
 mod watch;
 mod archive;
 mod diskusage;
+mod harness;
 
 use imports::*;
 
@@ -143,6 +144,10 @@ fn main() -> Result<()> {
         OleInitialize(None)?; // OLE (not just COM) for drag & drop
         // This thread pumps the window loop. A later list must not read the disk here.
         crate::pane::native::mark_ui_thread();
+        // Before the first text formats, so a harness launch counts them.
+        // No pipe is created until the main window exists, and none is created
+        // when MAGURO_HARNESS is unset.
+        harness::arm();
         crate::pane::native::warm_paint();
         // marks.json only. A second process that hands off and exits does not reach this.
         crate::marks::load_live();
@@ -311,6 +316,7 @@ fn main() -> Result<()> {
         crash::show_previous();
         shell::blockext::apply(&s.blocked_shell_extensions);
         let main = open_window(s)?;
+        harness::serve(main);
         if let Some(reason) = update_fail {
             show_update_failed(main, &reason);
         }
