@@ -9,12 +9,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontFace, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_GLYPH_METRICS, DWRITE_GLYPH_RUN,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
@@ -95,6 +95,8 @@ pub(crate) struct Frame {
     /// Folder the row names are relative to. Thumbnail lookup uses it.
     pub folder: String,
     pub group_headers: Vec<GroupHeaderPaint>,
+    /// Grouped paints draw the body once. A clip only clears the new band, so the scroll copy stays.
+    pub grouped: bool,
 }
 
 pub(crate) struct Renderer {
@@ -130,6 +132,8 @@ pub(crate) struct Renderer {
     h: u32,
     /// Layouts for strings this list has already measured. UI thread only.
     cache: TextCache<IDWriteTextLayout>,
+    /// ASCII advances for icon names. Building a text layout per new name was the page-down cost.
+    ascii: Option<AsciiRun>,
     font_version: u64,
     /// A successful present left pixels we can copy. The first frame cannot blit.
     presented: bool,
@@ -145,6 +149,16 @@ struct PendingShift {
     dst_y: f32,
     width: f32,
     height: f32,
+}
+
+/// One font's ASCII advances, in pixels. Icon names skip `CreateTextLayout` when every character is here.
+struct AsciiRun {
+    face: IDWriteFontFace,
+    glyphs: [u16; 128],
+    advances: [f32; 128],
+    ascent: f32,
+    font_px: f32,
+    version: u64,
 }
 
 /// Factories and text formats, once per process. Called on the UI thread before
@@ -391,6 +405,7 @@ impl Renderer {
             w,
             h,
             cache: TextCache::new(),
+            ascii: None,
             font_version: 0,
             presented: false,
             blit_ok: true,
@@ -586,8 +601,15 @@ impl Renderer {
                 if header {
                     self.header_bar(frame);
                 }
-                self.rows(frame);
+                // A grouped scroll's frame is the dirty rows only. Drawing them inside every
+                // clip repeated each header and each new row once per clip.
+                if !frame.grouped {
+                    self.rows(frame);
+                }
                 unsafe { self.target.PopAxisAlignedClip() };
+            }
+            if frame.grouped {
+                self.rows(frame);
             }
         }
         let ok = match unsafe { self.target.EndDraw(None, None) } {
@@ -781,12 +803,13 @@ impl Renderer {
                     unsafe { self.target.FillRoundedRectangle(&rr, fill) };
                 }
             }
-            let mark = (8.0 * frame.dpi.max(96) as f32 / 96.0).max(6.0);
+            let scale = frame.dpi.max(96) as f32 / 96.0;
+            let mark = 10.0 * scale;
             let left = frame.pad_x as f32;
-            let mid_y = header.y as f32 + (header.h as f32 - mark) / 2.0;
-            let brush = self.text.clone();
-            self.chevron(left, mid_y, mark, header.collapsed, &brush);
-            let text_left = left + mark + (frame.pad_x as f32 / 2.0).max(4.0);
+            let mid_y = header.y as f32 + header.h as f32 * 0.5;
+            let brush = self.sub.clone();
+            self.chevron(left, mid_y, mark, (1.6 * scale).max(1.25), header.collapsed, &brush);
+            let text_left = left + mark + (6.0 * scale).max(4.0);
             let rect = d2rect(text_left, header.y as f32, (frame.client_w - frame.pad_x).max(text_left as i32 + 1) as f32, bottom as f32);
             let text = self.text.clone();
             self.draw_cached(&header.text, TextRole::Head, rect, &text);
@@ -795,13 +818,23 @@ impl Renderer {
         }
     }
 
-    fn chevron(&self, x: f32, y: f32, size: f32, collapsed: bool, brush: &ID2D1SolidColorBrush) {
-        if collapsed {
-            line(&self.target, x + size * 0.25, y, x + size * 0.75, y + size * 0.5, brush);
-            line(&self.target, x + size * 0.75, y + size * 0.5, x + size * 0.25, y + size, brush);
+    /// Explorer chevron. `y` is the vertical centre of the header text. Down when open, right when collapsed.
+    fn chevron(&self, x: f32, y: f32, size: f32, stroke: f32, collapsed: bool, brush: &ID2D1SolidColorBrush) {
+        let (a, b, c) = if collapsed {
+            ([x + size * 0.28, y - size * 0.38], [x + size * 0.72, y], [x + size * 0.28, y + size * 0.38])
         } else {
-            line(&self.target, x, y + size * 0.25, x + size * 0.5, y + size * 0.75, brush);
-            line(&self.target, x + size * 0.5, y + size * 0.75, x + size, y + size * 0.25, brush);
+            ([x, y - size * 0.22], [x + size * 0.5, y + size * 0.22], [x + size, y - size * 0.22])
+        };
+        // DrawLine takes the numerics vector. This crate does not name that type; it is two f32 fields.
+        unsafe {
+            let previous = self.target.GetAntialiasMode();
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let a = std::mem::transmute::<[f32; 2], _>(a);
+            let b = std::mem::transmute::<[f32; 2], _>(b);
+            let c = std::mem::transmute::<[f32; 2], _>(c);
+            let _ = self.target.DrawLine(a, b, brush, stroke, None::<&ID2D1StrokeStyle>);
+            let _ = self.target.DrawLine(b, c, brush, stroke, None::<&ID2D1StrokeStyle>);
+            self.target.SetAntialiasMode(previous);
         }
     }
 
@@ -872,11 +905,60 @@ impl Renderer {
         let rect = d2rect((x + pad) as f32, text_top, (x + frame.cell_w - pad) as f32, text_bottom);
         let brush = self.text.clone();
         let text = String::from_utf16_lossy(&row.name);
+        if self.draw_ascii_label(&text, rect, &brush) {
+            return;
+        }
         // A wrapping layout is several times a single line. Names that fit stay on the fast path.
         let em = (LIST_FONT_BODY * frame.dpi.max(96) / 96).max(1);
         let estimate = text.chars().count() as i32 * em;
         let role = if estimate > (rect.right - rect.left) as i32 { TextRole::Label } else { TextRole::Center };
         self.draw_cached(&text, role, rect, &brush);
+    }
+
+    /// Draw an ASCII icon name from cached advances. `false` means the name needs a text layout.
+    fn draw_ascii_label(&mut self, text: &str, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) -> bool {
+        if text.is_empty() || text.len() > 64 || !text.is_ascii() {
+            return false;
+        }
+        let font_px = LIST_FONT_BODY as f32 * self.dpi.max(96) as f32 / 96.0;
+        let stale = self.ascii.as_ref().is_none_or(|run| run.version != self.font_version || (run.font_px - font_px).abs() > 0.1);
+        if stale {
+            self.ascii = ascii_run(&self.body, self.font_version, font_px);
+        }
+        let Some(run) = self.ascii.as_ref() else { return false };
+        let max_w = rect.right - rect.left;
+        let mut indices = [0u16; 64];
+        let mut advances = [0f32; 64];
+        let mut width = 0f32;
+        for (i, byte) in text.bytes().enumerate() {
+            let advance = run.advances[byte as usize];
+            if advance <= 0.0 {
+                return false;
+            }
+            indices[i] = run.glyphs[byte as usize];
+            advances[i] = advance;
+            width += advance;
+        }
+        if width + 2.0 >= max_w {
+            return false;
+        }
+        let left = rect.left + (max_w - width).max(0.0) / 2.0;
+        let origin = unsafe { std::mem::transmute::<[f32; 2], _>([left, rect.top + run.ascent]) };
+        let mut glyph_run = DWRITE_GLYPH_RUN {
+            fontFace: core::mem::ManuallyDrop::new(Some(run.face.clone())),
+            fontEmSize: run.font_px,
+            glyphCount: text.len() as u32,
+            glyphIndices: indices.as_ptr(),
+            glyphAdvances: advances.as_ptr(),
+            glyphOffsets: std::ptr::null(),
+            isSideways: false.into(),
+            bidiLevel: 0,
+        };
+        unsafe {
+            let _ = self.target.DrawGlyphRun(origin, &glyph_run, brush, DWRITE_MEASURING_MODE_NATURAL);
+            let _face = core::mem::ManuallyDrop::into_inner(std::mem::replace(&mut glyph_run.fontFace, core::mem::ManuallyDrop::new(None)));
+        }
+        true
     }
 
     fn draw_glyph(&mut self, frame: &Frame, row: &RowPaint, x: f32, y: f32, icon: i32) {
@@ -973,6 +1055,45 @@ fn role_for(column: Column, header: bool) -> TextRole {
         TextRole::Body
     } else {
         TextRole::Meta
+    }
+}
+
+fn ascii_run(format: &IDWriteTextFormat, version: u64, font_px: f32) -> Option<AsciiRun> {
+    if font_px <= 0.0 {
+        return None;
+    }
+    unsafe {
+        let mut name = [0u16; 128];
+        format.GetFontFamilyName(&mut name).ok()?;
+        let collection = format.GetFontCollection().ok()?;
+        let mut index = 0u32;
+        let mut exists = windows::core::BOOL(0);
+        collection.FindFamilyName(windows::core::PCWSTR(name.as_ptr()), &mut index, &mut exists).ok()?;
+        if !exists.as_bool() {
+            return None;
+        }
+        let family = collection.GetFontFamily(index).ok()?;
+        let font = family.GetFirstMatchingFont(format.GetFontWeight(), format.GetFontStretch(), format.GetFontStyle()).ok()?;
+        let face = font.CreateFontFace().ok()?;
+        let mut metrics = DWRITE_FONT_METRICS::default();
+        face.GetMetrics(&mut metrics);
+        if metrics.designUnitsPerEm == 0 {
+            return None;
+        }
+        let mut points = [0u32; 128];
+        for (i, point) in points.iter_mut().enumerate() {
+            *point = i as u32;
+        }
+        let mut glyphs = [0u16; 128];
+        face.GetGlyphIndices(points.as_ptr(), 128, glyphs.as_mut_ptr()).ok()?;
+        let mut designed = [DWRITE_GLYPH_METRICS::default(); 128];
+        face.GetDesignGlyphMetrics(glyphs.as_ptr(), 128, designed.as_mut_ptr(), false).ok()?;
+        let scale = font_px / metrics.designUnitsPerEm as f32;
+        let mut advances = [0f32; 128];
+        for (i, metric) in designed.iter().enumerate() {
+            advances[i] = metric.advanceWidth as f32 * scale;
+        }
+        Some(AsciiRun { face, glyphs, advances, ascent: metrics.ascent as f32 * scale, font_px, version })
     }
 }
 

@@ -2828,7 +2828,11 @@ fn paint(hwnd: HWND) {
                     row_invalidate_rect(row, st.top, &m, rc.right, rc.bottom)
                 };
                 if let Some(rect) = rect {
-                    clips.push(rect);
+                    if st.grouped() {
+                        merge_clip(&mut clips, rect);
+                    } else {
+                        clips.push(rect);
+                    }
                 }
             }
         }
@@ -2875,6 +2879,21 @@ fn paint(hwnd: HWND) {
     }
     note_icons(hwnd);
     note_thumbs(hwnd);
+}
+
+/// One paint of a grouped scroll. Adjacent row rects become one clip so the body is not redrawn once per row.
+fn merge_clip(clips: &mut Vec<PxRect>, rect: PxRect) {
+    if let Some(last) = clips.last_mut() {
+        let gap = 4;
+        if rect.left <= last.right + gap && last.left <= rect.right + gap && rect.top <= last.bottom + gap && last.top <= rect.bottom + gap {
+            last.left = last.left.min(rect.left);
+            last.top = last.top.min(rect.top);
+            last.right = last.right.max(rect.right);
+            last.bottom = last.bottom.max(rect.bottom);
+            return;
+        }
+    }
+    clips.push(rect);
 }
 
 fn icon_cells_in_region(region: HRGN, top: usize, g: &grid::Grid, body_h: i32, client_w: i32, client_h: i32) -> Vec<usize> {
@@ -2965,11 +2984,13 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
             let look = row_look(selected, focused, st.hover == Some(list_index));
             // The paint brushes use this same look. The call keeps the colour table live.
             let _ = row_style(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed), look);
+            // Icon cells draw the name only. The date and size strings ask the locale per row.
+            let icon_only = st.icon();
             rows.push(RowPaint {
                 name,
-                date: format_filetime(written, None),
-                kind: model.type_label(index).to_string(),
-                size: format_size(file_size, dir, None),
+                date: if icon_only { String::new() } else { format_filetime(written, None) },
+                kind: if icon_only { String::new() } else { model.type_label(index).to_string() },
+                size: if icon_only { String::new() } else { format_size(file_size, dir, None) },
                 dir,
                 hidden,
                 icon_index,
@@ -3032,6 +3053,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
         dpi: st.dpi,
         folder: st.path.clone(),
         group_headers,
+        grouped: st.grouped(),
     }
 }
 

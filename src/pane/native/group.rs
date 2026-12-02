@@ -804,10 +804,21 @@ impl Flow {
     }
 
     fn band_of_item(&self, item: usize) -> Option<usize> {
-        self.bands.iter().position(|band| {
-            let start = band.item_start as usize;
-            item >= start && item < start + band.item_len as usize
-        })
+        let mut lo = 0usize;
+        let mut hi = self.bands.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let start = self.bands[mid].item_start as usize;
+            let end = start + self.bands[mid].item_len as usize;
+            if item < start {
+                hi = mid;
+            } else if item >= end {
+                lo = mid + 1;
+            } else {
+                return Some(mid);
+            }
+        }
+        None
     }
 
     fn band_at_detail(&self, visual: usize) -> Option<usize> {
@@ -973,13 +984,19 @@ fn partial_strips(flow: &Flow, old_y: i32, new_y: i32, body_h: i32, client_w: i3
         }
         let grid = band_top.saturating_add(flow.group_h);
         let rows = (band.item_len as usize).div_ceil(flow.columns.max(1));
-        for row in 0..rows {
+        if rows == 0 {
+            continue;
+        }
+        // Only the cell rows that meet this scroll. The index is the prefix, not a walk of the group.
+        let first = if new_top <= grid { 0 } else { ((new_top - grid) / flow.cell_h).max(0) as usize };
+        let last_y = new_bottom.saturating_sub(1);
+        if last_y < grid {
+            continue;
+        }
+        let last = ((last_y - grid) / flow.cell_h) as usize;
+        for row in first..=last.min(rows - 1) {
             let top = grid.saturating_add(row as i32 * flow.cell_h);
-            let bottom = top.saturating_add(flow.cell_h);
-            if bottom <= new_top || top >= new_bottom {
-                continue;
-            }
-            push_partial(&mut out, top, bottom, old_y, old_bottom, new_y, client_w, inflate);
+            push_partial(&mut out, top, top.saturating_add(flow.cell_h), old_y, old_bottom, new_y, client_w, inflate);
         }
     }
     out
