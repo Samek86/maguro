@@ -1,0 +1,478 @@
+//! Icon-view geometry for the drawn list. Pure functions: no window, no disk.
+//!
+//! Details stays the column list. Small icons is a multi-column row of name
+//! tiles (icon on the left, one line of text). Medium, large, and extra-large
+//! are a grid: the shell icon is centred above at most two lines of the name.
+//! Only the cells that intersect the client are laid out. Scroll is vertical,
+//! one grid row at a time, and a blit is reused only when that shift keeps a
+//! whole row of pixels.
+
+use super::layout::{reveal, scroll_paint, FullReason, PxRect, ScrollBox, ScrollPaint};
+use crate::{px, LIST_ROW_DIP};
+
+/// One notch of a standard mouse wheel. High-resolution wheels add less.
+pub(crate) const WHEEL_NOTCH: i32 = 120;
+
+/// Drawn list modes this window implements. List, tiles, and content stay on Explorer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Details,
+    Small,
+    Medium,
+    Large,
+    ExtraLarge,
+}
+
+impl Mode {
+    pub(crate) fn is_icon(self) -> bool {
+        !matches!(self, Mode::Details)
+    }
+
+    /// `(FOLDERVIEWMODE, icon size)` Explorer stores for this mode.
+    pub(crate) fn shell(self) -> (i32, i32) {
+        match self {
+            Mode::Details => (4, 16),
+            Mode::Small => (2, 16),
+            Mode::Medium => (1, 48),
+            Mode::Large => (1, 96),
+            Mode::ExtraLarge => (5, 256),
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Mode::Details => "details",
+            Mode::Small => "small",
+            Mode::Medium => "medium",
+            Mode::Large => "large",
+            Mode::ExtraLarge => "extra",
+        }
+    }
+
+    /// Icon edge at 96 DPI. Small matches the details glyph. The others match Explorer.
+    pub(crate) fn icon_dip(self) -> i32 {
+        match self {
+            Mode::Details | Mode::Small => 16,
+            Mode::Medium => 48,
+            Mode::Large => 96,
+            Mode::ExtraLarge => 256,
+        }
+    }
+}
+
+const ORDER: [Mode; 5] = [Mode::Details, Mode::Small, Mode::Medium, Mode::Large, Mode::ExtraLarge];
+
+/// `details`, `small`, `medium`, `large`, `extra` / `extra-large`.
+pub(crate) fn parse(name: &str) -> Option<Mode> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "details" | "detail" => Some(Mode::Details),
+        "small" => Some(Mode::Small),
+        "medium" => Some(Mode::Medium),
+        "large" => Some(Mode::Large),
+        "extra" | "extra-large" | "extralarge" | "extra_large" => Some(Mode::ExtraLarge),
+        _ => None,
+    }
+}
+
+/// Shell mode and icon size, when this list can draw it.
+/// Mode 1 is both medium (48) and large (96). A tie stays large, which is the historical size.
+pub(crate) fn from_shell(mode: i32, icon: i32) -> Option<Mode> {
+    match mode {
+        4 => Some(Mode::Details),
+        2 => Some(Mode::Small),
+        5 => Some(Mode::ExtraLarge),
+        1 => {
+            let icon = if icon <= 0 { 96 } else { icon };
+            if (icon - 48).abs() < (icon - 96).abs() { Some(Mode::Medium) } else { Some(Mode::Large) }
+        }
+        _ => None,
+    }
+}
+
+/// Ctrl+wheel. Positive `notches` moves toward extra-large (wheel away, Explorer zoom-in).
+/// Negative moves back toward details. The ends stop; list, tiles, and content are not in the cycle.
+pub(crate) fn step(mode: Mode, notches: i32) -> Mode {
+    let index = ORDER.iter().position(|item| *item == mode).unwrap_or(0) as i32;
+    let next = (index + notches).clamp(0, ORDER.len() as i32 - 1) as usize;
+    ORDER[next]
+}
+
+/// Notches accumulated from wheel deltas. The carry keeps a high-resolution wheel from skipping.
+pub(crate) fn take_notches(carry: &mut i32, delta: i32) -> i32 {
+    *carry = carry.saturating_add(delta);
+    let notches = *carry / WHEEL_NOTCH;
+    *carry -= notches * WHEEL_NOTCH;
+    notches
+}
+
+/// Cell size at 96 DPI: `(width, height)`.
+/// Small is a 28 DIP name tile. The others leave padding around the icon and two lines of 13 DIP text.
+pub(crate) fn cell_dip(mode: Mode) -> (i32, i32) {
+    match mode {
+        Mode::Small => (180, LIST_ROW_DIP),
+        // 8 pad + 48 icon + 6 gap + 32 text + 10 pad.
+        Mode::Medium => (96, 104),
+        // 8 pad + 96 icon + 6 gap + 32 text + 18 pad.
+        Mode::Large => (144, 160),
+        // 8 pad + 256 icon + 8 gap + 36 text + 16 pad.
+        Mode::ExtraLarge => (272, 324),
+        Mode::Details => (0, LIST_ROW_DIP),
+    }
+}
+
+/// How many label lines the cell draws. Small is one. Medium and up are two.
+pub(crate) fn label_lines(mode: Mode) -> u8 {
+    if matches!(mode, Mode::Medium | Mode::Large | Mode::ExtraLarge) { 2 } else { 1 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Grid {
+    pub columns: usize,
+    pub rows: usize,
+    pub cell_w: i32,
+    pub cell_h: i32,
+    pub icon: i32,
+    pub lines: u8,
+    pub count: usize,
+}
+
+/// Columns from the client width. A window narrower than one cell still has one column.
+/// `rows` is `ceil(count / columns)`. Resize uses this again; the folder is not re-read.
+pub(crate) fn layout(mode: Mode, dpi: i32, client_w: i32, count: usize) -> Grid {
+    let (w_dip, h_dip) = cell_dip(mode);
+    let cell_w = px(dpi, w_dip).max(1);
+    let cell_h = px(dpi, h_dip).max(1);
+    let columns = if client_w <= 0 { 1 } else { (client_w / cell_w).max(1) as usize };
+    let rows = if count == 0 { 0 } else { count.div_ceil(columns) };
+    Grid { columns, rows, cell_w, cell_h, icon: px(dpi, mode.icon_dip()).max(1), lines: label_lines(mode), count }
+}
+
+pub(crate) fn cell_of(index: usize, columns: usize) -> (usize, usize) {
+    let columns = columns.max(1);
+    (index / columns, index % columns)
+}
+
+pub(crate) fn index_of(row: usize, col: usize, columns: usize) -> usize {
+    row.saturating_mul(columns.max(1)).saturating_add(col)
+}
+
+/// Fully visible grid rows. At least one, matching the details page size.
+pub(crate) fn full_rows(body_h: i32, cell_h: i32) -> usize {
+    if cell_h <= 0 { 1 } else { (body_h.max(0) / cell_h).max(1) as usize }
+}
+
+/// Rows a Page Down moves. One full cell row stays on screen when the body is taller than a cell,
+/// so the scroll can blit that row instead of repainting the grid.
+pub(crate) fn page_step(body_h: i32, cell_h: i32) -> usize {
+    let full = full_rows(body_h, cell_h);
+    if cell_h <= 0 || body_h <= cell_h {
+        return 1;
+    }
+    let shift = (full as i32).saturating_mul(cell_h);
+    if body_h.saturating_sub(shift) >= cell_h { full } else { full.saturating_sub(1).max(1) }
+}
+
+/// Items `[start, end)` whose cells intersect the body. `top` is the first visible item, aligned to a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Range {
+    pub start: usize,
+    pub end: usize,
+    pub row: usize,
+    pub rows: usize,
+}
+
+pub(crate) fn visible_range(top: usize, body_h: i32, cell_h: i32, columns: usize, count: usize) -> Range {
+    let columns = columns.max(1);
+    if count == 0 || cell_h <= 0 || body_h <= 0 {
+        let start = (top / columns * columns).min(count);
+        return Range { start, end: start, row: start / columns, rows: 0 };
+    }
+    let row = (top / columns).min(count.div_ceil(columns).saturating_sub(1));
+    let rows = (body_h as usize).div_ceil(cell_h as usize);
+    let start = row.saturating_mul(columns).min(count);
+    let end = row.saturating_add(rows).saturating_mul(columns).min(count);
+    Range { start, end, row, rows }
+}
+
+/// First visible item after a mode change or a resize, so `focus` stays on screen.
+pub(crate) fn top_for_focus(focus: usize, count: usize, columns: usize, page_rows: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let columns = columns.max(1);
+    let grid_rows = count.div_ceil(columns);
+    let page = page_rows.max(1).min(grid_rows.max(1));
+    let focus_row = focus.min(count - 1) / columns;
+    let top_row = reveal(focus_row, focus_row, page, grid_rows);
+    top_row.saturating_mul(columns)
+}
+
+/// Scroll `top` so `focus` is inside the page, then snap to a row start.
+pub(crate) fn reveal_top(focus: usize, top: usize, count: usize, columns: usize, page_rows: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let columns = columns.max(1);
+    let grid_rows = count.div_ceil(columns);
+    let page = page_rows.max(1).min(grid_rows.max(1));
+    let focus_row = focus.min(count - 1) / columns;
+    let top_row = reveal(focus_row, top / columns, page, grid_rows);
+    top_row.saturating_mul(columns)
+}
+
+/// Keep the same first item across a reflow, then bring `focus` back if the new columns hid it.
+pub(crate) fn reflow_top(old_top: usize, focus: usize, count: usize, columns: usize, page_rows: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let columns = columns.max(1);
+    let page = page_rows.max(1);
+    let page_items = page.saturating_mul(columns);
+    let start = old_top.min(count - 1);
+    let mut top = (start / columns) * columns;
+    let focus = focus.min(count - 1);
+    if focus < top || focus >= top.saturating_add(page_items) {
+        top = top_for_focus(focus, count, columns, page);
+    }
+    let grid_rows = count.div_ceil(columns);
+    let max_row = grid_rows.saturating_sub(page.min(grid_rows.max(1)));
+    top.min(max_row.saturating_mul(columns))
+}
+
+/// Snap a scroll position to a row and keep the last page from running past the end.
+pub(crate) fn clamp_top(top: usize, count: usize, columns: usize, page_rows: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let columns = columns.max(1);
+    let grid_rows = count.div_ceil(columns).max(1);
+    let page = page_rows.max(1).min(grid_rows);
+    let max_row = grid_rows.saturating_sub(page);
+    let row = (top / columns).min(max_row);
+    row * columns
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+pub(crate) fn move_item(focus: usize, count: usize, columns: usize, page_rows: usize, step: Step) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let columns = columns.max(1);
+    let last = count - 1;
+    let focus = focus.min(last);
+    let page = page_rows.max(1).saturating_mul(columns).max(1);
+    match step {
+        Step::Left => focus.saturating_sub(1),
+        Step::Right => (focus + 1).min(last),
+        Step::Up => focus.saturating_sub(columns),
+        Step::Down => (focus + columns).min(last),
+        Step::PageUp => focus.saturating_sub(page),
+        Step::PageDown => (focus + page).min(last),
+        Step::Home => 0,
+        Step::End => last,
+    }
+}
+
+pub(crate) fn hit_cell(x: i32, y: i32, top: usize, g: &Grid) -> Option<usize> {
+    if x < 0 || y < 0 || g.cell_w <= 0 || g.cell_h <= 0 || g.count == 0 || g.columns == 0 {
+        return None;
+    }
+    let col = (x / g.cell_w) as usize;
+    if col >= g.columns {
+        return None;
+    }
+    let row = (top / g.columns).saturating_add((y / g.cell_h) as usize);
+    let index = index_of(row, col, g.columns);
+    (index < g.count).then_some(index)
+}
+
+/// Cell body clipped to the client. `None` when the item is scrolled off.
+pub(crate) fn cell_rect(index: usize, top: usize, g: &Grid, client_w: i32, client_h: i32) -> Option<PxRect> {
+    if g.columns == 0 || g.cell_w <= 0 || g.cell_h <= 0 || client_w <= 0 || client_h <= 0 || index >= g.count {
+        return None;
+    }
+    let (row, col) = cell_of(index, g.columns);
+    let top_row = top / g.columns;
+    if row < top_row {
+        return None;
+    }
+    let y = (row - top_row) as i32 * g.cell_h;
+    if y >= client_h {
+        return None;
+    }
+    let x = col as i32 * g.cell_w;
+    if x >= client_w {
+        return None;
+    }
+    let bottom = y.saturating_add(g.cell_h).min(client_h);
+    let right = x.saturating_add(g.cell_w).min(client_w);
+    (bottom > y && right > x).then_some(PxRect { left: x, top: y, right, bottom })
+}
+
+/// Invalidate box for one cell. Grown by about 2 DIP so the rounded fill is not clipped.
+pub(crate) fn dirty_rect(index: usize, top: usize, g: &Grid, client_w: i32, client_h: i32, inflate: i32) -> Option<PxRect> {
+    let body = cell_rect(index, top, g, client_w, client_h)?;
+    let inf = inflate.max(0);
+    let top = body.top.saturating_sub(inf).max(0);
+    let bottom = body.bottom.saturating_add(inf).min(client_h);
+    if bottom <= top {
+        return None;
+    }
+    Some(PxRect {
+        left: body.left.saturating_sub(inf),
+        top,
+        right: body.right.saturating_add(inf).min(client_w.saturating_add(inf)),
+        bottom,
+    })
+}
+
+/// Pixel shift of a vertical scroll, when both ends sit on a row boundary.
+/// `None` means the scroll is not a whole number of grid rows.
+pub(crate) fn row_delta_px(old_top: usize, new_top: usize, columns: usize, cell_h: i32) -> Option<i32> {
+    let columns = columns.max(1);
+    if cell_h <= 0 || old_top % columns != 0 || new_top % columns != 0 {
+        return None;
+    }
+    let rows = new_top as i32 / columns as i32 - old_top as i32 / columns as i32;
+    Some(rows.saturating_mul(cell_h))
+}
+
+/// Icon-view scroll. The header height is 0. A page, a jump, or an unaligned top is a full paint.
+pub(crate) fn scroll_delta(old_top: usize, new_top: usize, columns: usize, cell_h: i32, client_w: i32, client_h: i32, inflate: i32, force: Option<FullReason>) -> ScrollPaint {
+    let Some(delta_px) = row_delta_px(old_top, new_top, columns, cell_h) else {
+        return ScrollPaint::Full(FullReason::Unaligned);
+    };
+    let view = ScrollBox { row_h: cell_h, header_h: 0, client_w, client_h, inflate };
+    scroll_paint(delta_px, view, force)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_and_rows_follow_width_and_dpi() {
+        let small = layout(Mode::Small, 96, 800, 10);
+        assert_eq!((small.cell_w, small.cell_h, small.icon), (180, 28, 16));
+        assert_eq!(small.columns, 4);
+        assert_eq!(small.rows, 3);
+        assert_eq!(layout(Mode::Small, 96, 179, 10).columns, 1);
+        assert_eq!(layout(Mode::Small, 96, 360, 1).rows, 1);
+        assert_eq!(layout(Mode::Small, 96, 360, 0).rows, 0);
+
+        let medium = layout(Mode::Medium, 96, 800, 20);
+        assert_eq!((medium.cell_w, medium.cell_h, medium.icon, medium.lines), (96, 104, 48, 2));
+        assert_eq!(medium.columns, 8);
+        assert_eq!(medium.rows, 3);
+
+        let large = layout(Mode::Large, 96, 800, 11);
+        assert_eq!((large.cell_w, large.cell_h, large.icon), (144, 160, 96));
+        assert_eq!(large.columns, 5);
+        assert_eq!(large.rows, 3);
+
+        let extra = layout(Mode::ExtraLarge, 96, 800, 5);
+        assert_eq!((extra.cell_w, extra.cell_h, extra.icon), (272, 324, 256));
+        assert_eq!(extra.columns, 2);
+        assert_eq!(extra.rows, 3);
+        assert_eq!(layout(Mode::ExtraLarge, 96, 1200, 5).columns, 4);
+
+        // 144 DPI scales the 180 DIP tile to 270 px. 800 / 270 is 2 columns.
+        let hidpi = layout(Mode::Small, 144, 800, 10);
+        assert_eq!((hidpi.cell_w, hidpi.cell_h, hidpi.icon), (270, 42, 24));
+        assert_eq!(hidpi.columns, 2);
+        assert_eq!(layout(Mode::Large, 144, 800, 4).icon, 144);
+        assert_eq!(layout(Mode::ExtraLarge, 120, 2000, 3).icon, 320);
+        assert_eq!(layout(Mode::Medium, 192, 400, 2).icon, 96);
+    }
+
+    #[test]
+    fn visible_cells_follow_the_scroll_row() {
+        // 4 columns, 28 px cells, 100 px body → 4 intersecting rows. Top item 8 is row 2.
+        let range = visible_range(8, 100, 28, 4, 100);
+        assert_eq!(range, Range { start: 8, end: 24, row: 2, rows: 4 });
+        assert_eq!(cell_of(10, 4), (2, 2));
+        assert_eq!(index_of(2, 2, 4), 10);
+        assert_eq!(cell_of(0, 4), (0, 0));
+        assert_eq!(visible_range(0, 28, 28, 4, 100).end, 4);
+        assert_eq!(visible_range(96, 50, 28, 4, 100).start, 96);
+        assert_eq!(visible_range(0, 0, 28, 4, 10).end, 0);
+    }
+
+    #[test]
+    fn ctrl_wheel_steps_details_through_extra_large_and_back() {
+        assert_eq!(step(Mode::Details, 1), Mode::Small);
+        assert_eq!(step(Mode::Small, 1), Mode::Medium);
+        assert_eq!(step(Mode::Medium, 1), Mode::Large);
+        assert_eq!(step(Mode::Large, 1), Mode::ExtraLarge);
+        assert_eq!(step(Mode::ExtraLarge, 1), Mode::ExtraLarge);
+        assert_eq!(step(Mode::ExtraLarge, -1), Mode::Large);
+        assert_eq!(step(Mode::Large, -1), Mode::Medium);
+        assert_eq!(step(Mode::Medium, -1), Mode::Small);
+        assert_eq!(step(Mode::Small, -1), Mode::Details);
+        assert_eq!(step(Mode::Details, -1), Mode::Details);
+        assert_eq!(step(Mode::Details, 4), Mode::ExtraLarge);
+        assert_eq!(step(Mode::Large, -2), Mode::Small);
+        let mut carry = 0;
+        assert_eq!(take_notches(&mut carry, 80), 0);
+        assert_eq!(take_notches(&mut carry, 50), 1);
+        assert_eq!(carry, 10);
+        // Toward zero, same as the details wheel. -110 is not yet a notch; -120 is.
+        assert_eq!(take_notches(&mut carry, -130), -1);
+        assert_eq!(carry, 0);
+    }
+
+    #[test]
+    fn a_mode_change_keeps_the_focus_item_on_screen() {
+        // 100 items, 5 columns, 3 fully visible rows. Focus 73 is row 14.
+        let top = top_for_focus(73, 100, 5, 3);
+        assert_eq!(top, 70);
+        let focus_row = 73 / 5;
+        let top_row = top / 5;
+        assert!(focus_row >= top_row && focus_row < top_row + 3);
+        // The last item stays on the last page instead of scrolling past the end.
+        let last = top_for_focus(98, 100, 5, 3);
+        assert_eq!(last, 85);
+        assert!(98 >= last && 98 < last + 15);
+        assert_eq!(top_for_focus(0, 100, 5, 3), 0);
+        assert_eq!(top_for_focus(3, 0, 4, 2), 0);
+    }
+
+    #[test]
+    fn one_grid_row_blits_and_a_page_does_not() {
+        let one = scroll_delta(0, 4, 4, 160, 800, 640, 2, None);
+        assert!(matches!(one, ScrollPaint::Blit(_)), "{one:?}");
+        let page = scroll_delta(0, 16, 4, 160, 800, 640, 2, None);
+        assert!(matches!(page, ScrollPaint::Full(FullReason::Jump)), "{page:?}");
+        let skew = scroll_delta(1, 5, 4, 160, 800, 640, 2, None);
+        assert!(matches!(skew, ScrollPaint::Full(FullReason::Unaligned)));
+        // 700 px body, 160 px cells: a 4-row jump leaves only a partial cell, so Page Down
+        // moves 3 rows and a full cell row stays to be blitted.
+        assert_eq!(page_step(700, 160), 3);
+        let kept = scroll_delta(0, 3 * 4, 4, 160, 800, 700, 2, None);
+        assert!(matches!(kept, ScrollPaint::Blit(_)), "{kept:?}");
+        assert_eq!(from_shell(4, 16), Some(Mode::Details));
+        assert_eq!(from_shell(2, 16), Some(Mode::Small));
+        assert_eq!(from_shell(1, 48), Some(Mode::Medium));
+        assert_eq!(from_shell(1, 96), Some(Mode::Large));
+        assert_eq!(from_shell(1, 0), Some(Mode::Large));
+        assert_eq!(from_shell(1, 72), Some(Mode::Large));
+        assert_eq!(from_shell(5, 256), Some(Mode::ExtraLarge));
+        assert_eq!(from_shell(3, 16), None);
+        assert_eq!(from_shell(6, 48), None);
+        assert_eq!(from_shell(8, 32), None);
+        assert_eq!(parse("Extra-Large"), Some(Mode::ExtraLarge));
+        assert_eq!(crate::LIST_ICON_GAP_DIP, 8);
+        assert_eq!(crate::LIST_PAD_X_DIP, 12);
+    }
+}

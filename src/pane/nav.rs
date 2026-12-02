@@ -2394,6 +2394,9 @@ pub(crate) unsafe fn header_close(i: usize) {
 }
 
 unsafe fn pane_mode_icon(i: usize) -> Option<(i32, i32)> {
+    if super::native::showing(i) {
+        return super::native::mode_pair(i);
+    }
     let fv = view_of::<IFolderView2>(i)?;
     let (mut m, mut z) = (FOLDERVIEWMODE(0), 0);
     fv.GetViewModeAndIconSize(&mut m, &mut z).ok()?;
@@ -2403,6 +2406,20 @@ unsafe fn pane_mode_icon(i: usize) -> Option<(i32, i32)> {
 /// The menu's view. With per-folder memory on, the folder keeps this mode and size
 /// (columns and grouping already stored for it stay). With memory off, the pane keeps it.
 pub(crate) unsafe fn commit_pane_view(i: usize, mode: i32, icon: i32) {
+    if super::native::showing(i) {
+        if let Some(native) = super::native::grid::from_shell(mode, icon) {
+            let _ = super::native::set_pane_mode(i, native);
+            return;
+        }
+        // List, tiles, and content are not drawn here. Hand the folder back to Explorer.
+        app(|a| {
+            if i < a.s.views.len() {
+                a.s.views[i] = (mode, icon);
+            }
+        });
+        super::native::fallback(i);
+        return;
+    }
     let Some(fv) = view_of::<IFolderView2>(i) else {
         _ = MessageBeep(MB_ICONWARNING);
         return;

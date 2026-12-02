@@ -10,6 +10,7 @@ pub(crate) mod enumerate;
 pub(crate) mod icons;
 pub(crate) mod format;
 pub(crate) mod kind;
+pub(crate) mod grid;
 pub(crate) mod layout;
 pub(crate) mod model;
 mod paint;
@@ -20,8 +21,8 @@ mod win;
 pub(crate) use counters::{arm as arm_counters, armed, reset as reset_counters, snapshot as counter_snapshot};
 pub(crate) use enumerate::mark_ui_thread;
 pub(crate) use win::{
-    captures, channel_focus, channel_scroll, channel_view, flush_list, go_back, go_forward, go_parent, list_hwnd, list_proc, note_shell_arrival, on_hidden_changed, on_key, open_folder, paint_if_pending, prime_native,
-    reload, restyle_all, row_count, set_filter, shell_deferred, showing, take_pending_top, wants_native, ChannelPick, ChannelScroll, ChannelView,
+    captures, channel_focus, channel_mode, channel_scroll, channel_view, fallback, flush_list, go_back, go_forward, go_parent, list_hwnd, list_proc, mode_pair, note_shell_arrival, on_hidden_changed, on_key, open_folder, paint_if_pending, prime_native,
+    reload, restyle_all, row_count, set_filter, set_pane_mode, shell_deferred, showing, take_pending_top, wants_native, ChannelPick, ChannelScroll, ChannelView,
 };
 
 /// Direct2D and DirectWrite, once, on the UI thread, before the first folder.
