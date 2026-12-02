@@ -2186,6 +2186,13 @@ pub(crate) unsafe fn popup_pane_tint(owner: HWND, pane: usize, at: POINT) {
 /// Right-click on a pane header: view, colour, then split / tab / path / close.
 const VIEW_CMD: usize = 210;
 const SAVE_VIEW_CMD: usize = 218;
+const GROUP_NONE: usize = 250;
+const GROUP_NAME: usize = 251;
+const GROUP_DATE: usize = 252;
+const GROUP_TYPE: usize = 253;
+const GROUP_SIZE: usize = 254;
+const GROUP_ASC: usize = 255;
+const GROUP_DESC: usize = 256;
 const SPLIT_RIGHT_CMD: usize = 230;
 const SPLIT_BELOW_CMD: usize = 231;
 const NEW_TAB_CMD: usize = 232;
@@ -2225,6 +2232,7 @@ pub(crate) unsafe fn tint_menu(h: HWND, i: usize, at: POINT) {
         _ = CheckMenuRadioItem(view, VIEW_CMD as u32, (VIEW_CMD + EXPLORER_VIEWS.len() - 1) as u32, (VIEW_CMD + k) as u32, MF_BYCOMMAND.0);
     }
     _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
+    append_native_group(view, i);
     let save_flags = if checked.is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
     _ = AppendMenuW(view, save_flags, SAVE_VIEW_CMD, &HSTRING::from(tr(crate::Key::SaveAsDefaultView)));
     _ = AppendMenuW(menu, MF_POPUP, view.0 as usize, &HSTRING::from(tr(crate::Key::View)));
@@ -2270,6 +2278,9 @@ pub(crate) unsafe fn tint_menu(h: HWND, i: usize, at: POINT) {
         save_pane_default_view(i);
         return;
     }
+    if apply_native_group(i, pick) {
+        return;
+    }
     if let Some(tint) = tint_pick(pick) {
         if i < MAXP {
             apply_pane_tint(i, tint);
@@ -2306,12 +2317,67 @@ pub(crate) unsafe fn popup_view_modes(owner: HWND, pane: usize, at: POINT) {
     if let Some(k) = checked {
         _ = CheckMenuRadioItem(view, VIEW_CMD as u32, (VIEW_CMD + EXPLORER_VIEWS.len() - 1) as u32, (VIEW_CMD + k) as u32, MF_BYCOMMAND.0);
     }
+    if super::native::showing(pane) {
+        _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
+        append_native_group(view, pane);
+    }
     let pick = TrackPopupMenu(view, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, None, owner, None).0 as usize;
     _ = DestroyMenu(view);
     if (VIEW_CMD..VIEW_CMD + EXPLORER_VIEWS.len()).contains(&pick) {
         let (mode, icon, ..) = EXPLORER_VIEWS[pick - VIEW_CMD];
         commit_pane_view(pane, mode, icon);
+        return;
     }
+    let _ = apply_native_group(pane, pick);
+}
+
+/// Group by, on the view menu, only while this pane is drawing the list itself.
+unsafe fn append_native_group(view: HMENU, pane: usize) {
+    if !super::native::showing(pane) {
+        return;
+    }
+    let spec = super::native::pane_group(pane);
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let add = |id: usize, label: crate::Key| {
+        _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(tr(label)));
+    };
+    add(GROUP_NONE, crate::Key::None);
+    add(GROUP_NAME, crate::Key::Name);
+    add(GROUP_DATE, crate::Key::DateModified);
+    add(GROUP_TYPE, crate::Key::ListColType);
+    add(GROUP_SIZE, crate::Key::Size);
+    let checked = match spec.key {
+        super::native::group::GroupKey::None => GROUP_NONE,
+        super::native::group::GroupKey::Name => GROUP_NAME,
+        super::native::group::GroupKey::Date => GROUP_DATE,
+        super::native::group::GroupKey::Type => GROUP_TYPE,
+        super::native::group::GroupKey::Size => GROUP_SIZE,
+    };
+    _ = CheckMenuRadioItem(menu, GROUP_NONE as u32, GROUP_SIZE as u32, checked as u32, MF_BYCOMMAND.0);
+    _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    add(GROUP_ASC, crate::Key::GroupAsc);
+    add(GROUP_DESC, crate::Key::GroupDesc);
+    let order = if spec.dir == super::native::group::GroupDir::Asc { GROUP_ASC } else { GROUP_DESC };
+    _ = CheckMenuRadioItem(menu, GROUP_ASC as u32, GROUP_DESC as u32, order as u32, MF_BYCOMMAND.0);
+    _ = AppendMenuW(view, MF_POPUP, menu.0 as usize, &HSTRING::from(tr(crate::Key::GroupBy)));
+}
+
+fn apply_native_group(pane: usize, pick: usize) -> bool {
+    if !super::native::showing(pane) {
+        return false;
+    }
+    let spec = super::native::pane_group(pane);
+    let next = match pick {
+        GROUP_NONE => super::native::group::GroupSpec { key: super::native::group::GroupKey::None, dir: spec.dir },
+        GROUP_NAME => super::native::group::GroupSpec { key: super::native::group::GroupKey::Name, dir: spec.dir },
+        GROUP_DATE => super::native::group::GroupSpec { key: super::native::group::GroupKey::Date, dir: spec.dir },
+        GROUP_TYPE => super::native::group::GroupSpec { key: super::native::group::GroupKey::Type, dir: spec.dir },
+        GROUP_SIZE => super::native::group::GroupSpec { key: super::native::group::GroupKey::Size, dir: spec.dir },
+        GROUP_ASC => super::native::group::GroupSpec { key: spec.key, dir: super::native::group::GroupDir::Asc },
+        GROUP_DESC => super::native::group::GroupSpec { key: spec.key, dir: super::native::group::GroupDir::Desc },
+        _ => return false,
+    };
+    super::native::set_pane_group(pane, next)
 }
 
 /// Shell parsing name of the folder on display. A filesystem folder's name is its path.

@@ -303,6 +303,8 @@ pub(crate) enum Hit {
     Divider(usize),
     /// Index into the filtered view, not the listing.
     Row(usize),
+    /// Group header. The index is the band, so Left/Right can collapse it later.
+    Group(usize),
 }
 
 pub(crate) fn hit_test(x: i32, y: i32, scroll_x: i32, top: usize, m: &Metrics, widths: &[i32; 4], count: usize) -> Hit {
@@ -822,6 +824,7 @@ mod tests {
             include_str!("grid.rs"),
             include_str!("icons.rs"),
             include_str!("thumbs.rs"),
+            include_str!("group.rs"),
         );
         assert!(!src.contains("SetTimer"), "the native list must not arm a timer to repaint");
     }

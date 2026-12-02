@@ -50,7 +50,22 @@ pub(crate) struct RowPaint {
     pub thumb_h: u32,
     pub look: RowLook,
     /// Index in the filtered view, not the position inside `Frame::rows`.
+    /// In a grouped details list this is the visual row, header included.
     pub slot: usize,
+    /// Icon view with group headers. `origin_*` is the cell's client position.
+    pub placed: bool,
+    pub origin_x: i32,
+    pub origin_y: i32,
+}
+
+/// One group header. `y` is the client coordinate, under the column header in details.
+pub(crate) struct GroupHeaderPaint {
+    pub text: String,
+    pub collapsed: bool,
+    pub hot: bool,
+    pub focused: bool,
+    pub y: i32,
+    pub h: i32,
 }
 
 pub(crate) struct Frame {
@@ -79,6 +94,7 @@ pub(crate) struct Frame {
     pub dpi: i32,
     /// Folder the row names are relative to. Thumbnail lookup uses it.
     pub folder: String,
+    pub group_headers: Vec<GroupHeaderPaint>,
 }
 
 pub(crate) struct Renderer {
@@ -645,6 +661,7 @@ impl Renderer {
     }
 
     fn rows(&mut self, frame: &Frame) {
+        self.group_chrome(frame);
         if frame.icon_view {
             self.icon_cells(frame);
             return;
@@ -747,17 +764,64 @@ impl Renderer {
         }
     }
 
+    fn group_chrome(&mut self, frame: &Frame) {
+        for header in &frame.group_headers {
+            if header.h <= 0 || header.y >= self.h as i32 {
+                continue;
+            }
+            let bottom = header.y.saturating_add(header.h);
+            if header.hot || header.focused {
+                let fill = if header.focused { &self.sel_focus } else { &self.hover };
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: d2rect(1.0, header.y as f32 + 1.0, frame.client_w.max(1) as f32 - 1.0, bottom as f32 - 1.0),
+                    radiusX: frame.radius as f32,
+                    radiusY: frame.radius as f32,
+                };
+                if rr.rect.bottom > rr.rect.top && rr.rect.right > rr.rect.left {
+                    unsafe { self.target.FillRoundedRectangle(&rr, fill) };
+                }
+            }
+            let mark = (8.0 * frame.dpi.max(96) as f32 / 96.0).max(6.0);
+            let left = frame.pad_x as f32;
+            let mid_y = header.y as f32 + (header.h as f32 - mark) / 2.0;
+            let brush = self.text.clone();
+            self.chevron(left, mid_y, mark, header.collapsed, &brush);
+            let text_left = left + mark + (frame.pad_x as f32 / 2.0).max(4.0);
+            let rect = d2rect(text_left, header.y as f32, (frame.client_w - frame.pad_x).max(text_left as i32 + 1) as f32, bottom as f32);
+            let text = self.text.clone();
+            self.draw_cached(&header.text, TextRole::Head, rect, &text);
+            let y1 = bottom as f32 - 1.0;
+            line(&self.target, 0.0, y1, frame.client_w.max(1) as f32, y1, &self.line);
+        }
+    }
+
+    fn chevron(&self, x: f32, y: f32, size: f32, collapsed: bool, brush: &ID2D1SolidColorBrush) {
+        if collapsed {
+            line(&self.target, x + size * 0.25, y, x + size * 0.75, y + size * 0.5, brush);
+            line(&self.target, x + size * 0.75, y + size * 0.5, x + size * 0.25, y + size, brush);
+        } else {
+            line(&self.target, x, y + size * 0.25, x + size * 0.5, y + size * 0.75, brush);
+            line(&self.target, x + size * 0.5, y + size * 0.75, x + size, y + size * 0.25, brush);
+        }
+    }
+
     fn icon_cells(&mut self, frame: &Frame) {
         let columns = frame.columns.max(1);
         for row in &frame.rows {
-            let col = row.slot % columns;
-            let grid_row = row.slot / columns;
-            let top_row = frame.view_top / columns;
-            if grid_row < top_row {
+            let (x, y) = if row.placed {
+                (row.origin_x, row.origin_y)
+            } else {
+                let col = row.slot % columns;
+                let grid_row = row.slot / columns;
+                let top_row = frame.view_top / columns;
+                if grid_row < top_row {
+                    continue;
+                }
+                (col as i32 * frame.cell_w, (grid_row - top_row) as i32 * frame.row_h)
+            };
+            if row.placed && (y >= self.h as i32 || y.saturating_add(frame.row_h) <= 0) {
                 continue;
             }
-            let x = col as i32 * frame.cell_w;
-            let y = (grid_row - top_row) as i32 * frame.row_h;
             self.cell_back(frame, row.look, x, y);
             if frame.label_lines <= 1 {
                 self.tile_cell(frame, row, x, y);

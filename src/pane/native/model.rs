@@ -253,6 +253,16 @@ impl ListModel {
         self.types.as_ref().map(|types| types.label(index)).unwrap_or("")
     }
 
+    /// Type-group id for this item. `u32::MAX` until the type pass has filled it.
+    pub(crate) fn type_token(&self, index: usize) -> u32 {
+        self.types.as_ref().and_then(|types| types.item.get(index).copied()).unwrap_or(u32::MAX)
+    }
+
+    /// Friendly name for a [`type_token`]. Empty when the token is unknown.
+    pub(crate) fn token_label(&self, token: u32) -> &str {
+        self.types.as_ref().and_then(|types| types.labels.get(token as usize).map(String::as_str)).unwrap_or("")
+    }
+
     /// Friendly names are present for every row. The first paint can skip them.
     pub(crate) fn types_ready(&self) -> bool {
         self.types.as_ref().is_some_and(|types| types.len() == self.listing.len())
