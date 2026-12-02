@@ -43,6 +43,11 @@ pub(crate) struct RowPaint {
     pub icon_index: i32,
     pub icon_overlay: u8,
     pub icon_ready: bool,
+    /// File identity for the thumbnail cache. Zero width means the cell draws the icon.
+    pub file_size: u64,
+    pub written: u64,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
     pub look: RowLook,
     /// Index in the filtered view, not the position inside `Frame::rows`.
     pub slot: usize,
@@ -72,6 +77,8 @@ pub(crate) struct Frame {
     pub headers: [String; 4],
     pub empty: Option<String>,
     pub dpi: i32,
+    /// Folder the row names are relative to. Thumbnail lookup uses it.
+    pub folder: String,
 }
 
 pub(crate) struct Renderer {
@@ -99,6 +106,8 @@ pub(crate) struct Renderer {
     stocks: std::collections::HashMap<(u8, u32), ID2D1Bitmap>,
     /// Shell bitmaps for this device, keyed by image index, overlay, and pixel size.
     shell: std::collections::HashMap<(i32, u8, u32), ID2D1Bitmap>,
+    /// Fitted thumbnails for this device. Dropped with the shell bitmaps on a mode change.
+    thumbs: std::collections::HashMap<String, ID2D1Bitmap>,
     dpi: i32,
     dark_bg: u32,
     w: u32,
@@ -358,6 +367,7 @@ impl Renderer {
             file,
             stocks: std::collections::HashMap::new(),
             shell: std::collections::HashMap::new(),
+            thumbs: std::collections::HashMap::new(),
             dpi,
             dark_bg: colors.bg,
             w,
@@ -629,6 +639,7 @@ impl Renderer {
     pub(crate) fn drop_shell(&mut self) {
         self.shell.clear();
         self.stocks.clear();
+        self.thumbs.clear();
     }
 
     fn rows(&mut self, frame: &Frame) {
@@ -803,14 +814,49 @@ impl Renderer {
         self.draw_cached(&text, role, rect, &brush);
     }
 
-    fn draw_glyph(&mut self, _frame: &Frame, row: &RowPaint, x: f32, y: f32, icon: i32) {
+    fn draw_glyph(&mut self, frame: &Frame, row: &RowPaint, x: f32, y: f32, icon: i32) {
         let px = icon.max(1) as u32;
+        if row.thumb_w > 0 && row.thumb_h > 0 {
+            if let Some(bitmap) = self.thumb_bitmap(frame, row, px) {
+                let place = super::thumbs::aspect_fit(row.thumb_w, row.thumb_h, px);
+                let left = x + place.x as f32;
+                let top = y + place.y as f32;
+                let dest = d2rect(left, top, left + place.w as f32, top + place.h as f32);
+                let opacity = if row.hidden { super::icons::GHOST_OPACITY } else { 1.0 };
+                unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
+                hairline(&self.target, dest, &self.line);
+                return;
+            }
+        }
         let shell = if row.icon_ready { self.shell_bitmap(row.icon_index, row.icon_overlay, px) } else { None };
         let bitmap = shell.or_else(|| self.placeholder(row.dir, px));
         let Some(bitmap) = bitmap else { return };
         let dest = d2rect(x, y, x + icon as f32, y + icon as f32);
         let opacity = if row.hidden { super::icons::GHOST_OPACITY } else { 1.0 };
         unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
+    }
+
+    /// Device bitmap for one fitted thumbnail. Recreated after the pixel cache drops it.
+    fn thumb_bitmap(&mut self, frame: &Frame, row: &RowPaint, px: u32) -> Option<ID2D1Bitmap> {
+        let name = String::from_utf16_lossy(&row.name);
+        let key = super::thumbs::cache_key(&frame.folder, &name, row.file_size, row.written, px);
+        if let Some(bitmap) = self.thumbs.get(&key) {
+            if super::thumbs::touch(&frame.folder, &name, row.file_size, row.written, px) {
+                return Some(bitmap.clone());
+            }
+            self.thumbs.remove(&key);
+            return None;
+        }
+        let pic = super::thumbs::copy(&frame.folder, &name, row.file_size, row.written, px)?;
+        if pic.w == 0 || pic.h == 0 {
+            return None;
+        }
+        let bitmap = bitmap_from_bgra_wh(&self.target, &pic.pixels, pic.w, pic.h)?;
+        if self.thumbs.len() >= super::thumbs::ITEM_CAP {
+            self.thumbs.clear();
+        }
+        self.thumbs.insert(key, bitmap.clone());
+        Some(bitmap)
     }
 
     /// Generic shell folder or document at `px`, until the real icon arrives.
@@ -967,7 +1013,11 @@ fn icon_bitmap_at(target: &ID2D1HwndRenderTarget, icon: HICON, box_px: u32, draw
 }
 
 fn bitmap_from_bgra(target: &ID2D1HwndRenderTarget, pixels: &[u8], px: u32) -> Option<ID2D1Bitmap> {
-    if px == 0 || pixels.len() < (px * px * 4) as usize {
+    bitmap_from_bgra_wh(target, pixels, px, px)
+}
+
+fn bitmap_from_bgra_wh(target: &ID2D1HwndRenderTarget, pixels: &[u8], w: u32, h: u32) -> Option<ID2D1Bitmap> {
+    if w == 0 || h == 0 || pixels.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
         return None;
     }
     let props = D2D1_BITMAP_PROPERTIES {
@@ -975,7 +1025,18 @@ fn bitmap_from_bgra(target: &ID2D1HwndRenderTarget, pixels: &[u8], px: u32) -> O
         dpiX: 96.0,
         dpiY: 96.0,
     };
-    unsafe { target.CreateBitmap(D2D_SIZE_U { width: px, height: px }, Some(pixels.as_ptr() as *const _), px * 4, &props).ok() }
+    unsafe { target.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels.as_ptr() as *const _), w * 4, &props).ok() }
+}
+
+/// One-pixel hairline around a photo. The colour is the list line token.
+fn hairline(target: &ID2D1HwndRenderTarget, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
+    if rect.right - rect.left < 2.0 || rect.bottom - rect.top < 2.0 {
+        return;
+    }
+    line(target, rect.left, rect.top, rect.right, rect.top, brush);
+    line(target, rect.left, rect.bottom - 1.0, rect.right, rect.bottom - 1.0, brush);
+    line(target, rect.left, rect.top, rect.left, rect.bottom, brush);
+    line(target, rect.right - 1.0, rect.top, rect.right - 1.0, rect.bottom, brush);
 }
 
 fn premultiply(pixels: *mut u32, n: usize) {

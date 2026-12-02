@@ -310,6 +310,11 @@ fn handle_line(line: &str) -> String {
             crate::pane::native::icons::reset_stats();
             icons_reply()
         }
+        "thumbs" => thumbs_reply(),
+        "thumbs_reset" => {
+            crate::pane::native::thumbs::reset_stats();
+            thumbs_reply()
+        }
         "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
@@ -738,7 +743,7 @@ fn visible_body(view: &ChannelView) -> Value {
     let rows: Vec<Value> = view
         .rows
         .iter()
-        .map(|row| json!({"index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder, "row": row.row, "col": row.col}))
+        .map(|row| json!({"index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder, "row": row.row, "col": row.col, "show": row.show}))
         .collect();
     json!({
         "kind": "native",
@@ -776,6 +781,19 @@ fn counters_reply() -> String {
         "text_layouts": snap.text_layouts,
         "invalidates": snap.invalidates,
         "idle_paints": snap.idle_paints,
+    }))
+}
+
+fn thumbs_reply() -> String {
+    let snap = crate::pane::native::thumbs::stats();
+    finish(json!({
+        "requests": snap.requests,
+        "hits": snap.hits,
+        "none": snap.none,
+        "dropped": snap.dropped,
+        "bytes": snap.bytes,
+        "entries": snap.entries,
+        "queue_len": snap.queue_len,
     }))
 }
 

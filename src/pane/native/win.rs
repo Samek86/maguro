@@ -14,6 +14,7 @@ use crate::imports::*;
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
 use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, Kind, ListingRequest, Phase, ReadLimits, StreamTiming};
 use crate::pane::native::icons::{self, IconState, RowAsk, WM_NATIVE_ICON};
+use crate::pane::native::thumbs::{self, ThumbAsk, ThumbState, WM_NATIVE_THUMB};
 use crate::pane::native::format::{format_filetime, format_size};
 use crate::pane::native::kind::{self, list_kind, ListKind};
 use crate::pane::native::grid::{self, Mode};
@@ -96,6 +97,7 @@ struct State {
     /// `top / page`. Moving a viewport starts a new bitmap generation.
     icon_epoch: u64,
     icons_timed: bool,
+    thumbs_timed: bool,
     icon_force: bool,
     /// Last scheduled prefetch window: start, end, generation, pixel size.
     icon_span: (u32, u32, u64, u32),
@@ -146,6 +148,7 @@ impl State {
             icon_gen: 1,
             icon_epoch: 0,
             icons_timed: false,
+            thumbs_timed: false,
             icon_force: true,
             icon_span: (0, 0, 0, 0),
             view: saved_mode(pane),
@@ -538,12 +541,15 @@ fn start_listing(hwnd: HWND, path: &str) {
         st.timed_draw = false;
         st.painted_rows = false;
         st.icons_timed = false;
+        st.thumbs_timed = false;
         st.icon_epoch = 0;
         st.icon_force = true;
         st.icon_span = (0, 0, 0, 0);
         st.icon_gen = st.icon_gen.wrapping_add(1).max(1);
         icons::retire(st.icon_gen);
+        thumbs::retire(st.icon_gen);
         icons::bump_pixel_generation();
+        thumbs::bump_generation();
         st.show_hidden = unsafe { crate::hidden() };
         st.filter = crate::filter_of(st.pane);
         st.inflight = None;
@@ -661,6 +667,7 @@ pub(crate) unsafe fn on_hidden_changed() {
             st.show_hidden = show;
             rebuild_rows(st);
             st.icons_timed = false;
+            st.thumbs_timed = false;
             st.icon_force = true;
         });
         schedule_icons(hwnd);
@@ -877,6 +884,7 @@ fn apply_mode(hwnd: HWND, mode: Mode) {
         st.icon_force = true;
         st.icon_span = (0, 0, 0, 0);
         st.icons_timed = false;
+        st.thumbs_timed = false;
         if mode.is_icon() {
             let g = icon_geom(hwnd, st);
             st.top = grid::top_for_focus(st.focus, st.rows.len(), g.grid.columns, g.page_rows);
@@ -889,6 +897,7 @@ fn apply_mode(hwnd: HWND, mode: Mode) {
             renderer.drop_shell();
         }
         icons::bump_pixel_generation();
+        thumbs::bump_generation();
         Some(st.pane)
     })
     .flatten();
@@ -1007,6 +1016,10 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             apply_icons(hwnd);
             LRESULT(0)
         }
+        WM_NATIVE_THUMB => {
+            apply_thumbs(hwnd);
+            LRESULT(0)
+        }
         WM_SIZE | WM_DPICHANGED => {
             let dpi = if msg == WM_DPICHANGED { ((wp.0 >> 16) & 0xffff) as i32 } else { GetDpiForWindow(hwnd) as i32 }.max(96);
             with_state(hwnd, |st| {
@@ -1016,6 +1029,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     st.renderer = None;
                     st.icon_force = true;
                     icons::bump_pixel_generation();
+                    thumbs::bump_generation();
                 }
                 if st.icon() {
                     reflow_icon(hwnd, st);
@@ -2034,20 +2048,39 @@ fn schedule_from(hwnd: HWND, st: &mut State) {
     if epoch != st.icon_epoch {
         st.icon_epoch = epoch;
         icons::bump_pixel_generation();
+        thumbs::bump_generation();
     }
     st.icon_force = false;
     st.icon_span = span;
     let Some(model) = st.model.as_ref() else { return };
     let listing = model.listing();
+    let want_thumb = thumbs::wanted(st.view);
     let mut asks = Vec::with_capacity(p1.saturating_sub(p0));
+    let mut thumb_asks = Vec::new();
     for row in p0..p1 {
         let Some(index) = st.rows.get(row).copied() else { continue };
         let index = index as usize;
         let Some(item) = listing.items().get(index) else { continue };
         let Some(name) = listing.name(index) else { continue };
+        if want_thumb {
+            thumb_asks.push(ThumbAsk {
+                row: row as u32,
+                name: name.clone(),
+                size: item.size,
+                written: item.written,
+                folder: item.is_dir != 0,
+                attrs: item.attrs,
+            });
+        }
         asks.push(RowAsk { row: row as u32, name, attrs: item.attrs, link: item.kind == Kind::Link });
     }
-    icons::request(hwnd.0 as isize, st.icon_gen, &st.path, &asks, (v0 as u32, v1 as u32), (p0 as u32, p1 as u32), px);
+    let hwnd_bits = hwnd.0 as isize;
+    icons::request(hwnd_bits, st.icon_gen, &st.path, &asks, (v0 as u32, v1 as u32), (p0 as u32, p1 as u32), px);
+    if want_thumb {
+        thumbs::request(hwnd_bits, st.icon_gen, &st.path, &thumb_asks, (v0 as u32, v1 as u32), (p0 as u32, p1 as u32), px);
+    } else {
+        thumbs::retire(st.icon_gen);
+    }
 }
 
 fn icon_band(hwnd: HWND, st: &State) -> (usize, usize) {
@@ -2118,6 +2151,82 @@ fn apply_icons(hwnd: HWND) {
             invalidate_rows(hwnd, &rows, "icon");
         }
     }
+}
+
+fn apply_thumbs(hwnd: HWND) {
+    let gen = with_state(hwnd, |st| st.icon_gen).unwrap_or(0);
+    let Some(arrival) = thumbs::drain(hwnd.0 as isize, gen) else {
+        return;
+    };
+    let rows = with_state(hwnd, |st| {
+        if !thumbs::wanted(st.view) {
+            return Vec::new();
+        }
+        let px = icon_edge(st);
+        if arrival.px != px {
+            return Vec::new();
+        }
+        let (v0, v1) = icon_band(hwnd, st);
+        let Some(model) = st.model.as_ref() else { return Vec::new() };
+        let listing = model.listing();
+        let mut rows = Vec::new();
+        for row in v0..v1 {
+            let Some(&index) = st.rows.get(row) else { continue };
+            let index = index as usize;
+            let Some(item) = listing.items().get(index) else { continue };
+            let Some(name) = listing.name(index) else { continue };
+            if thumbs::path_key(&st.path, &name) != arrival.path {
+                continue;
+            }
+            let state = thumbs::lookup(&st.path, &name, item.size, item.written, px, item.is_dir != 0, st.view);
+            if matches!(state, ThumbState::Ready { .. }) {
+                rows.push(Some(row));
+            }
+            break;
+        }
+        rows
+    });
+    if let Some(rows) = rows {
+        if !rows.is_empty() {
+            invalidate_rows(hwnd, &rows, "thumb");
+        }
+    }
+    note_thumbs(hwnd);
+}
+
+fn note_thumbs(hwnd: HWND) {
+    with_state(hwnd, |st| {
+        if st.thumbs_timed || st.t0 == 0 || !(st.complete || st.failed) {
+            return;
+        }
+        if !thumbs::wanted(st.view) || thumbs_ready(hwnd, st) {
+            st.thumbs_timed = true;
+            timing::write_line(st.t0, "thumbs_done");
+        }
+    });
+}
+
+fn thumbs_ready(hwnd: HWND, st: &State) -> bool {
+    if st.rows.is_empty() {
+        return st.complete || st.failed;
+    }
+    let (v0, v1) = icon_band(hwnd, st);
+    if v0 == v1 {
+        return false;
+    }
+    let px = icon_edge(st);
+    let Some(model) = st.model.as_ref() else { return false };
+    let listing = model.listing();
+    (v0..v1).all(|row| {
+        let Some(&index) = st.rows.get(row) else { return true };
+        let index = index as usize;
+        let Some(item) = listing.items().get(index) else { return true };
+        if item.is_dir != 0 {
+            return true;
+        }
+        let Some(name) = listing.name(index) else { return true };
+        matches!(thumbs::lookup(&st.path, &name, item.size, item.written, px, false, st.view), ThumbState::Ready { .. } | ThumbState::None)
+    })
 }
 
 fn note_icons(hwnd: HWND) {
@@ -2270,6 +2379,7 @@ fn paint(hwnd: HWND) {
         invalidate_full(hwnd, "device");
     }
     note_icons(hwnd);
+    note_thumbs(hwnd);
 }
 
 fn icon_cells_in_region(region: HRGN, top: usize, g: &grid::Grid, body_h: i32, client_w: i32, client_h: i32) -> Vec<usize> {
@@ -2324,10 +2434,17 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
             let link = item.is_some_and(|item| item.kind == Kind::Link);
             let hidden = icons::is_hidden(attrs);
             let px = icon_edge(st);
-            let icon = row_icon(&st.path, &String::from_utf16_lossy(&name), attrs, link, px);
+            let file_size = item.map(|item| item.size).unwrap_or(0);
+            let name_text = String::from_utf16_lossy(&name);
+            let icon = row_icon(&st.path, &name_text, attrs, link, px);
             let (icon_index, icon_overlay, icon_ready) = match icon {
                 IconState::Ready(id) => (id.index, id.overlay, true),
                 _ => (-1, 0, false),
+            };
+            let thumb = thumbs::lookup(&st.path, &name_text, file_size, written, px, dir, st.view);
+            let (thumb_w, thumb_h) = match thumb {
+                ThumbState::Ready { w, h } => (w, h),
+                _ => (0, 0),
             };
             let selected = st.focus == row && !st.rows.is_empty();
             let look = row_look(selected, focused, st.hover == Some(row));
@@ -2337,12 +2454,16 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
                 name,
                 date: format_filetime(written, None),
                 kind: model.type_label(index).to_string(),
-                size: format_size(item.map(|item| item.size).unwrap_or(0), dir, None),
+                size: format_size(file_size, dir, None),
                 dir,
                 hidden,
                 icon_index,
                 icon_overlay,
                 icon_ready,
+                file_size,
+                written,
+                thumb_w,
+                thumb_h,
                 look,
                 slot: row,
             });
@@ -2378,6 +2499,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
         headers: header_texts(),
         empty,
         dpi: st.dpi,
+        folder: st.path.clone(),
     }
 }
 
@@ -2400,6 +2522,8 @@ pub(crate) struct ChannelRow {
     pub folder: bool,
     pub row: usize,
     pub col: usize,
+    /// `icon`, `placeholder`, or `thumbnail`. What this cell is drawing.
+    pub show: String,
 }
 
 /// Snapshot of one drawn list. `None` from [`channel_view`] means the hwnd is not ours.
@@ -2596,15 +2720,23 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
             let name = listing.name(index).unwrap_or_default();
             let written = item.map(|item| item.written).unwrap_or(0);
             let (cell_row, cell_col) = if columns <= 1 { (row, 0) } else { grid::cell_of(row, columns) };
+            let file_size = item.map(|item| item.size).unwrap_or(0);
+            let px = icon_edge(st);
+            let link = item.is_some_and(|item| item.kind == Kind::Link);
+            let attrs = item.map(|item| item.attrs).unwrap_or(0);
+            let icon = row_icon(&st.path, &name, attrs, link, px);
+            let thumb = thumbs::lookup(&st.path, &name, file_size, written, px, folder, st.view);
+            let show = thumbs::cell_face(matches!(icon, IconState::Ready(_)), thumb).to_string();
             rows.push(ChannelRow {
                 index: row,
                 name,
                 date: format_filetime(written, None),
                 kind: model.type_label(index).to_string(),
-                size: format_size(item.map(|item| item.size).unwrap_or(0), folder, None),
+                size: format_size(file_size, folder, None),
                 folder,
                 row: cell_row,
                 col: cell_col,
+                show,
             });
             if rows.len() == 4096 {
                 break;
