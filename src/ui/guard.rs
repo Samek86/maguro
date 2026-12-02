@@ -331,8 +331,42 @@ fn banned_hits(code: &str) -> Vec<&'static str> {
     BANNED
         .iter()
         .copied()
-        .filter(|pat| code.contains(pat))
+        .filter(|pat| if *pat == "CreateFont" { gdi_create_font(code) } else { code.contains(pat) })
         .collect()
+}
+
+fn ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// GDI `CreateFont`, `CreateFontW`, and `CreateFontIndirect*`.
+///
+/// The name has to end on an identifier boundary. DirectWrite
+/// `IDWriteFont::CreateFontFace` contains those letters and is not a GDI call.
+fn gdi_create_font(code: &str) -> bool {
+    let needle = "CreateFont";
+    let bytes = code.as_bytes();
+    let mut from = 0;
+    while let Some(at) = code[from..].find(needle) {
+        let start = from + at;
+        let end = start + needle.len();
+        let boundary = start == 0 || !ident_byte(bytes[start - 1]);
+        if boundary {
+            let rest = &code[end..];
+            let rest_b = rest.as_bytes();
+            if rest_b.first().is_none_or(|b| !ident_byte(*b)) {
+                return true;
+            }
+            if rest_b[0] == b'W' && rest_b.get(1).is_none_or(|b| !ident_byte(*b)) {
+                return true;
+            }
+            if rest.starts_with("Indirect") {
+                return true;
+            }
+        }
+        from = end;
+    }
+    false
 }
 
 fn read_code(rel: &str) -> String {
@@ -374,6 +408,17 @@ mod tests {
         assert_eq!(banned_hits(&code), vec!["CreateFont"]);
         assert!(banned_hits("SetTextColor(dc, c)\nSetBkColor(dc, c)\n").len() >= 2);
         assert!(banned_hits("paint_button(dc, r)").is_empty());
+    }
+
+    #[test]
+    fn create_font_face_is_not_gdi_and_create_font_w_is() {
+        assert!(banned_hits("font.CreateFontFace().ok()?").is_empty());
+        assert!(banned_hits("IDWriteFont::CreateFontFace").is_empty());
+        assert_eq!(banned_hits("CreateFontW(0, 0, &name)"), vec!["CreateFont"]);
+        assert_eq!(banned_hits("CreateFont(&lf)"), vec!["CreateFont"]);
+        assert_eq!(banned_hits("CreateFontIndirectW(&lf)"), vec!["CreateFont"]);
+        assert_eq!(banned_hits("CreateFontIndirectA(&lf)"), vec!["CreateFont"]);
+        assert_eq!(banned_hits("let face = font.CreateFontFace(); CreateFontW(1);"), vec!["CreateFont"]);
     }
 
     #[test]
