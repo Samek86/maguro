@@ -235,12 +235,14 @@ fn name_format(dip: f32, wrap: bool) -> windows::core::Result<IDWriteTextFormat>
     Ok(format)
 }
 
-/// One centred line. Wrapping a layout is much slower, so a name that fits uses this.
+/// One centred line under the icon box. The line starts at the top of the
+/// label rect, the same y as a wrapped name, so a short title does not sit
+/// lower than its neighbours.
 fn centered_line(dip: f32) -> windows::core::Result<IDWriteTextFormat> {
     let format = text_format(DWRITE_FONT_WEIGHT_NORMAL, false, dip)?;
     unsafe {
         let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
         if let Ok(sign) = dw_factory().CreateEllipsisTrimmingSign(&format) {
@@ -799,10 +801,9 @@ impl Renderer {
         let icon = frame.icon.max(1);
         let pad = frame.pad_x.min(frame.cell_w / 4).max(1);
         let gap = (frame.icon_gap / 2).max(1);
-        let glyph_x = x as f32 + (frame.cell_w - icon) as f32 / 2.0;
-        let glyph_y = y as f32 + pad as f32;
-        self.draw_glyph(frame, row, glyph_x, glyph_y, icon);
-        let text_top = glyph_y + icon as f32 + gap as f32;
+        let (glyph_x, glyph_y) = super::grid::icon_box_origin(x, y, frame.cell_w, pad, icon);
+        self.draw_glyph(frame, row, glyph_x as f32, glyph_y as f32, icon);
+        let text_top = super::grid::label_top(y, pad, icon, gap) as f32;
         let text_bottom = (y + frame.row_h - pad) as f32;
         let rect = d2rect((x + pad) as f32, text_top, (x + frame.cell_w - pad) as f32, text_bottom);
         let brush = self.text.clone();
