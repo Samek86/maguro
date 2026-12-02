@@ -6,9 +6,9 @@
 
 use super::model::{Column, Direction, SortSpec};
 use crate::{
-    px, ACCENT, LINE_DARK, LINE_LIGHT, LIST_BAR_IDLE_DARK, LIST_BAR_IDLE_LIGHT, LIST_BG_DARK, LIST_BG_LIGHT, LIST_FONT_BODY, LIST_HOVER_DARK, LIST_HOVER_LIGHT,
-    LIST_ICON_GAP_DIP, LIST_INFLATE_DIP, LIST_LINE_STRONG_DARK, LIST_LINE_STRONG_LIGHT, LIST_PAD_X_DIP, LIST_RADIUS_DIP, LIST_ROW_DIP, LIST_SEL_BAR_DIP, LIST_SEL_FOCUS_DARK,
-    LIST_SEL_FOCUS_LIGHT, LIST_SEL_IDLE_DARK, LIST_SEL_IDLE_LIGHT, SUB_DARK, SUB_LIGHT, TEXT_DARK, TEXT_LIGHT,
+    px, ACCENT, LINE_DARK, LINE_LIGHT, LIST_BG_DARK, LIST_BG_LIGHT, LIST_FONT_BODY, LIST_HOVER_DARK, LIST_HOVER_LIGHT, LIST_ICON_GAP_DIP, LIST_INFLATE_DIP,
+    LIST_LINE_STRONG_DARK, LIST_LINE_STRONG_LIGHT, LIST_PAD_X_DIP, LIST_RADIUS_DIP, LIST_ROW_DIP, LIST_SEL_FOCUS_DARK, LIST_SEL_FOCUS_LIGHT, LIST_SEL_IDLE_DARK,
+    LIST_SEL_IDLE_LIGHT, SUB_DARK, SUB_LIGHT, TEXT_DARK, TEXT_LIGHT,
 };
 
 /// Colours for one theme. Fills are the approved list tokens, not a tint of the accent.
@@ -23,8 +23,6 @@ pub(crate) struct ListColors {
     pub hover: u32,
     pub sel_focus: u32,
     pub sel_idle: u32,
-    pub bar_focus: u32,
-    pub bar_idle: u32,
     pub accent: u32,
 }
 
@@ -40,8 +38,6 @@ pub(crate) fn list_colors(dark: bool) -> ListColors {
             hover: LIST_HOVER_DARK,
             sel_focus: LIST_SEL_FOCUS_DARK,
             sel_idle: LIST_SEL_IDLE_DARK,
-            bar_focus: ACCENT,
-            bar_idle: LIST_BAR_IDLE_DARK,
             accent: ACCENT,
         }
     } else {
@@ -55,8 +51,6 @@ pub(crate) fn list_colors(dark: bool) -> ListColors {
             hover: LIST_HOVER_LIGHT,
             sel_focus: LIST_SEL_FOCUS_LIGHT,
             sel_idle: LIST_SEL_IDLE_LIGHT,
-            bar_focus: ACCENT,
-            bar_idle: LIST_BAR_IDLE_LIGHT,
             accent: ACCENT,
         }
     }
@@ -81,14 +75,14 @@ pub(crate) fn row_look(selected: bool, window_focused: bool, hover: bool) -> Row
     }
 }
 
-/// Fill, and the accent bar when the row is selected.
+/// Fill only. The native list does not paint a selection bar.
 pub(crate) fn row_style(dark: bool, look: RowLook) -> (u32, Option<u32>) {
     let colors = list_colors(dark);
     match look {
         RowLook::Normal => (colors.bg, None),
         RowLook::Hover => (colors.hover, None),
-        RowLook::SelectedFocus => (colors.sel_focus, Some(colors.bar_focus)),
-        RowLook::SelectedIdle => (colors.sel_idle, Some(colors.bar_idle)),
+        RowLook::SelectedFocus => (colors.sel_focus, None),
+        RowLook::SelectedIdle => (colors.sel_idle, None),
     }
 }
 
@@ -118,7 +112,6 @@ pub(crate) struct Metrics {
     pub pad_x: i32,
     pub icon_gap: i32,
     pub radius: i32,
-    pub bar: i32,
     pub inflate: i32,
     pub divider: i32,
     pub min_col: i32,
@@ -135,7 +128,6 @@ pub(crate) fn metrics(dpi: i32) -> Metrics {
         pad_x: px(dpi, LIST_PAD_X_DIP).max(1),
         icon_gap: px(dpi, LIST_ICON_GAP_DIP).max(1),
         radius: px(dpi, RADIUS_DIP).max(1),
-        bar: px(dpi, LIST_SEL_BAR_DIP).max(1),
         inflate: px(dpi, LIST_INFLATE_DIP).max(1),
         divider: px(dpi, DIVIDER_DIP).max(4),
         min_col: px(dpi, MIN_COL_DIP).max(1),
@@ -590,10 +582,10 @@ mod tests {
             assert_eq!(bar, None);
             let (focus, bar) = row_style(dark, RowLook::SelectedFocus);
             assert_eq!(focus, list_colors(dark).sel_focus);
-            assert_eq!(bar, Some(ACCENT));
+            assert_eq!(bar, None, "focused selection is fill only");
             let (idle, bar) = row_style(dark, RowLook::SelectedIdle);
             assert_eq!(idle, list_colors(dark).sel_idle);
-            assert_eq!(bar, Some(list_colors(dark).bar_idle));
+            assert_eq!(bar, None, "unfocused selection is fill only");
         }
         assert_eq!(row_style(false, RowLook::SelectedFocus).0, 0xD8EFF8);
         assert_eq!(row_style(true, RowLook::SelectedFocus).0, 0x19475A);

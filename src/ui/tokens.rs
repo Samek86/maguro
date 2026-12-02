@@ -154,7 +154,8 @@ pub(crate) const LIST_INFLATE_DIP: i32 = 2;
 pub(crate) const LIST_FONT_BODY: i32 = 13;
 /// Date, type, and size em size, DIP.
 pub(crate) const LIST_FONT_META: i32 = 12;
-/// Accent bar on the left of a selected row, DIP.
+/// Sheet width of a selection bar, DIP. The native list does not paint one.
+#[allow(dead_code)]
 pub(crate) const LIST_SEL_BAR_DIP: i32 = 3;
 /// List surface, light `#FFFFFF`. The window behind it stays [`BG_LIGHT`].
 pub(crate) const LIST_BG_LIGHT: u32 = 0xFFFFFF;
@@ -172,9 +173,11 @@ pub(crate) const LIST_SEL_FOCUS_DARK: u32 = 0x19475A;
 pub(crate) const LIST_SEL_IDLE_LIGHT: u32 = 0xE8E6E1;
 /// Unfocused selection fill, dark `#3F4349`.
 pub(crate) const LIST_SEL_IDLE_DARK: u32 = 0x3F4349;
-/// Unfocused selection bar, light `#7C776F`.
+/// Unfocused selection bar, light `#7C776F`. Unused by the native list.
+#[allow(dead_code)]
 pub(crate) const LIST_BAR_IDLE_LIGHT: u32 = 0x7C776F;
-/// Unfocused selection bar, dark `#9AA0A8`.
+/// Unfocused selection bar, dark `#9AA0A8`. Unused by the native list.
+#[allow(dead_code)]
 pub(crate) const LIST_BAR_IDLE_DARK: u32 = 0x9AA0A8;
 /// Strong hairline, light `#C9C4BA`. The active pane frame uses this.
 pub(crate) const LIST_LINE_STRONG_LIGHT: u32 = 0xC9C4BA;

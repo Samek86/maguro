@@ -48,7 +48,6 @@ pub(crate) struct Frame {
     pub header_h: i32,
     pub row_h: i32,
     pub radius: i32,
-    pub bar: i32,
     pub icon: i32,
     pub icon_gap: i32,
     pub pad_x: i32,
@@ -75,7 +74,6 @@ pub(crate) struct Renderer {
     hover: ID2D1SolidColorBrush,
     sel_focus: ID2D1SolidColorBrush,
     sel_idle: ID2D1SolidColorBrush,
-    bar_idle: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     folder: Option<ID2D1Bitmap>,
     file: Option<ID2D1Bitmap>,
@@ -227,7 +225,6 @@ impl Renderer {
         let hover = solid(&target, colors.hover)?;
         let sel_focus = solid(&target, colors.sel_focus)?;
         let sel_idle = solid(&target, colors.sel_idle)?;
-        let bar_idle = solid(&target, colors.bar_idle)?;
         let accent = solid(&target, colors.accent)?;
         let icon_px = crate::ui::px(dpi, 16).max(1) as u32;
         super::timing::mark("stock_icons_begin");
@@ -249,7 +246,6 @@ impl Renderer {
             hover,
             sel_focus,
             sel_idle,
-            bar_idle,
             accent,
             folder,
             file,
@@ -269,7 +265,6 @@ impl Renderer {
         self.hover = solid(&self.target, colors.hover)?;
         self.sel_focus = solid(&self.target, colors.sel_focus)?;
         self.sel_idle = solid(&self.target, colors.sel_idle)?;
-        self.bar_idle = solid(&self.target, colors.bar_idle)?;
         self.accent = solid(&self.target, colors.accent)?;
         self.dark_bg = colors.bg;
         Ok(())
@@ -334,11 +329,11 @@ impl Renderer {
     }
 
     fn row_back(&self, frame: &Frame, look: RowLook, top: i32, bottom: i32) {
-        let (fill, bar) = match look {
+        let fill = match look {
             RowLook::Normal => return,
-            RowLook::Hover => (&self.hover, None),
-            RowLook::SelectedFocus => (&self.sel_focus, Some(&self.accent)),
-            RowLook::SelectedIdle => (&self.sel_idle, Some(&self.bar_idle)),
+            RowLook::Hover => &self.hover,
+            RowLook::SelectedFocus => &self.sel_focus,
+            RowLook::SelectedIdle => &self.sel_idle,
         };
         let right = frame.client_w.max(1) as f32;
         let rr = D2D1_ROUNDED_RECT {
@@ -349,15 +344,8 @@ impl Renderer {
         if rr.rect.bottom <= rr.rect.top || rr.rect.right <= rr.rect.left {
             return;
         }
+        // Fill only. A clipped accent strip here left a bar on the rounded edge.
         unsafe { self.target.FillRoundedRectangle(&rr, fill) };
-        if let Some(bar_brush) = bar {
-            let clip = d2rect(0.0, top as f32, frame.bar.max(1) as f32, bottom as f32);
-            unsafe {
-                self.target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
-                self.target.FillRoundedRectangle(&rr, bar_brush);
-                self.target.PopAxisAlignedClip();
-            }
-        }
     }
 
     fn header_bar(&self, frame: &Frame) {

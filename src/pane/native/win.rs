@@ -417,9 +417,9 @@ unsafe fn ensure_window(parent: HWND, pane: usize) -> HWND {
 fn publish_folder(pane: usize, path: &str, list: HWND) {
     let disp = crate::archive::display_path(path);
     let mut forked = false;
-    let host = crate::app(|a| {
+    let (host, ticket) = crate::app(|a| {
         if pane >= a.s.paths.len() {
-            return HWND::default();
+            return (HWND::default(), None);
         }
         let old = std::mem::replace(&mut a.s.paths[pane], path.to_string());
         let old_hist = crate::archive::history_path(&old);
@@ -437,17 +437,28 @@ fn publish_folder(pane: usize, path: &str, list: HWND) {
             forked = a.s.fork_locked_nav(pane, &old, path);
         }
         let host = a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.hwnd).unwrap_or_default();
+        let mut ticket = None;
         if let Some(p) = a.panes.get_mut(pane).and_then(|p| p.as_mut()) {
             p.disp = disp.clone();
             p.native_hwnd = list;
             p.list.set_native(true);
-            p.icon = -1;
+            // Explorer navigation asked for this icon in `on_nav_impl`. A native folder
+            // never browses, so the address pill stayed empty unless we ask here.
+            // The same folder keeps an icon that already arrived.
+            if !(crate::pane::recent::same_dir(&old, path) && p.icon >= 0) {
+                p.icon = -1;
+                p.ticket = crate::next_ticket(&crate::ICON_TICKET);
+                ticket = Some(p.ticket);
+            }
             p.nav_busy = false;
         }
-        host
+        (host, ticket)
     });
     if host.0.is_null() {
         return;
+    }
+    if let Some(ticket) = ticket {
+        unsafe { crate::request_icon_path(host, ticket, path) };
     }
     unsafe {
         if let Ok(edit) = GetDlgItem(Some(host), crate::ID_EDIT) {
@@ -1732,7 +1743,6 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
         header_h: m.header_h,
         row_h: m.row_h,
         radius: m.radius,
-        bar: m.bar,
         icon: m.icon,
         icon_gap: m.icon_gap,
         pad_x: m.pad_x,
