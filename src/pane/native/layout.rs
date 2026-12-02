@@ -100,6 +100,10 @@ pub(crate) const DIVIDER_DIP: i32 = 8;
 pub(crate) const RADIUS_DIP: i32 = LIST_RADIUS_DIP;
 /// A partial paint of more than this share of the client draws every visible row.
 pub(crate) const FULL_PAINT_PERCENT: i64 = 60;
+/// Pixel slack for a scroll that is almost a whole number of rows.
+pub(crate) const SCROLL_ROW_SLOP: i32 = 1;
+/// Pages of context on each side of the visible page when a divider is double-clicked.
+pub(crate) const AUTOFIT_PAGES: usize = 2;
 
 pub(crate) const COLUMNS: [Column; 4] = [Column::Name, Column::DateModified, Column::Type, Column::Size];
 
@@ -438,6 +442,146 @@ pub(crate) fn shell_scroll_is_cheap(list_view: bool, count: i32) -> bool {
     list_view && count > 0 && count <= 4096
 }
 
+/// Why a scroll redraws the whole body instead of moving pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FullReason {
+    /// Resize, DPI, theme, sort, new data, device loss, or a horizontal scroll.
+    /// The label is the paint reason already used by the window.
+    Blocked(&'static str),
+    /// The delta is not within a pixel of a whole number of row heights.
+    Unaligned,
+    /// The kept band would be under one row, so almost nothing can move.
+    Jump,
+    /// The top row did not change.
+    Still,
+}
+
+/// What a vertical scroll should do with the pixels already on the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollPaint {
+    Blit(BlitBand),
+    Full(FullReason),
+}
+
+/// Client box for [`scroll_paint`]. Heights are physical pixels. `inflate` is about 2 DIP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrollBox {
+    pub row_h: i32,
+    pub header_h: i32,
+    pub client_w: i32,
+    pub client_h: i32,
+    pub inflate: i32,
+}
+
+/// `dy` is the pixel shift of body content. Positive moves existing pixels up
+/// (the user scrolled down). `exposed` is the new band plus about 2 DIP on the
+/// leading edge. `partial` is a row that was clipped by the client, at its new
+/// position. The header is not in either rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlitBand {
+    pub dy: i32,
+    pub exposed: PxRect,
+    pub partial: Option<PxRect>,
+}
+
+/// Decide a vertical scroll. `delta_px` is `(new_top - old_top) * row_h`.
+/// A horizontal scroll is not passed here: the header moves with the columns,
+/// so that path stays a full paint. `force` covers resize, DPI, theme, sort,
+/// new data, and device loss.
+pub(crate) fn scroll_paint(delta_px: i32, view: ScrollBox, force: Option<FullReason>) -> ScrollPaint {
+    if let Some(reason) = force {
+        return ScrollPaint::Full(reason);
+    }
+    if view.row_h <= 0 || view.client_w <= 0 || view.client_h <= view.header_h {
+        return ScrollPaint::Full(FullReason::Jump);
+    }
+    if delta_px == 0 {
+        return ScrollPaint::Full(FullReason::Still);
+    }
+    if delta_px == i32::MIN {
+        return ScrollPaint::Full(FullReason::Jump);
+    }
+    let row_h = view.row_h;
+    let mag = delta_px.abs();
+    let rem = mag % row_h;
+    let near_down = rem <= SCROLL_ROW_SLOP;
+    let near_up = rem != 0 && row_h - rem <= SCROLL_ROW_SLOP;
+    if !near_down && !near_up {
+        return ScrollPaint::Full(FullReason::Unaligned);
+    }
+    let rows = if near_up { mag / row_h + 1 } else { mag / row_h };
+    let shift = rows.saturating_mul(row_h);
+    if shift <= 0 {
+        return ScrollPaint::Full(FullReason::Still);
+    }
+    let body_h = view.client_h - view.header_h;
+    // A page leaves less than one full row of overlap. Moving that sliver ghosts
+    // the rounded highlight, so the whole body is painted instead.
+    if shift >= body_h || body_h - shift < row_h {
+        return ScrollPaint::Full(FullReason::Jump);
+    }
+    let dy = if delta_px > 0 { shift } else { -shift };
+    let Some(exposed) = exposed_band(dy, &view) else {
+        return ScrollPaint::Full(FullReason::Jump);
+    };
+    ScrollPaint::Blit(BlitBand { dy, exposed, partial: partial_moved(dy, &view) })
+}
+
+fn exposed_band(dy: i32, view: &ScrollBox) -> Option<PxRect> {
+    let shift = dy.abs();
+    let extra = view.inflate.max(0);
+    if dy > 0 {
+        let top = view.client_h.saturating_sub(shift).saturating_sub(extra);
+        clip_body(top, view.client_h, view)
+    } else {
+        let bottom = view.header_h.saturating_add(shift).saturating_add(extra);
+        clip_body(view.header_h, bottom, view)
+    }
+}
+
+/// The bottom row was only partly on screen. After the shift, its missing
+/// pixels are not in the copied block, so the whole row is invalidated.
+fn partial_moved(dy: i32, view: &ScrollBox) -> Option<PxRect> {
+    let body_h = view.client_h.saturating_sub(view.header_h);
+    if view.row_h <= 0 || body_h <= 0 {
+        return None;
+    }
+    let rem = body_h % view.row_h;
+    if rem == 0 {
+        return None;
+    }
+    let old_top = view.client_h - rem;
+    let new_top = old_top - dy;
+    clip_body(new_top, new_top.saturating_add(view.row_h), view)
+}
+
+fn clip_body(top: i32, bottom: i32, view: &ScrollBox) -> Option<PxRect> {
+    let top = top.max(view.header_h);
+    let bottom = bottom.min(view.client_h);
+    if bottom <= top || view.client_w <= 0 {
+        return None;
+    }
+    Some(PxRect {
+        left: view.inflate.saturating_neg(),
+        top,
+        right: view.client_w.saturating_add(view.inflate),
+        bottom,
+    })
+}
+
+/// Listing slots a divider double-click measures. The visible page, plus
+/// [`AUTOFIT_PAGES`] pages above and below. Not the whole folder.
+pub(crate) fn autofit_span(top: usize, page: usize, count: usize) -> std::ops::Range<usize> {
+    if count == 0 {
+        return 0..0;
+    }
+    let page = page.max(1);
+    let pad = page.saturating_mul(AUTOFIT_PAGES);
+    let start = top.saturating_sub(pad);
+    let end = top.saturating_add(page).saturating_add(pad).min(count);
+    start..end.max(start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,7 +818,99 @@ mod tests {
             include_str!("format.rs"),
             include_str!("kind.rs"),
             include_str!("timing.rs"),
+            include_str!("textcache.rs"),
         );
         assert!(!src.contains("SetTimer"), "the native list must not arm a timer to repaint");
+    }
+
+    fn box_at(dpi: i32, client_w: i32, client_h: i32) -> ScrollBox {
+        let m = metrics(dpi);
+        ScrollBox { row_h: m.row_h, header_h: m.header_h, client_w, client_h, inflate: m.inflate }
+    }
+
+    #[test]
+    fn scroll_blit_follows_the_decision_table() {
+        let view = box_at(96, 400, 800);
+        let body = view.client_h - view.header_h;
+        let page = body / view.row_h;
+        assert!(matches!(scroll_paint(view.row_h, view, None), ScrollPaint::Blit(_)), "one row");
+        assert!(matches!(scroll_paint(view.row_h * 3, view, None), ScrollPaint::Blit(_)), "three rows");
+        assert!(matches!(scroll_paint(-view.row_h, view, None), ScrollPaint::Blit(_)), "one row up");
+        assert!(matches!(scroll_paint(view.row_h + 1, view, None), ScrollPaint::Blit(_)), "within one pixel of a row");
+        assert_eq!(scroll_paint(view.row_h / 2, view, None), ScrollPaint::Full(FullReason::Unaligned));
+        assert_eq!(scroll_paint(view.row_h + 2, view, None), ScrollPaint::Full(FullReason::Unaligned));
+        assert_eq!(scroll_paint(view.row_h * 100, view, None), ScrollPaint::Full(FullReason::Jump));
+        assert_eq!(scroll_paint(page * view.row_h, view, None), ScrollPaint::Full(FullReason::Jump), "a page leaves under one row");
+        assert_eq!(scroll_paint(0, view, None), ScrollPaint::Full(FullReason::Still));
+        assert_eq!(scroll_paint(view.row_h, view, Some(FullReason::Blocked("size"))), ScrollPaint::Full(FullReason::Blocked("size")));
+        assert_eq!(scroll_paint(view.row_h, view, Some(FullReason::Blocked("dpi"))), ScrollPaint::Full(FullReason::Blocked("dpi")));
+        assert_eq!(scroll_paint(view.row_h, view, Some(FullReason::Blocked("theme"))), ScrollPaint::Full(FullReason::Blocked("theme")));
+        assert_eq!(scroll_paint(view.row_h, view, Some(FullReason::Blocked("data"))), ScrollPaint::Full(FullReason::Blocked("data")));
+        assert_eq!(scroll_paint(view.row_h, view, Some(FullReason::Blocked("device"))), ScrollPaint::Full(FullReason::Blocked("device")));
+    }
+
+    #[test]
+    fn the_exposed_band_excludes_the_header_at_96_and_144() {
+        let view = box_at(96, 400, 800);
+        let ScrollPaint::Blit(band) = scroll_paint(view.row_h, view, None) else { panic!("one row should blit") };
+        assert_eq!(band.dy, 28);
+        assert_eq!(band.exposed.top, 800 - 28 - 2);
+        assert_eq!(band.exposed.bottom, 800);
+        assert_eq!(band.exposed.left, -2);
+        assert_eq!(band.exposed.right, 402);
+        assert!(band.exposed.top >= view.header_h);
+        let partial = band.partial.expect("800 leaves a clipped bottom row");
+        assert_eq!(partial.top, 756);
+        assert_eq!(partial.bottom, 784);
+        assert!(partial.top >= view.header_h);
+
+        let up = scroll_paint(-view.row_h, view, None);
+        let ScrollPaint::Blit(up) = up else { panic!("one row up should blit") };
+        assert_eq!(up.dy, -28);
+        assert_eq!(up.exposed.top, view.header_h);
+        assert_eq!(up.exposed.bottom, view.header_h + 28 + 2);
+        assert!(up.exposed.top >= view.header_h);
+
+        let even_box = box_at(96, 400, 28 + 28 * 10);
+        let ScrollPaint::Blit(even) = scroll_paint(even_box.row_h, even_box, None) else { panic!("even body") };
+        assert!(even.partial.is_none(), "every on-screen row is whole");
+        assert!(even.exposed.top >= even_box.header_h);
+
+        let hi = box_at(144, 600, 900);
+        assert_eq!(hi.row_h, 42);
+        assert_eq!(hi.header_h, 42);
+        assert_eq!(hi.inflate, 3);
+        let ScrollPaint::Blit(hi_band) = scroll_paint(hi.row_h, hi, None) else { panic!("144 dpi") };
+        assert_eq!(hi_band.dy, 42);
+        assert_eq!(hi_band.exposed.top, 900 - 42 - 3);
+        assert_eq!(hi_band.exposed.bottom, 900);
+        assert!(hi_band.exposed.top >= hi.header_h);
+        let ScrollPaint::Blit(hi_up) = scroll_paint(-hi.row_h, hi, None) else { panic!("144 dpi up") };
+        assert_eq!(hi_up.exposed.top, 42);
+        assert_eq!(hi_up.exposed.bottom, 42 + 42 + 3);
+        assert!(hi_up.exposed.bottom <= 900);
+    }
+
+    #[test]
+    fn autofit_measures_only_a_window_around_the_visible_rows() {
+        let count = 100_000usize;
+        let top = 40_000usize;
+        let page = 25usize;
+        let span = autofit_span(top, page, count);
+        assert!(span.start <= top);
+        assert!(span.end >= top + page);
+        assert_eq!(span.start, top - page * AUTOFIT_PAGES);
+        assert_eq!(span.end, top + page + page * AUTOFIT_PAGES);
+        assert!(span.len() < 500, "not the whole folder: {}", span.len());
+        assert!(!span.contains(&0));
+        assert!(!span.contains(&(count - 1)));
+        let tail = autofit_span(99_990, page, count);
+        assert_eq!(tail.end, count);
+        assert!(tail.start <= 99_990);
+        assert!(!tail.contains(&0));
+        assert_eq!(autofit_span(3, 10, 0), 0..0);
+        let src = include_str!("win.rs");
+        assert!(src.contains("autofit_span"), "divider fit must measure the visible window");
+        assert!(!src.contains("for &row in &st.rows"), "auto-fit must not walk every row");
     }
 }

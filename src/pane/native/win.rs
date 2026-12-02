@@ -16,8 +16,8 @@ use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, ListingReq
 use crate::pane::native::format::{format_filetime, format_size};
 use crate::pane::native::kind::{self, list_kind, ListKind};
 use crate::pane::native::layout::{
-    self, anchor_row, clamp_hscroll, clamp_top, content_width, hit_test, hover_rows, invalidate_rects, list_colors, metrics, move_cursor, next_sort, page_rows, row_invalidate_rect, row_look, row_style,
-    rows_touching, update_covers_most, visible_band, wheel_rows, Cursor, Hit, Move, PxRect,
+    self, anchor_row, autofit_span, clamp_hscroll, clamp_top, content_width, hit_test, hover_rows, invalidate_rects, list_colors, metrics, move_cursor, next_sort, page_rows, row_invalidate_rect, row_look,
+    row_style, rows_touching, scroll_paint, update_covers_most, visible_band, wheel_rows, BlitBand, Cursor, FullReason, Hit, Move, PxRect, ScrollBox, ScrollPaint,
 };
 use crate::pane::native::model::{request_model, Column, ListModel, ModelRequest, ModelSlot, SortSpec};
 use crate::pane::native::paint::{Frame, Renderer, RowPaint};
@@ -87,6 +87,8 @@ struct State {
     paint_why: &'static str,
     /// Scroll, resize, theme, data, or a large region. The next paint draws every visible row.
     paint_all: bool,
+    /// Pixel shift of the body for the next paint. Positive moves existing pixels up.
+    blit_dy: Option<i32>,
 }
 
 impl State {
@@ -126,6 +128,7 @@ impl State {
             dpi,
             paint_why: "full",
             paint_all: true,
+            blit_dy: None,
         }
     }
 }
@@ -721,9 +724,7 @@ fn fallback_key(hwnd: HWND, gesture: Gesture, repeat: bool) -> bool {
 }
 
 fn move_key(hwnd: HWND, mv: Move) {
-    let mut scrolled = false;
-    let mut rows = Vec::new();
-    with_state(hwnd, |st| {
+    let before = with_state(hwnd, |st| {
         let old_focus = st.focus;
         let old_top = st.top;
         let page = body_page(hwnd, st.dpi);
@@ -731,18 +732,10 @@ fn move_key(hwnd: HWND, mv: Move) {
         st.focus = next.focus;
         st.top = next.top;
         st.anchor = st.rows.get(st.top).copied();
-        if st.top != old_top {
-            scrolled = true;
-        } else if st.focus != old_focus {
-            rows.push(Some(old_focus));
-            rows.push(Some(st.focus));
-        }
+        (old_top, old_focus)
     });
-    sync_bars(hwnd);
-    if scrolled {
-        invalidate_full(hwnd, "scroll");
-    } else if !rows.is_empty() {
-        invalidate_rows(hwnd, &rows, "focus");
+    if let Some((old_top, old_focus)) = before {
+        finish_scroll(hwnd, old_top, old_focus);
     }
     let _ = unsafe { UpdateWindow(hwnd) };
 }
@@ -1326,36 +1319,59 @@ fn on_double(hwnd: HWND, (x, y): (i32, i32)) {
 fn fit_column(hwnd: HWND, index: usize) {
     with_state(hwnd, |st| {
         let m = metrics(st.dpi);
+        let mut rc = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+        let page = page_rows((rc.bottom - m.header_h).max(0), m.row_h);
+        let span = autofit_span(st.top, page, st.rows.len());
+        let texts = column_texts(st, index, span);
+        let headers = header_texts();
+        let header = headers[index].clone();
         let em = (crate::ui::FONT_PX * st.dpi / 96).max(1);
         let char_w = (em * 3 / 5).max(1);
-        let headers = header_texts();
-        let header = headers[index].chars().count() as i32 * char_w;
-        let widest = widest_cell(st, index) * char_w;
-        let pad = m.pad_x * 2 + if index == 0 { m.icon + m.pad_x } else { 0 };
-        st.widths[index] = layout::fitted_width(header, &[widest], pad, m.min_col);
+        let header_px = text_px(st.renderer.as_mut(), &header, index, true, char_w);
+        let mut cell_px = 0i32;
+        for text in &texts {
+            cell_px = cell_px.max(text_px(st.renderer.as_mut(), text, index, false, char_w));
+        }
+        let pad = m.pad_x * 2 + if index == 0 { m.icon + m.icon_gap } else { 0 };
+        st.widths[index] = layout::fitted_width(header_px, &[cell_px], pad, m.min_col);
     });
     sync_bars(hwnd);
 }
 
-fn widest_cell(st: &State, index: usize) -> i32 {
-    let Some(model) = st.model.as_ref() else { return 0 };
+/// Strings in the auto-fit window. The listing is already in memory.
+fn column_texts(st: &State, index: usize, span: std::ops::Range<usize>) -> Vec<String> {
+    let Some(model) = st.model.as_ref() else { return Vec::new() };
     let listing = model.listing();
-    let mut best = 0i32;
-    match layout::COLUMNS[index] {
-        Column::Name => {
-            for &row in &st.rows {
-                best = best.max(listing.items().get(row as usize).map(|item| item.name_len as i32).unwrap_or(0));
-            }
+    let mut out = Vec::with_capacity(span.len());
+    for slot in span {
+        let Some(&row) = st.rows.get(slot) else { continue };
+        let listed = row as usize;
+        let item = listing.items().get(listed);
+        let dir = item.is_some_and(|item| item.is_dir != 0);
+        let text = match layout::COLUMNS[index] {
+            Column::Name => listing.name(listed).unwrap_or_default(),
+            Column::DateModified => format_filetime(item.map(|item| item.written).unwrap_or(0), None),
+            Column::Type => model.type_label(listed).to_string(),
+            Column::Size => format_size(item.map(|item| item.size).unwrap_or(0), dir, None),
+        };
+        if !text.is_empty() {
+            out.push(text);
         }
-        Column::Type => {
-            for &row in &st.rows {
-                best = best.max(model.type_label(row as usize).chars().count() as i32);
-            }
-        }
-        Column::DateModified => best = 18,
-        Column::Size => best = 12,
     }
-    best
+    out
+}
+
+fn text_px(renderer: Option<&mut crate::pane::native::paint::Renderer>, text: &str, column: usize, header: bool, char_w: i32) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    if let Some(renderer) = renderer {
+        if let Some(width) = renderer.measure_text(text, column, header) {
+            return width;
+        }
+    }
+    text.chars().count() as i32 * char_w
 }
 
 fn on_wheel(hwnd: HWND, delta: i32) {
@@ -1367,14 +1383,18 @@ fn on_wheel(hwnd: HWND, delta: i32) {
         let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
     }
     let lines = if lines == u32::MAX { -1 } else { lines as i32 };
-    with_state(hwnd, |st| {
+    let before = with_state(hwnd, |st| {
+        let old = (st.top, st.focus);
         let steps = wheel_rows(&mut st.wheel, delta, lines);
         let page = body_page(hwnd, st.dpi);
         let delta_rows = if lines < 0 { steps * page as i32 } else { steps };
         scroll_rows(st, delta_rows, page);
+        old
     });
-    sync_bars(hwnd);
-    invalidate_full(hwnd, "scroll");
+    if let Some((old_top, old_focus)) = before {
+        finish_scroll(hwnd, old_top, old_focus);
+    }
+    let _ = unsafe { UpdateWindow(hwnd) };
 }
 
 fn bar_is(code: u32, cmd: SCROLLBAR_COMMAND) -> bool {
@@ -1385,7 +1405,8 @@ fn on_vscroll(hwnd: HWND, code: u32) {
     if bar_is(code, SB_ENDSCROLL) {
         return;
     }
-    with_state(hwnd, |st| {
+    let before = with_state(hwnd, |st| {
+        let old = (st.top, st.focus);
         let page = body_page(hwnd, st.dpi);
         let count = st.rows.len();
         let mut info = scroll_info(st.top as i32, count as i32, page as u32);
@@ -1412,9 +1433,12 @@ fn on_vscroll(hwnd: HWND, code: u32) {
             scroll_rows(st, delta, page);
         }
         st.anchor = st.rows.get(st.top).copied();
+        old
     });
-    sync_bars(hwnd);
-    invalidate_full(hwnd, "scroll");
+    if let Some((old_top, old_focus)) = before {
+        finish_scroll(hwnd, old_top, old_focus);
+    }
+    let _ = unsafe { UpdateWindow(hwnd) };
 }
 
 fn on_hscroll(hwnd: HWND, code: u32) {
@@ -1448,6 +1472,7 @@ fn on_hscroll(hwnd: HWND, code: u32) {
         };
         st.scroll_x = clamp_hscroll(st.scroll_x + delta, content, view);
     });
+    // The header moves with the columns, so this is not a body blit.
     sync_bars(hwnd);
     invalidate_full(hwnd, "scroll");
 }
@@ -1566,9 +1591,69 @@ fn mark_paint(st: &mut State, why: &'static str, all: bool) {
 }
 
 fn invalidate_full(hwnd: HWND, why: &'static str) {
-    with_state(hwnd, |st| mark_paint(st, why, true));
+    with_state(hwnd, |st| {
+        st.blit_dy = None;
+        mark_paint(st, why, true);
+    });
     counters::note_invalidate();
     unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+/// After `top` has moved. A near-whole-row shift that keeps a row of pixels
+/// copies them. Resize, DPI, theme, sort, new data, device loss, a page, and
+/// a jump still redraw the body. The header is not part of the copy.
+fn finish_scroll(hwnd: HWND, old_top: usize, old_focus: usize) {
+    sync_bars(hwnd);
+    let Some(rc) = client_box(hwnd) else {
+        invalidate_full(hwnd, "scroll");
+        return;
+    };
+    let step = with_state(hwnd, |st| {
+        let m = metrics(st.dpi);
+        let delta_rows = st.top as i32 - old_top as i32;
+        let focus_changed = st.focus != old_focus;
+        if delta_rows == 0 {
+            return ScrollStep::Stay(focus_changed);
+        }
+        let can = st.renderer.as_ref().is_some_and(|renderer| renderer.can_shift()) && !st.paint_all;
+        let force = if can { None } else { Some(FullReason::Blocked(if st.renderer.is_none() { "device" } else { "data" })) };
+        let view = ScrollBox { row_h: m.row_h, header_h: m.header_h, client_w: rc.right, client_h: rc.bottom, inflate: m.inflate };
+        let delta_px = delta_rows.saturating_mul(m.row_h);
+        ScrollStep::Move { paint: scroll_paint(delta_px, view, force), focus_changed, new_focus: st.focus }
+    });
+    match step {
+        None => invalidate_full(hwnd, "scroll"),
+        Some(ScrollStep::Stay(false)) => {}
+        Some(ScrollStep::Stay(true)) => invalidate_rows(hwnd, &[Some(old_focus), with_state(hwnd, |st| Some(st.focus)).flatten()], "focus"),
+        Some(ScrollStep::Move { paint: ScrollPaint::Full(_), .. }) => invalidate_full(hwnd, "scroll"),
+        Some(ScrollStep::Move { paint: ScrollPaint::Blit(band), focus_changed, new_focus }) => {
+            if focus_changed {
+                invalidate_rows(hwnd, &[Some(old_focus), Some(new_focus)], "scroll");
+            }
+            if with_state(hwnd, |st| st.paint_all).unwrap_or(true) {
+                with_state(hwnd, |st| st.blit_dy = None);
+                return;
+            }
+            arm_blit(hwnd, &band);
+        }
+    }
+}
+
+enum ScrollStep {
+    Stay(bool),
+    Move { paint: ScrollPaint, focus_changed: bool, new_focus: usize },
+}
+
+fn arm_blit(hwnd: HWND, band: &BlitBand) {
+    with_state(hwnd, |st| {
+        st.blit_dy = Some(band.dy);
+        mark_paint(st, "scroll", false);
+    });
+    counters::note_invalidate();
+    for rect in [Some(band.exposed), band.partial].into_iter().flatten() {
+        let band = RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+        unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+    }
 }
 
 fn invalidate_header(hwnd: HWND, why: &'static str) {
@@ -1629,16 +1714,40 @@ fn paint(hwnd: HWND) {
     unsafe { let _ = EndPaint(hwnd, &ps); }
 
     let started = if timing::enabled() { timing::now() } else { 0 };
-    let planned = with_state(hwnd, |st| {
+    let decided = with_state(hwnd, |st| {
         let fresh = st.renderer.is_none();
         let update = if kind.0 == 0 || kind == NULLREGION { px_of(ps.rcPaint) } else { px_of(bounds) };
         let large = update_covers_most(update, rc.right, rc.bottom);
-        let all = st.paint_all || fresh || large || kind.0 == 0;
+        // A blit can invalidate a focus row and the new band. The bounding box of
+        // those two rects looks like the whole client, but the pixels in between
+        // are the ones the copy keeps. Do not promote that to a full paint.
+        let forced = st.paint_all || fresh || kind.0 == 0;
+        let blit = if forced { None } else { st.blit_dy.take() };
+        if blit.is_none() {
+            st.blit_dy = None;
+        }
+        let all = forced || (blit.is_none() && large);
         let why = if all && (large || fresh) && !st.paint_all { "full" } else if st.paint_why.is_empty() { "expose" } else { st.paint_why };
         st.paint_all = false;
         st.paint_why = "";
         let m = metrics(st.dpi);
         let header_hit = update.top < m.header_h && update.bottom > 0;
+        (all, why, blit, m.header_h, header_hit, update)
+    });
+    let Some((mut all, why, blit, header_h, header_hit, update)) = decided else {
+        unsafe { let _ = DeleteObject(region.into()); }
+        counters::note_paint(0);
+        return;
+    };
+    if let Some(dy) = blit {
+        let copied = with_state(hwnd, |st| st.renderer.as_mut().is_some_and(|renderer| renderer.capture_shift(dy, header_h))).unwrap_or(false);
+        if !copied {
+            // The retained buffer could not move. Draw every visible row instead.
+            all = true;
+        }
+    }
+    let planned = with_state(hwnd, |st| {
+        let m = metrics(st.dpi);
         let rows = if all {
             let (start, end) = visible_band(st.top, (rc.bottom - m.header_h).max(0), m.row_h, st.rows.len());
             (start..end).collect::<Vec<_>>()
@@ -1660,7 +1769,7 @@ fn paint(hwnd: HWND) {
             }
         }
         let frame = build_frame(hwnd, st, rc.right, rc.bottom, &rows);
-        (frame, clips, all, header || all, why, rows.len())
+        (frame, clips, all, header, why, rows.len())
     });
     unsafe { let _ = DeleteObject(region.into()); }
     let Some((frame, clips, full, header, why, drawn)) = planned else {
@@ -1849,6 +1958,8 @@ pub(crate) fn channel_view(hwnd: HWND) -> Option<ChannelView> {
 pub(crate) fn channel_scroll(hwnd: HWND, how: ChannelScroll) -> std::result::Result<ChannelView, String> {
     let page = with_state(hwnd, |st| body_page(hwnd, st.dpi)).ok_or_else(|| "native list is not showing".to_string())?;
     let moved = with_state(hwnd, |st| {
+        let old_top = st.top;
+        let old_focus = st.focus;
         let count = st.rows.len();
         let next = match &how {
             ChannelScroll::Delta(delta) => {
@@ -1868,11 +1979,10 @@ pub(crate) fn channel_scroll(hwnd: HWND, how: ChannelScroll) -> std::result::Res
         };
         st.top = clamp_top(next, count, page);
         st.anchor = st.rows.get(st.top).copied();
-        Ok(())
+        Ok((old_top, old_focus))
     });
-    moved.ok_or_else(|| "native list is not showing".to_string())??;
-    sync_bars(hwnd);
-    invalidate_full(hwnd, "scroll");
+    let (old_top, old_focus) = moved.ok_or_else(|| "native list is not showing".to_string())??;
+    finish_scroll(hwnd, old_top, old_focus);
     flush_list(hwnd);
     channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
 }
@@ -1897,13 +2007,8 @@ pub(crate) fn channel_focus(hwnd: HWND, how: ChannelPick) -> std::result::Result
         st.anchor = st.rows.get(st.top).copied();
         Ok((old, index, old_top, st.top))
     });
-    let (old, index, old_top, top) = moved.ok_or_else(|| "native list is not showing".to_string())??;
-    sync_bars(hwnd);
-    if top != old_top {
-        invalidate_full(hwnd, "scroll");
-    } else {
-        invalidate_rows(hwnd, &[Some(old), Some(index)], "focus");
-    }
+    let (old, _index, old_top, _top) = moved.ok_or_else(|| "native list is not showing".to_string())??;
+    finish_scroll(hwnd, old_top, old);
     flush_list(hwnd);
     channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
 }

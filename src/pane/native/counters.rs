@@ -50,8 +50,8 @@ pub(crate) fn note_paint(rows: u64) {
     }
 }
 
-/// One DirectWrite text format created for this list. The list does not keep a
-/// per-row text layout; formats are the text objects the paint path creates.
+/// One DirectWrite text format, or a text layout that was not already cached.
+/// A cache hit does not count.
 pub(crate) fn note_text_layout() {
     if !armed() {
         return;
