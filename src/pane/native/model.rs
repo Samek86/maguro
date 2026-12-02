@@ -1522,6 +1522,55 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_sort_then_the_type_pass_labels_a_folder_and_a_file() {
+        let _mark = UiMark::new();
+        let mut listing = Listing::new();
+        listing.push_synthetic("notes.txt", 2, 20, false);
+        listing.push_synthetic("docs", 1, 0, true);
+        let listing = Arc::new(listing);
+        let generation = Generation::new();
+        let slot = Arc::new(ModelSlot::new());
+        let request = |defer_types: bool, base_keys| {
+            request_model(ModelRequest {
+                listing: Arc::clone(&listing),
+                base_keys,
+                sort: SortSpec::default(),
+                filter: String::new(),
+                generation: generation.current(),
+                token: generation.token(),
+                hwnd: 0,
+                msg: 0,
+                slot: Arc::clone(&slot),
+                t0: 0,
+                defer_types,
+            })
+        };
+        request(true, None).join().unwrap();
+        let deferred = slot.drain().pop().unwrap();
+        assert!(!deferred.model.types_ready());
+        let folder = view_index(&listing, &deferred.model, true);
+        let file = view_index(&listing, &deferred.model, false);
+        assert_eq!(deferred.model.type_label(folder), "");
+        assert_eq!(deferred.model.type_label(file), "");
+        request(false, Some(deferred.model.keys().clone())).join().unwrap();
+        let ready = slot.drain().pop().unwrap();
+        assert!(ready.model.types_ready());
+        let folder = view_index(&listing, &ready.model, true);
+        let file = view_index(&listing, &ready.model, false);
+        assert!(!ready.model.type_label(folder).is_empty(), "folder type");
+        assert!(!ready.model.type_label(file).is_empty(), "file type");
+    }
+
+    fn view_index(listing: &Listing, model: &ListModel, dir: bool) -> usize {
+        model
+            .view()
+            .iter()
+            .copied()
+            .find(|&index| (listing.items()[index as usize].is_dir != 0) == dir)
+            .expect("row") as usize
+    }
+
+    #[test]
     fn stale_generation_drops_the_model() {
         let mut listing = Listing::new();
         listing.push_synthetic("a.txt", 1, 1, false);

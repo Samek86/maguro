@@ -69,6 +69,8 @@ struct State {
     complete: bool,
     /// A complete snapshot has arrived. `complete` waits until that snapshot is applied.
     listing_done: bool,
+    /// A model or a failure has been applied for this navigation. The first sort
+    /// may skip type names. The next one fills them. This is not a timing-file flag.
     saw_first: bool,
     timed_complete: bool,
     timed_draw: bool,
@@ -1041,6 +1043,7 @@ fn on_model(hwnd: HWND) {
     timing::mark("ui_model");
     let notes = with_state(hwnd, |st| st.model_slot.drain()).unwrap_or_default();
     with_state(hwnd, |st| {
+        let mut skipped = Vec::new();
         for note in notes {
             if note.generation != st.generation.current() {
                 continue;
@@ -1048,10 +1051,18 @@ fn on_model(hwnd: HWND) {
             let ptr = std::sync::Arc::as_ptr(note.model.listing()) as usize;
             let fresh = st.inflight.as_ref().is_some_and(|job| job.ptr == ptr && job.sort == note.model.spec() && job.filter == note.model.filter_spec());
             if !fresh {
+                // Applying the deferred pass clears `inflight` before a type pass
+                // in the same drain is considered. Keep that pass for the pick below.
+                skipped.push(note.model);
                 continue;
             }
             apply_model(hwnd, st, note.model);
             st.inflight = None;
+        }
+        if st.inflight.is_none() && st.model.as_ref().is_none_or(|model| !model.types_ready()) {
+            if let Some(model) = pick_type_pass(st, skipped) {
+                apply_model(hwnd, st, model);
+            }
         }
     });
     let again = with_state(hwnd, |st| st.pending || (st.queued.is_some() && st.inflight.is_none())).unwrap_or(false);
@@ -1109,17 +1120,31 @@ fn rebuild_rows(st: &mut State) {
 }
 
 fn note_timing(st: &mut State) {
+    // The first-paint pump and the type-name follow-up both read `saw_first`.
+    // The timing file is optional, so the flag has to move before that return.
+    let first = !st.saw_first;
+    st.saw_first = true;
     if st.t0 == 0 || !timing::enabled() {
         return;
     }
-    if !st.saw_first {
-        st.saw_first = true;
+    if first {
         timing::write_line(st.t0, "first_rows");
     }
     if st.complete && !st.timed_complete {
         st.timed_complete = true;
         timing::write_line(st.t0, "complete");
     }
+}
+
+/// A type pass drained with the deferred pass. `inflight` matched only the first,
+/// so the labels would otherwise be thrown away and the column would stay blank.
+fn pick_type_pass(st: &State, skipped: Vec<ListModel>) -> Option<ListModel> {
+    let sort = st.sort;
+    let filter = st.filter.as_str();
+    let want = st.queued.as_ref().map(|listing| std::sync::Arc::as_ptr(listing) as usize).or_else(|| st.model.as_ref().map(|model| std::sync::Arc::as_ptr(model.listing()) as usize))?;
+    skipped.into_iter().rev().find(|model| {
+        model.types_ready() && model.spec() == sort && model.filter_spec() == filter && std::sync::Arc::as_ptr(model.listing()) as usize == want
+    })
 }
 
 fn kick_model(hwnd: HWND) {
@@ -1731,8 +1756,16 @@ fn header_texts() -> [String; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{batch_plan, BatchPlan};
-    use crate::pane::native::enumerate::Phase;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, RegisterClassW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP};
+
+    use super::{batch_plan, on_enum, on_model, with_state, BatchPlan, Inflight, WM_NATIVE_ENUM, WM_NATIVE_MODEL};
+    use crate::pane::native::enumerate::{EnumNote, Generation, Listing, Phase};
+    use crate::pane::native::model::{request_model, ModelRequest, SortSpec};
 
     #[test]
     fn the_first_screen_uses_the_earliest_partial() {
@@ -1745,6 +1778,151 @@ mod tests {
     fn one_complete_batch_is_the_screen() {
         assert_eq!(batch_plan(false, &[Phase::Complete]), BatchPlan { now: Some(0), follow: None });
         assert_eq!(batch_plan(false, &[Phase::Failed, Phase::Partial]), BatchPlan { now: Some(1), follow: None });
+    }
+
+    /// The timing clock is off (`t0 == 0`). A partial still paints first, and the
+    /// complete follow-up has to fill type names. This failed when `saw_first`
+    /// moved only inside the timing-file branch.
+    #[test]
+    fn the_type_column_fills_after_the_partial_without_a_timing_clock() {
+        let window = list_window();
+        let mut full = Listing::new();
+        full.push_synthetic("docs", 1, 0, true);
+        full.push_synthetic("notes.txt", 2, 40, false);
+        let partial = Arc::new(full.prefix(1));
+        let full = Arc::new(full);
+        let (generation, slot) = with_state(window.0, |st| {
+            st.t0 = 0;
+            st.saw_first = false;
+            (st.generation.current(), Arc::clone(&st.enum_slot))
+        })
+        .unwrap();
+        let worker = std::thread::current().id();
+        slot.push(EnumNote { generation, phase: Phase::Partial, listing: Some(partial), error: None, worker });
+        slot.push(EnumNote { generation, phase: Phase::Complete, listing: Some(Arc::clone(&full)), error: None, worker });
+        on_enum(window.0);
+        let ready = pump_models(window.0, Duration::from_secs(5), |st| {
+            st.model.as_ref().is_some_and(|model| model.types_ready() && model.listing().len() == full.len())
+        });
+        assert!(ready, "type pass did not arrive");
+        with_state(window.0, |st| {
+            let model = st.model.as_ref().unwrap();
+            let folder = labeled(model, &full, true);
+            let file = labeled(model, &full, false);
+            assert!(!folder.is_empty(), "folder type");
+            assert!(!file.is_empty(), "file type");
+        });
+    }
+
+    /// Deferred and typed models for one listing land in one drain. Applying the
+    /// deferred model used to clear `inflight` and drop the labels.
+    #[test]
+    fn a_type_pass_in_the_same_drain_is_not_dropped() {
+        let window = list_window();
+        let mut listing = Listing::new();
+        listing.push_synthetic("docs", 1, 0, true);
+        listing.push_synthetic("notes.txt", 2, 40, false);
+        let listing = Arc::new(listing);
+        let generation = Generation::new();
+        let built = |defer_types: bool| {
+            let slot = Arc::new(crate::pane::native::model::ModelSlot::new());
+            request_model(ModelRequest {
+                listing: Arc::clone(&listing),
+                base_keys: None,
+                sort: SortSpec::default(),
+                filter: String::new(),
+                generation: generation.current(),
+                token: generation.token(),
+                hwnd: 0,
+                msg: 0,
+                slot: Arc::clone(&slot),
+                t0: 0,
+                defer_types,
+            })
+            .join()
+            .unwrap();
+            slot.drain().pop().unwrap().model
+        };
+        let deferred = built(true);
+        let typed = built(false);
+        assert!(!deferred.types_ready());
+        assert!(typed.types_ready());
+        let ptr = Arc::as_ptr(&listing) as usize;
+        let (gen, slot) = with_state(window.0, |st| {
+            st.t0 = 0;
+            st.saw_first = false;
+            st.sort = SortSpec::default();
+            st.filter.clear();
+            st.queued = Some(Arc::clone(&listing));
+            st.inflight = Some(Inflight { ptr, sort: st.sort, filter: st.filter.clone() });
+            (st.generation.current(), Arc::clone(&st.model_slot))
+        })
+        .unwrap();
+        let worker = std::thread::current().id();
+        slot.push(crate::pane::native::model::ModelNote { generation: gen, model: deferred, worker });
+        slot.push(crate::pane::native::model::ModelNote { generation: gen, model: typed, worker });
+        on_model(window.0);
+        with_state(window.0, |st| {
+            let model = st.model.as_ref().expect("model");
+            assert!(model.types_ready());
+            assert!(!labeled(model, &listing, true).is_empty(), "folder type");
+            assert!(!labeled(model, &listing, false).is_empty(), "file type");
+        });
+    }
+
+    fn labeled(model: &crate::pane::native::model::ListModel, listing: &Listing, dir: bool) -> String {
+        let index = model
+            .view()
+            .iter()
+            .copied()
+            .find(|&index| (listing.items()[index as usize].is_dir != 0) == dir)
+            .expect("row");
+        model.type_label(index as usize).to_string()
+    }
+
+    struct ListWindow(HWND);
+    impl Drop for ListWindow {
+        fn drop(&mut self) {
+            unsafe { let _ = DestroyWindow(self.0); }
+        }
+    }
+
+    fn list_window() -> ListWindow {
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| unsafe {
+            let inst = GetModuleHandleW(None).unwrap_or_default();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(super::list_proc),
+                hInstance: inst.into(),
+                lpszClassName: windows::core::w!("MaguroNativeList"),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("MaguroNativeList"), windows::core::w!(""), WS_POPUP, 0, 0, 640, 480, None, None, None, None).unwrap_or_default()
+        };
+        assert!(!hwnd.0.is_null(), "native list window");
+        ListWindow(hwnd)
+    }
+
+    fn pump_models(hwnd: HWND, limit: Duration, mut done: impl FnMut(&super::State) -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, Some(hwnd), WM_NATIVE_ENUM, WM_NATIVE_MODEL, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let ready = with_state(hwnd, |st| done(st)).unwrap_or(false);
+            if ready {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
     }
 }
 
