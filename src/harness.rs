@@ -45,7 +45,7 @@ use windows::core::Interface;
 
 use crate::imports::*;
 use crate::pane::native::{
-    arm_counters, armed, channel_focus, channel_mode, channel_scroll, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, showing, ChannelPick, ChannelScroll, ChannelView,
+    arm_counters, armed, channel_focus, channel_group, channel_mode, channel_scroll, channel_state, channel_toggle_group, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, showing, ChannelPick, ChannelScroll, ChannelView,
 };
 
 pub(crate) const WM_HARNESS: u32 = WM_APP + 142;
@@ -315,7 +315,7 @@ fn handle_line(line: &str) -> String {
             crate::pane::native::thumbs::reset_stats();
             thumbs_reply()
         }
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -483,6 +483,9 @@ fn dispatch_ui(line: &str) -> String {
         "navigate" => navigate_reply(&value),
         "scroll" => scroll_reply(&value),
         "view" => view_reply(&value),
+        "state" => state_reply(),
+        "group" => group_reply(&value),
+        "toggle-group" => toggle_group_reply(&value),
         "shot" => shot_reply(&value),
         other => fail(&format!("unknown command: {other}")),
     }
@@ -622,6 +625,45 @@ fn view_reply(value: &Value) -> String {
         Err(message) => return fail(&message),
     };
     match channel_mode(hwnd, mode) {
+        Ok(view) => finish(visible_body(&view)),
+        Err(message) => fail(&message),
+    }
+}
+
+fn state_reply() -> String {
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    match channel_state(hwnd) {
+        Some(body) => finish(body),
+        None => fail("native list is not showing"),
+    }
+}
+
+fn group_reply(value: &Value) -> String {
+    let Some(key) = value.get("key").and_then(|item| item.as_str()).filter(|key| !key.is_empty()) else {
+        return fail("group needs a key");
+    };
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    match channel_group(hwnd, key) {
+        Ok(view) => finish(visible_body(&view)),
+        Err(message) => fail(&message),
+    }
+}
+
+fn toggle_group_reply(value: &Value) -> String {
+    let Some(id) = value.get("id").and_then(|item| item.as_str()).filter(|id| !id.is_empty()) else {
+        return fail("toggle-group needs an id");
+    };
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    match channel_toggle_group(hwnd, id) {
         Ok(view) => finish(visible_body(&view)),
         Err(message) => fail(&message),
     }

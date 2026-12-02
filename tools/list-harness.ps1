@@ -91,6 +91,14 @@ function Convert-Command([string]$CommandName, [string]$RawJson, [string]$ShotPa
         $body.cmd = 'view'
         $body.mode = $CommandName.Substring(5).Trim()
     }
+    if ($CommandName -like 'group *') {
+        $body.cmd = 'group'
+        $body.key = $CommandName.Substring(6).Trim()
+    }
+    if ($CommandName -like 'toggle-group *') {
+        $body.cmd = 'toggle-group'
+        $body.id = $CommandName.Substring(13).Trim()
+    }
     if ($CommandName -eq 'shot') {
         if ([string]::IsNullOrWhiteSpace($ShotPath)) { throw '-Shot is required with -Command shot' }
         $body.path = $ShotPath
