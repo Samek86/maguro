@@ -254,6 +254,26 @@ pub(crate) fn place(old: &[String], new: &[String], focus: &str, top: &str, rena
     (follow(old, new, focus, renames), follow(old, new, top, renames))
 }
 
+/// Scroll offset after a delta. The anchor is the name that was at the top.
+/// A list that fits in the window stays at 0, so every row is on screen.
+/// A longer list keeps that anchor at the top, clamped so the last page can fill.
+pub(crate) fn scroll_offset(count: usize, anchor: usize, page: usize) -> usize {
+    let page = page.max(1);
+    if count <= page {
+        0
+    } else {
+        anchor.min(count - page)
+    }
+}
+
+/// Scrollbar position, range, and page. `pos` is [`scroll_offset`]: one number
+/// drives both the drawn window and the thumb.
+pub(crate) fn bar_for(count: usize, anchor: usize, page: usize) -> (i32, i32, u32) {
+    let page = page.max(1);
+    let pos = scroll_offset(count, anchor, page) as i32;
+    (pos, count.saturating_sub(1) as i32, page as u32)
+}
+
 fn follow(old: &[String], new: &[String], name: &str, renames: &[(String, String)]) -> usize {
     if new.is_empty() {
         return 0;
@@ -597,6 +617,41 @@ mod tests {
         assert_eq!(place(&old, &new, "b", "a", &[]), (1, 0));
         let no_top = vec!["b".into(), "c".into()];
         assert_eq!(place(&old, &no_top, "c", "a", &[]), (1, 0));
+    }
+
+    #[test]
+    fn a_short_list_stays_at_zero_and_shows_every_insert() {
+        let old = vec!["seed01".into(), "seed02".into(), "seed03".into()];
+        let new = vec!["a-new".into(), "m-mid".into(), "seed01".into(), "seed02".into(), "seed03".into()];
+        let page = 30;
+        let anchor = place(&old, &new, "seed01", "seed01", &[]).1;
+        let top = scroll_offset(new.len(), anchor, page);
+        assert_eq!(top, 0, "a list shorter than the window cannot hide rows above the anchor");
+        let shown = window(&new, top, page);
+        assert_eq!(shown, new.as_slice());
+        let plan = paint_plan(&old, &new, 0, top, page, &["a-new".into(), "m-mid".into()]);
+        assert!(plan.full, "the first row changed, so the whole short list is drawn");
+        let (pos, max, bar_page) = bar_for(new.len(), anchor, page);
+        assert_eq!(pos, top as i32);
+        assert_eq!(max, 4);
+        assert_eq!(bar_page, 30);
+    }
+
+    #[test]
+    fn the_scrollbar_position_is_the_anchor_offset() {
+        let names: Vec<String> = (0..133).map(|i| format!("n{i:03}")).collect();
+        let page = 25;
+        assert_eq!(scroll_offset(names.len(), 0, page), 0);
+        assert_eq!(scroll_offset(names.len(), 100, page), 100);
+        assert_eq!(scroll_offset(names.len(), 130, page), 133 - 25);
+        let (pos, max, _) = bar_for(names.len(), 100, page);
+        assert_eq!(pos, 100);
+        assert_eq!(max, 132);
+        let renamed_anchor = place(&names, &names, "n010", "n040", &[]).1;
+        assert_eq!(bar_for(names.len(), renamed_anchor, page).0, scroll_offset(names.len(), renamed_anchor, page) as i32);
+        let short = names[..12].to_vec();
+        assert_eq!(scroll_offset(short.len(), 11, page), 0);
+        assert_eq!(window(&short, 0, page).len(), short.len());
     }
 
     #[test]

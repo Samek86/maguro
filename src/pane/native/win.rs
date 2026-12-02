@@ -2441,16 +2441,14 @@ fn sync_bars(hwnd: HWND) {
             info.nPos = 0;
             unsafe { SetScrollInfo(hwnd, SB_HORZ, &info, true) };
         } else {
-            let page = body_page(hwnd, st.dpi);
+            let page = body_page(hwnd, st.dpi).max(1);
             ensure_flow(hwnd, st);
-            if st.grouped() {
-                let count = st.flow.detail_len();
-                st.top = clamp_top(st.top, count, page);
-                info = scroll_info(st.top as i32, count as i32, page as u32);
-            } else {
-                st.top = clamp_top(st.top, st.rows.len(), page);
-                info = scroll_info(st.top as i32, st.rows.len() as i32, page as u32);
-            }
+            let count = if st.grouped() { st.flow.detail_len() } else { st.rows.len() };
+            let (pos, max, page_n) = delta::bar_for(count, st.top, page);
+            st.top = pos as usize;
+            info = scroll_info(pos, count as i32, page_n);
+            info.nMax = max;
+            info.nPos = pos;
             unsafe { SetScrollInfo(hwnd, SB_VERT, &info, true) };
             let content = content_width(&st.widths);
             st.scroll_x = clamp_hscroll(st.scroll_x, content, rc.right);
@@ -3638,11 +3636,21 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
         }
         let groups: Vec<_> = st.flow.bands.iter().map(|band| serde_json::json!({"id": band.id, "name": band.name, "count": band.count, "collapsed": band.collapsed})).collect();
         let focused = view.total > 0 && !view.failed;
+        let page = page_capacity(hwnd, st);
+        let fits = st.rows.len() <= page;
+        let mut bar = scroll_info(st.top as i32, st.rows.len() as i32, page as u32);
+        bar.fMask = SIF_POS | SIF_RANGE | SIF_PAGE;
+        unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut bar); }
         serde_json::json!({
             "path": view.path,
             "focus": if focused { serde_json::json!(view.focus) } else { serde_json::Value::Null },
             "focus_name": if focused { serde_json::json!(view.focus_name) } else { serde_json::Value::Null },
             "top": view.top,
+            "total": view.total,
+            "fits": fits,
+            "scroll_pos": bar.nPos,
+            "scroll_max": bar.nMax,
+            "scroll_page": bar.nPage,
             "scroll_y": st.scroll_y,
             "group": st.group.key.as_str(),
             "order": st.group.dir.as_str(),
@@ -4102,9 +4110,9 @@ fn begin_relist(hwnd: HWND) {
 
 fn install_kept(hwnd: HWND, st: &mut State, model: ListModel, carried: Option<delta::Change>) -> watch::DeltaPaint {
     let old_names = row_names(st);
+    let old_scroll = st.top;
     let focus_name = focus_name_of(st);
     let top_name = top_anchor_name(st);
-    let old_item_top = old_names.iter().position(|name| name.eq_ignore_ascii_case(&top_name)).unwrap_or(0);
     let grouped = st.grouped();
     let icon = st.icon();
     let screen = if grouped && icon { item_screen(st, &top_name) } else { 0 };
@@ -4119,6 +4127,7 @@ fn install_kept(hwnd: HWND, st: &mut State, model: ListModel, carried: Option<de
     rebuild_rows(st);
     let new_names = row_names(st);
     let (focus_i, top_i) = delta::place(&old_names, &new_names, &focus_name, &top_name, &renames);
+    let page = page_capacity(hwnd, st);
     let new_item_top = if st.rows.is_empty() {
         st.focus = 0;
         st.top = 0;
@@ -4126,30 +4135,33 @@ fn install_kept(hwnd: HWND, st: &mut State, model: ListModel, carried: Option<de
         0
     } else {
         st.focus = focus_i.min(st.rows.len() - 1);
-        let top_i = top_i.min(st.rows.len() - 1);
+        let anchor = top_i.min(st.rows.len() - 1);
         if grouped && icon {
             ensure_flow(hwnd, st);
-            if let Some((_, y)) = st.flow.item_origin(top_i) {
-                let g = icon_geom(hwnd, st);
+            let g = icon_geom(hwnd, st);
+            if st.flow.content_h() <= g.body_h {
+                st.scroll_y = 0;
+                st.top = 0;
+            } else if let Some((_, y)) = st.flow.item_origin(anchor) {
                 st.scroll_y = group::clamp_scroll(y.saturating_sub(screen), st.flow.content_h(), g.body_h);
+                st.top = anchor;
             }
-            st.top = top_i;
         } else if grouped {
             ensure_flow(hwnd, st);
-            let visual = st.flow.detail_row_of_item(top_i).unwrap_or(0);
-            let page = body_page(hwnd, st.dpi);
-            st.top = layout::clamp_top(visual.saturating_sub(visual_off), st.flow.detail_len(), page);
-        } else if icon {
-            let g = icon_geom(hwnd, st);
-            st.top = grid::clamp_top(top_i, st.rows.len(), g.grid.columns.max(1), g.page_rows);
+            let visual = st.flow.detail_row_of_item(anchor).unwrap_or(0);
+            st.top = delta::scroll_offset(st.flow.detail_len(), visual.saturating_sub(visual_off), page);
         } else {
-            let page = body_page(hwnd, st.dpi);
-            st.top = layout::clamp_top(top_i, st.rows.len(), page);
+            // One offset for the rows and the scrollbar. A list that fits starts at 0.
+            st.top = delta::scroll_offset(st.rows.len(), anchor, page);
+            st.scroll_y = 0;
         }
-        top_i
+        let anchor_at = if grouped { anchor } else { st.top };
+        if let Some(row) = st.rows.get(anchor_at) {
+            st.anchor = Some(*row);
+        }
+        st.top
     };
-    let page = visible_page(hwnd, st);
-    let plan = delta::paint_plan(&old_names, &new_names, old_item_top, new_item_top, page, &refresh);
+    let plan = delta::paint_plan(&old_names, &new_names, old_scroll, new_item_top, page, &refresh);
     let mut full = plan.full;
     let mut rows = plan.rows;
     if grouped && (full || !rows.is_empty()) {
@@ -4198,12 +4210,9 @@ fn item_screen(st: &State, name: &str) -> i32 {
     y - st.scroll_y
 }
 
-fn visible_page(hwnd: HWND, st: &State) -> usize {
-    if st.icon() && !st.grouped() {
-        let g = icon_geom(hwnd, st);
-        let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, st.rows.len());
-        range.end.saturating_sub(range.start).max(1)
-    } else if st.icon() {
+/// How many rows or cells fit in the body. This does not depend on the scroll offset.
+fn page_capacity(hwnd: HWND, st: &State) -> usize {
+    if st.icon() {
         let g = icon_geom(hwnd, st);
         g.page_rows.saturating_mul(g.grid.columns.max(1)).max(1)
     } else {
