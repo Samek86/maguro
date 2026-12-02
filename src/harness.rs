@@ -305,6 +305,11 @@ fn handle_line(line: &str) -> String {
             reset_counters();
             counters_reply()
         }
+        "icons" => icons_reply(),
+        "icons_reset" => {
+            crate::pane::native::icons::reset_stats();
+            icons_reply()
+        }
         "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
@@ -745,6 +750,22 @@ fn counters_reply() -> String {
         "text_layouts": snap.text_layouts,
         "invalidates": snap.invalidates,
         "idle_paints": snap.idle_paints,
+    }))
+}
+
+fn icons_reply() -> String {
+    let snap = crate::pane::native::icons::stats();
+    finish(json!({
+        "queued": snap.queued,
+        "resolved": snap.resolved,
+        "dropped": snap.dropped,
+        "hits": snap.hits,
+        "pixel_bytes": snap.pixel_bytes,
+        "entries": snap.entries,
+        "hot": snap.hot,
+        "cold": snap.cold,
+        "index_entries": snap.index_entries,
+        "queue_len": snap.queue_len,
     }))
 }
 

@@ -7,6 +7,7 @@
 mod counters;
 mod textcache;
 pub(crate) mod enumerate;
+pub(crate) mod icons;
 pub(crate) mod format;
 pub(crate) mod kind;
 pub(crate) mod layout;
