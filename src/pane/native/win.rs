@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::UI::Controls::SetScrollInfo;
 
 use crate::imports::*;
+use windows::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES};
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
 use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, Kind, ListingRequest, Phase, ReadLimits, StreamTiming};
 use crate::pane::native::icons::{self, IconState, RowAsk, WM_NATIVE_ICON};
@@ -26,6 +27,7 @@ use crate::pane::native::layout::{
 };
 use crate::pane::native::model::{request_model, Column, ListModel, ModelRequest, ModelSlot, SortSpec};
 use crate::pane::native::paint::{Frame, GroupHeaderPaint, Renderer, RowPaint};
+use crate::pane::native::open;
 use crate::pane::native::route::{self, shown_rows, Gesture, Route};
 use crate::pane::native::counters;
 use crate::pane::native::timing;
@@ -119,6 +121,12 @@ struct State {
     group_us: u64,
     /// Strips a grouped icon blit did not fully contain.
     pending_partials: Vec<PxRect>,
+    /// Focus and scroll for the folder that is about to appear.
+    recall: Option<open::Recall>,
+    /// What the last button-down hit, so a header double-click cannot open a row.
+    down: Option<open::Press>,
+    /// This listing is the undo of a failed open. A second failure stays put.
+    no_revert: bool,
 }
 
 impl State {
@@ -174,6 +182,9 @@ impl State {
             hot_group: None,
             group_us: 0,
             pending_partials: Vec::new(),
+            recall: None,
+            down: None,
+            no_revert: false,
         }
     }
 
@@ -202,22 +213,15 @@ fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
     }
 }
 
-fn travels() -> &'static Mutex<Vec<Travel>> {
-    static LOG: OnceLock<Mutex<Vec<Travel>>> = OnceLock::new();
+fn travels() -> &'static Mutex<Vec<open::Trail>> {
+    static LOG: OnceLock<Mutex<Vec<open::Trail>>> = OnceLock::new();
     LOG.get_or_init(|| {
         let mut rows = Vec::with_capacity(crate::MAXP);
         for _ in 0..crate::MAXP {
-            rows.push(Travel::default());
+            rows.push(open::Trail::default());
         }
         Mutex::new(rows)
     })
-}
-
-#[derive(Default)]
-struct Travel {
-    back: Vec<String>,
-    cur: String,
-    fwd: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,6 +234,9 @@ enum How {
 thread_local! {
     static HOW: Cell<u8> = const { Cell::new(0) };
     static FORCE_SHELL: Cell<bool> = const { Cell::new(false) };
+    static RECALL: RefCell<Option<open::Recall>> = const { RefCell::new(None) };
+    static QUIET: Cell<bool> = const { Cell::new(false) };
+    static NO_REVERT: Cell<bool> = const { Cell::new(false) };
 }
 
 fn set_how(how: How) {
@@ -246,6 +253,37 @@ fn take_how() -> How {
 
 fn clear_how() {
     HOW.with(|cell| cell.set(0));
+}
+
+fn set_recall(recall: open::Recall) {
+    RECALL.with(|cell| *cell.borrow_mut() = Some(recall));
+}
+
+fn take_recall() -> Option<open::Recall> {
+    RECALL.with(|cell| cell.borrow_mut().take())
+}
+
+fn clear_recall() {
+    RECALL.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn snapshot_place(pane: usize) -> open::Place {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| open::Place {
+        path: st.path.clone(),
+        focus: focus_name_of(st),
+        top: st.top,
+        scroll_x: st.scroll_x,
+        scroll_y: st.scroll_y,
+    })
+    .unwrap_or_default()
+}
+
+fn focus_name_of(st: &State) -> String {
+    if st.rows.is_empty() {
+        return String::new();
+    }
+    st.model.as_ref().and_then(|model| st.rows.get(st.focus).and_then(|&index| model.listing().name(index as usize))).unwrap_or_default()
 }
 
 pub(crate) fn wants_native(path: &str) -> bool {
@@ -294,18 +332,19 @@ fn travel(pane: usize, back: bool) -> bool {
     if !crate::settings::native_list() || pane >= crate::MAXP {
         return false;
     }
-    let path = {
+    let dest = {
         let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
-        let row = &mut logs[pane];
-        if back { row.back.pop() } else { row.fwd.pop() }
+        if back { open::pop_back(&mut logs[pane]) } else { open::pop_forward(&mut logs[pane]) }
     };
-    let Some(path) = path else { return false };
+    let Some(dest) = dest else { return false };
     set_how(if back { How::Back } else { How::Forward });
-    let ok = unsafe { crate::navigate(pane, &path) };
+    set_recall(open::Recall::restore(&dest));
+    let ok = unsafe { crate::navigate(pane, &dest.path) };
     clear_how();
     if !ok {
+        clear_recall();
         let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
-        if back { logs[pane].back.push(path); } else { logs[pane].fwd.push(path); }
+        if back { logs[pane].back.push(dest); } else { logs[pane].fwd.push(dest); }
     }
     ok
 }
@@ -315,8 +354,19 @@ pub(crate) unsafe fn go_parent(pane: usize) -> bool {
         return false;
     }
     let cur = crate::app(|a| a.s.paths.get(pane).cloned().unwrap_or_default());
-    let Some(up) = kind::parent_path(&cur) else { return false };
-    crate::navigate(pane, &up)
+    let plan = open::up_plan(&cur);
+    let Some(parent) = plan.parent else { return true };
+    if open::folder_stays(probe_folder(&parent)) {
+        show_open_error();
+        return true;
+    }
+    if let Some(name) = plan.focus {
+        set_recall(open::Recall::reveal(name));
+    }
+    if !crate::navigate(pane, &parent) {
+        clear_recall();
+    }
+    true
 }
 
 pub(crate) fn note_shell_arrival(pane: usize, path: &str) {
@@ -332,32 +382,19 @@ fn note_arrival(pane: usize, path: &str) {
         let _ = take_how();
         return;
     }
-    let how = take_how();
+    let left = snapshot_place(pane);
     let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
     let row = &mut logs[pane];
-    if row.cur.eq_ignore_ascii_case(path) {
+    if QUIET.with(|cell| cell.replace(false)) {
+        let _ = take_how();
+        row.cur = path.to_string();
         return;
     }
+    let how = take_how();
     match how {
-        How::Back => {
-            if !row.cur.is_empty() {
-                row.fwd.push(std::mem::take(&mut row.cur));
-            }
-            row.cur = path.to_string();
-        }
-        How::Forward => {
-            if !row.cur.is_empty() {
-                row.back.push(std::mem::take(&mut row.cur));
-            }
-            row.cur = path.to_string();
-        }
-        How::New => {
-            if !row.cur.is_empty() {
-                row.back.push(std::mem::take(&mut row.cur));
-            }
-            row.fwd.clear();
-            row.cur = path.to_string();
-        }
+        How::Back => open::arrive_back(row, path, left),
+        How::Forward => open::arrive_forward(row, path, left),
+        How::New => open::arrive_new(row, path, left),
     }
 }
 
@@ -365,8 +402,6 @@ pub(crate) unsafe fn open_folder(pane: usize, path: &str) -> windows::core::Resu
     if timing::origin() == 0 {
         timing::begin(path);
     }
-    note_arrival(pane, path);
-    timing::mark("arrival_done");
     let parent = crate::app(|a| a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.hwnd).unwrap_or_default());
     if parent.0.is_null() {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
@@ -375,6 +410,10 @@ pub(crate) unsafe fn open_folder(pane: usize, path: &str) -> windows::core::Resu
     if hwnd.0.is_null() {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
     }
+    // The window still shows the folder we are leaving, so the history entry
+    // can keep that focus and scroll. A failed window does not record a visit.
+    note_arrival(pane, path);
+    timing::mark("arrival_done");
     timing::mark("window_ready");
     publish_folder(pane, path, hwnd);
     timing::mark("publish_done");
@@ -545,9 +584,13 @@ fn publish_folder(pane: usize, path: &str, list: HWND) {
 
 fn start_listing(hwnd: HWND, path: &str) {
     timing::mark("listing_start");
+    let recall = take_recall();
+    let no_revert = NO_REVERT.with(|cell| cell.replace(false));
     let mut job = None;
     with_state(hwnd, |st| {
         let same = st.path.eq_ignore_ascii_case(path);
+        st.recall = recall;
+        st.no_revert = no_revert;
         if !same {
             st.anchor = None;
             st.top = 0;
@@ -730,6 +773,14 @@ pub(crate) unsafe fn on_key(msg: &crate::imports::MSG) -> bool {
 fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat: bool) -> bool {
     let _ = shift;
     let key = VIRTUAL_KEY(vk);
+    // Backspace is parent on this list. Alt+Left stays history, through the same
+    // chord the Explorer list uses. A drive root and a UNC root stay put.
+    if !ctrl && !alt && !shift && key == VK_BACK {
+        if let Some(pane) = with_state(hwnd, |st| st.pane) {
+            unsafe { go_parent(pane) };
+        }
+        return true;
+    }
     if !ctrl && !alt {
         let mv = match key {
             VK_UP => Some(Move::Up),
@@ -759,7 +810,10 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
             return fallback_key(hwnd, Gesture::Rename, repeat);
         }
         if key == VK_RETURN {
-            return fallback_key(hwnd, Gesture::Activate, repeat);
+            if !repeat {
+                activate_focused(hwnd, false);
+            }
+            return true;
         }
         if key == VK_DELETE {
             return fallback_key(hwnd, Gesture::Delete, repeat);
@@ -1275,6 +1329,7 @@ fn on_enum(hwnd: HWND) {
     let mut kick = false;
     let mut follow = None;
     let mut up: Option<(usize, String)> = None;
+    let mut revert = false;
     with_state(hwnd, |st| {
         let mut matched = Vec::new();
         for note in notes {
@@ -1301,6 +1356,10 @@ fn on_enum(hwnd: HWND) {
                         if let Some(parent) = kind::parent_path(&st.path) {
                             up = Some((st.pane, parent));
                         }
+                    } else if !st.no_revert && note.error.is_some_and(open_failed_reverts) {
+                        // Access denied, offline, or a bad path. Go back to the
+                        // folder that was on screen and show the same note.
+                        revert = true;
                     }
                     note_timing(st);
                 }
@@ -1327,11 +1386,225 @@ fn on_enum(hwnd: HWND) {
     invalidate_full(hwnd, "data");
     if let Some((pane, parent)) = up {
         unsafe { let _ = crate::navigate(pane, &parent); }
+    } else if revert {
+        let pane = with_state(hwnd, |st| st.pane);
+        if let Some(pane) = pane {
+            revert_open(pane);
+        }
+    }
+}
+
+fn open_failed_reverts(error: EnumError) -> bool {
+    match error {
+        EnumError::Win32(code) => open::listing_failure_reverts(code),
+        EnumError::BadPath => true,
+        EnumError::Stale | EnumError::Capped => false,
     }
 }
 
 fn note_not_found(error: Option<EnumError>) -> bool {
     matches!(error, Some(EnumError::Win32(code)) if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0)
+}
+
+/// The folder we just opened cannot be listed. Drop that history entry and
+/// return to the previous one. The status line carries the same sentence the
+/// list paints when a folder will not open.
+fn revert_open(pane: usize) {
+    let prev = {
+        let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
+        open::undo_arrival(&mut logs[pane])
+    };
+    let Some(prev) = prev else { return };
+    set_recall(open::Recall::restore(&prev));
+    NO_REVERT.with(|cell| cell.set(true));
+    QUIET.with(|cell| cell.set(true));
+    if unsafe { !crate::navigate(pane, &prev.path) } {
+        clear_recall();
+        QUIET.with(|cell| cell.set(false));
+        NO_REVERT.with(|cell| cell.set(false));
+        return;
+    }
+    unsafe { show_open_error() };
+}
+
+fn probe_folder(path: &str) -> open::Probe {
+    let path = path.trim();
+    if path.is_empty() || !crate::is_fs(path) || unsafe { crate::share_path(path) } {
+        return open::Probe::Skip;
+    }
+    let attr = unsafe { GetFileAttributesW(&HSTRING::from(path)) };
+    if attr == INVALID_FILE_ATTRIBUTES {
+        return open::Probe::Error;
+    }
+    if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 { open::Probe::Directory } else { open::Probe::NotDirectory }
+}
+
+unsafe fn show_open_error() {
+    let _ = MessageBeep(MB_ICONWARNING);
+    crate::app(|a| {
+        a.note = Some((crate::tr(crate::Key::CanTOpenThisFolder).to_string(), std::time::Instant::now() + std::time::Duration::from_secs(8)));
+    });
+    crate::update_status();
+}
+
+fn activate_focused(hwnd: HWND, immediate: bool) {
+    let index = with_state(hwnd, |st| (!st.rows.is_empty()).then(|| st.focus.min(st.rows.len() - 1))).flatten();
+    if let Some(index) = index {
+        activate_row(hwnd, index, immediate);
+    }
+}
+
+fn activate_row(hwnd: HWND, index: usize, immediate: bool) {
+    if route::route(Gesture::Activate) != Route::Handle {
+        return;
+    }
+    let picked = with_state(hwnd, |st| {
+        if index >= st.rows.len() {
+            return None;
+        }
+        let old = st.focus;
+        st.focus = index;
+        let listed = *st.rows.get(index)? as usize;
+        let model = st.model.as_ref()?;
+        let name = model.listing().name(listed)?;
+        let is_dir = model.listing().items().get(listed).is_some_and(|item| item.is_dir != 0);
+        Some((st.pane, st.path.clone(), name, is_dir, old != index, old))
+    })
+    .flatten();
+    let Some((pane, folder, name, is_dir, moved, old)) = picked else { return };
+    if moved {
+        invalidate_rows(hwnd, &[Some(old), Some(index)], "focus");
+    }
+    unsafe { run_open(pane, &folder, &name, is_dir, immediate) };
+}
+
+unsafe fn run_open(pane: usize, folder: &str, name: &str, is_dir: bool, immediate: bool) {
+    let Some(path) = crate::join_child(folder, name) else {
+        show_open_error();
+        return;
+    };
+    if !crate::folderapp::link_file(&path) && crate::archive::wants_folder(&path) {
+        crate::archive::begin_open(pane, &path);
+        return;
+    }
+    let link_target = if crate::folderapp::link_file(&path) { crate::folder_link_target(&path) } else { None };
+    let folder_row = is_dir || link_target.is_some() || crate::local_directory(&path);
+    let probe_at = link_target.as_deref().unwrap_or(path.as_str());
+    let blocked = folder_row && open::folder_stays(probe_folder(probe_at));
+    let row = open::RowInput { path: path.as_str(), folder: folder_row && link_target.is_none(), link_target: link_target.as_deref(), blocked };
+    match open::decide_row(&row) {
+        open::Decision::Browse(target) => {
+            let _ = crate::navigate(pane, &target);
+        }
+        open::Decision::Launch(target) => launch_path(&target, immediate),
+        open::Decision::Stay => {
+            show_open_error();
+            if crate::folderapp::link_file(&path) {
+                launch_path(&path, immediate);
+            }
+        }
+    }
+}
+
+fn launch_path(path: &str, immediate: bool) {
+    let Some(file) = crate::shell::fileopen::prepare(path) else {
+        unsafe { show_open_error() };
+        return;
+    };
+    let file = if immediate { crate::shell::fileopen::for_double_click(file) } else { file };
+    let owner = crate::app(|a| a.main.0 as isize);
+    let source = if immediate { "dblclick" } else { "enter" };
+    let started = if immediate {
+        crate::shell::fileopen::launch_soon(source, owner, vec![file])
+    } else {
+        crate::shell::fileopen::launch(source, owner, vec![file])
+    };
+    if !started {
+        unsafe {
+            let _ = ShellExecuteW(None, windows::core::w!("open"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        }
+    }
+}
+
+fn land_recall(hwnd: HWND, st: &mut State, recall: &open::Recall) -> bool {
+    if !recall.focus.is_empty() {
+        if let Some(index) = find_name(st, &recall.focus) {
+            st.focus = index;
+        } else if !st.complete {
+            return false;
+        }
+    }
+    if let Some(top) = recall.top {
+        restore_scroll(hwnd, st, top, recall.scroll_x, recall.scroll_y);
+    } else if !recall.focus.is_empty() && find_name(st, &recall.focus).is_some() {
+        reveal_focus(hwnd, st);
+    }
+    true
+}
+
+fn restore_scroll(hwnd: HWND, st: &mut State, top: usize, scroll_x: i32, scroll_y: Option<i32>) {
+    st.scroll_x = scroll_x;
+    if st.icon() {
+        if st.grouped() {
+            ensure_flow(hwnd, st);
+            if let Some(y) = scroll_y {
+                let g = icon_geom(hwnd, st);
+                st.scroll_y = group::clamp_scroll(y, st.flow.content_h(), g.body_h);
+            }
+            st.top = top.min(st.rows.len().saturating_sub(1));
+        } else {
+            let g = icon_geom(hwnd, st);
+            st.top = grid::clamp_top(top, st.rows.len(), g.grid.columns.max(1), g.page_rows);
+        }
+    } else if st.grouped() {
+        ensure_flow(hwnd, st);
+        let page = body_page(hwnd, st.dpi);
+        st.top = layout::clamp_top(top, st.flow.detail_len(), page);
+    } else {
+        let page = body_page(hwnd, st.dpi);
+        st.top = layout::clamp_top(top, st.rows.len(), page);
+    }
+    pin_anchor(st);
+}
+
+fn reveal_focus(hwnd: HWND, st: &mut State) {
+    if st.rows.is_empty() {
+        return;
+    }
+    st.focus = st.focus.min(st.rows.len() - 1);
+    if st.grouped() {
+        ensure_flow(hwnd, st);
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            st.scroll_y = st.flow.reveal_scroll(st.focus, st.scroll_y, g.body_h);
+            st.top = st.focus;
+        } else {
+            let page = body_page(hwnd, st.dpi);
+            let visual = st.flow.detail_row_of_item(st.focus).unwrap_or(0);
+            st.top = layout::reveal(visual, st.top, page, st.flow.detail_len());
+        }
+    } else if st.icon() {
+        let g = icon_geom(hwnd, st);
+        st.top = grid::reveal_top(st.focus, st.top, st.rows.len(), g.grid.columns, g.page_rows);
+    } else {
+        let page = body_page(hwnd, st.dpi);
+        st.top = layout::reveal(st.focus, st.top, page, st.rows.len());
+    }
+    pin_anchor(st);
+}
+
+fn pin_anchor(st: &mut State) {
+    let index = if st.grouped() && !st.icon() {
+        match st.flow.place_details(st.top) {
+            Place::Item(index) => Some(index),
+            _ => Some(st.focus),
+        }
+    } else if st.rows.is_empty() {
+        None
+    } else {
+        Some(st.top.min(st.rows.len() - 1))
+    };
+    st.anchor = index.and_then(|index| st.rows.get(index).copied());
 }
 
 fn on_model(hwnd: HWND) {
@@ -1420,6 +1693,11 @@ fn apply_model(hwnd: HWND, st: &mut State, model: ListModel) {
         st.focus = 0;
     } else if st.focus >= st.rows.len() {
         st.focus = st.rows.len() - 1;
+    }
+    if let Some(recall) = st.recall.clone() {
+        if land_recall(hwnd, st, &recall) {
+            st.recall = None;
+        }
     }
     note_timing(st);
     st.icon_force = true;
@@ -1689,11 +1967,13 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32)) {
         let hit = hit_of(hwnd, st, x, y);
         match hit {
             Hit::Divider(index) => {
+                st.down = Some(open::Press::Divider(index));
                 st.drag = Some(ColDrag { index, origin_x: x, origin_w: st.widths[index] });
                 st.press = None;
                 resize = true;
             }
             Hit::Header(column) => {
+                st.down = Some(open::Press::Empty);
                 if route::route(Gesture::Header) == Route::Handle {
                     st.sort = next_sort(st.sort, column);
                     st.pending = true;
@@ -1702,28 +1982,37 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32)) {
             }
             Hit::Row(row) => {
                 // Focus moves in this message. There is no rename timer.
-                let old = st.focus;
-                st.focus = row;
-                st.press = Some(RowPress { x, y });
-                unsafe { let _ = SetCapture(hwnd); }
-                if old != row {
-                    rows.push(Some(old));
-                    rows.push(Some(row));
+                st.down = Some(open::Press::Item(row));
+                if open::press_act(open::Press::Item(row), false) == open::PressAct::Focus(row) {
+                    let old = st.focus;
+                    st.focus = row;
+                    st.press = Some(RowPress { x, y });
+                    unsafe { let _ = SetCapture(hwnd); }
+                    if old != row {
+                        rows.push(Some(old));
+                        rows.push(Some(row));
+                    }
                 }
             }
             Hit::Group(band) => {
+                st.down = Some(open::Press::Group);
                 st.press = None;
-                if let Some(id) = st.flow.bands.get(band).map(|item| item.id.clone()) {
-                    group::toggle_collapsed(&mut st.collapsed, st.group.key, &id);
-                    relayout_group(hwnd, st);
-                    st.icon_gen = st.icon_gen.wrapping_add(1).max(1);
-                    icons::retire(st.icon_gen);
-                    thumbs::retire(st.icon_gen);
-                    st.icon_force = true;
-                    collapse_from = Some(group_client_y(hwnd, st, band));
+                if open::press_act(open::Press::Group, false) == open::PressAct::Toggle {
+                    if let Some(id) = st.flow.bands.get(band).map(|item| item.id.clone()) {
+                        group::toggle_collapsed(&mut st.collapsed, st.group.key, &id);
+                        relayout_group(hwnd, st);
+                        st.icon_gen = st.icon_gen.wrapping_add(1).max(1);
+                        icons::retire(st.icon_gen);
+                        thumbs::retire(st.icon_gen);
+                        st.icon_force = true;
+                        collapse_from = Some(group_client_y(hwnd, st, band));
+                    }
                 }
             }
-            Hit::None => st.press = None,
+            Hit::None => {
+                st.down = Some(open::Press::Empty);
+                st.press = None;
+            }
         }
     });
     if let Some(pane) = pane_active {
@@ -1749,25 +2038,32 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32)) {
 
 fn on_double(hwnd: HWND, (x, y): (i32, i32)) {
     let mut fit = None;
-    let mut activate = false;
+    let mut open_at = None;
     with_state(hwnd, |st| {
-        match hit_of(hwnd, st, x, y) {
-            Hit::Divider(index) => fit = Some(index),
-            Hit::Row(_) => activate = true,
+        let down = st.down.unwrap_or(open::Press::Empty);
+        let here = match hit_of(hwnd, st, x, y) {
+            Hit::Divider(index) => open::Press::Divider(index),
+            Hit::Row(row) => open::Press::Item(row),
+            Hit::Group(_) => open::Press::Group,
+            _ => open::Press::Empty,
+        };
+        // A group header toggled on the first click. This click does not toggle
+        // again, and it does not open a row that slid under the cursor.
+        match open::double_act(down, here) {
+            open::PressAct::Open(row) => open_at = Some(row),
+            open::PressAct::Fit(index) => fit = Some(index),
             _ => {}
         }
         st.drag = None;
+        st.down = None;
     });
     if let Some(index) = fit {
         fit_column(hwnd, index);
         invalidate_full(hwnd, "size");
         return;
     }
-    if activate {
-        let pane = with_state(hwnd, |st| st.pane);
-        if let Some(pane) = pane {
-            unsafe { fallback(pane) };
-        }
+    if let Some(row) = open_at {
+        activate_row(hwnd, row, true);
     }
 }
 
@@ -3169,6 +3465,25 @@ pub(crate) fn channel_view(hwnd: HWND) -> Option<ChannelView> {
     })
 }
 
+/// Same path as a double-click or Enter: `index` is a filtered row.
+pub(crate) fn channel_open(hwnd: HWND, index: usize) -> std::result::Result<ChannelView, String> {
+    let count = with_state(hwnd, |st| st.rows.len()).ok_or_else(|| "native list is not showing".to_string())?;
+    if count == 0 || index >= count {
+        return Err(format!("row {index} is outside 0..{count}"));
+    }
+    activate_row(hwnd, index, true);
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+/// Same path as Backspace and Alt+Up.
+pub(crate) fn channel_up(hwnd: HWND) -> std::result::Result<ChannelView, String> {
+    let pane = with_state(hwnd, |st| st.pane).ok_or_else(|| "native list is not showing".to_string())?;
+    unsafe { go_parent(pane) };
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
 pub(crate) fn pane_group(pane: usize) -> GroupSpec {
     let hwnd = native_hwnd(pane);
     with_state(hwnd, |st| st.group).unwrap_or_default()
@@ -3276,7 +3591,13 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
             }
         }
         let groups: Vec<_> = st.flow.bands.iter().map(|band| serde_json::json!({"id": band.id, "name": band.name, "count": band.count, "collapsed": band.collapsed})).collect();
+        let focused = view.total > 0 && !view.failed;
         serde_json::json!({
+            "path": view.path,
+            "focus": if focused { serde_json::json!(view.focus) } else { serde_json::Value::Null },
+            "focus_name": if focused { serde_json::json!(view.focus_name) } else { serde_json::Value::Null },
+            "top": view.top,
+            "scroll_y": st.scroll_y,
             "group": st.group.key.as_str(),
             "order": st.group.dir.as_str(),
             "build_us": st.group_us,

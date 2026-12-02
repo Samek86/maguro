@@ -33,8 +33,10 @@ pub(crate) enum Route {
 
 pub(crate) fn route(gesture: Gesture) -> Route {
     match gesture {
-        Gesture::RightClick | Gesture::DragStart | Gesture::Rename | Gesture::Activate | Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste | Gesture::SelectAll | Gesture::TypeToFind => Route::Fallback,
-        Gesture::Scroll | Gesture::Header | Gesture::Wheel => Route::Handle,
+        // Activate is handled here: double-click and Enter call the same
+        // navigate and file-open paths as the Explorer list.
+        Gesture::RightClick | Gesture::DragStart | Gesture::Rename | Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste | Gesture::SelectAll | Gesture::TypeToFind => Route::Fallback,
+        Gesture::Scroll | Gesture::Header | Gesture::Wheel | Gesture::Activate => Route::Handle,
     }
 }
 
@@ -63,7 +65,6 @@ mod tests {
             Gesture::RightClick,
             Gesture::DragStart,
             Gesture::Rename,
-            Gesture::Activate,
             Gesture::Delete,
             Gesture::Copy,
             Gesture::Cut,
@@ -77,6 +78,7 @@ mod tests {
         assert_eq!(route(Gesture::Scroll), Route::Handle);
         assert_eq!(route(Gesture::Header), Route::Handle);
         assert_eq!(route(Gesture::Wheel), Route::Handle);
+        assert_eq!(route(Gesture::Activate), Route::Handle);
     }
 
     #[test]

@@ -825,6 +825,7 @@ mod tests {
             include_str!("icons.rs"),
             include_str!("thumbs.rs"),
             include_str!("group.rs"),
+            include_str!("open.rs"),
         );
         assert!(!src.contains("SetTimer"), "the native list must not arm a timer to repaint");
     }
