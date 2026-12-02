@@ -486,6 +486,8 @@ pub(crate) struct ListingRequest {
     pub slot: Arc<EnumSlot>,
     pub timing: StreamTiming,
     pub limits: ReadLimits,
+    /// Navigation clock. `0` when timing is off.
+    pub t0: u64,
     #[cfg(test)]
     pub on_item: Option<Arc<dyn Fn(usize) + Send + Sync>>,
 }
@@ -497,6 +499,8 @@ pub(crate) fn request_listing(req: ListingRequest) -> std::thread::JoinHandle<()
 }
 
 fn worker(req: ListingRequest) {
+    super::timing::set_clock(req.t0);
+    super::timing::mark_worker("worker_running");
     let worker_id = std::thread::current().id();
     let slot = Arc::clone(&req.slot);
     let hwnd = req.hwnd;
@@ -524,24 +528,35 @@ fn worker(req: ListingRequest) {
             msg,
             EnumNote { generation, phase: Phase::Failed, listing: None, error: Some(error), worker: worker_id },
         ),
-        Ok(listing) => deliver(
-            &slot,
-            hwnd,
-            msg,
-            EnumNote {
-                generation,
-                phase: Phase::Complete,
-                listing: Some(Arc::new(listing)),
-                error: None,
-                worker: worker_id,
-            },
-        ),
+        Ok(listing) => {
+            super::timing::mark_worker_extra("listing_complete", &format!("items={}", listing.len()));
+            deliver(
+                &slot,
+                hwnd,
+                msg,
+                EnumNote {
+                    generation,
+                    phase: Phase::Complete,
+                    listing: Some(Arc::new(listing)),
+                    error: None,
+                    worker: worker_id,
+                },
+            );
+        }
     }
+    super::timing::set_clock(0);
 }
 
 fn deliver(slot: &EnumSlot, hwnd: isize, msg: u32, note: EnumNote) {
     let generation = note.generation;
     let phase = note.phase;
+    let items = note.listing.as_ref().map(|listing| listing.len()).unwrap_or(0);
+    let kind = match phase {
+        Phase::Partial => "partial",
+        Phase::Complete => "complete",
+        Phase::Failed => "failed",
+    };
+    super::timing::mark_worker_extra("post_enum", &format!("{kind} items={items}"));
     slot.push(note);
     post(hwnd, msg, generation, phase);
 }
@@ -583,6 +598,7 @@ fn read_folder(
     }
     let pattern = build_pattern(dir)?;
     let opened = open_directory(&pattern)?;
+    super::timing::mark_worker("find_first");
     let (guard, mut data) = match opened {
         Opened::Empty => {
             if stale(token, generation) {
@@ -889,6 +905,7 @@ mod tests {
             slot,
             timing: StreamTiming::standard(),
             limits: ReadLimits::standard(),
+            t0: 0,
             on_item: None,
         }
     }
@@ -1236,6 +1253,7 @@ mod tests {
             slot: Arc::clone(&slot),
             timing: StreamTiming::standard(),
             limits: ReadLimits::standard(),
+            t0: 0,
             on_item: None,
         };
         let notes = run(req, &slot);
@@ -1264,6 +1282,7 @@ mod tests {
             slot: Arc::clone(&slot),
             timing: StreamTiming { first_items: usize::MAX, first_delay: Duration::from_secs(3600), cadence: Duration::from_secs(3600) },
             limits: ReadLimits { check_every: 512, hard_cap: HARD_CAP },
+            t0: 0,
             on_item: Some(Arc::new(move |n| {
                 seen_hook.store(n, Ordering::Relaxed);
                 if n == 1 {

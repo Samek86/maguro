@@ -1,0 +1,1938 @@
+//! One `MaguroNativeList` child per pane. Created the first time that pane
+//! shows an ordinary folder with the native list switched on.
+//!
+//! The UI thread never calls `FindFirstFile` or builds sort keys. A posted
+//! message only means "drain the slot". A stale generation is ignored.
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::Win32::UI::Controls::SetScrollInfo;
+
+use crate::imports::*;
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
+use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, ListingRequest, Phase, ReadLimits, StreamTiming};
+use crate::pane::native::format::{format_filetime, format_size};
+use crate::pane::native::kind::{self, list_kind, ListKind};
+use crate::pane::native::layout::{
+    self, anchor_row, clamp_hscroll, clamp_top, content_width, hit_test, hover_rows, invalidate_rects, list_colors, metrics, move_cursor, next_sort, page_rows, row_invalidate_rect, row_look, row_style,
+    rows_touching, update_covers_most, visible_band, wheel_rows, Cursor, Hit, Move, PxRect,
+};
+use crate::pane::native::model::{request_model, Column, ListModel, ModelRequest, ModelSlot, SortSpec};
+use crate::pane::native::paint::{Frame, Renderer, RowPaint};
+use crate::pane::native::route::{self, shown_rows, Gesture, Route};
+use crate::pane::native::timing;
+
+const WM_NATIVE_ENUM: u32 = WM_APP + 140;
+const WM_NATIVE_MODEL: u32 = WM_APP + 141;
+const CLASS: &str = "MaguroNativeList";
+
+struct Inflight {
+    ptr: usize,
+    sort: SortSpec,
+    filter: String,
+}
+
+struct ColDrag {
+    index: usize,
+    origin_x: i32,
+    origin_w: i32,
+}
+
+struct RowPress {
+    x: i32,
+    y: i32,
+}
+
+struct State {
+    pane: usize,
+    path: String,
+    generation: Generation,
+    enum_slot: Arc<EnumSlot>,
+    model_slot: Arc<ModelSlot>,
+    sort: SortSpec,
+    filter: String,
+    show_hidden: bool,
+    model: Option<ListModel>,
+    rows: Vec<u32>,
+    anchor: Option<u32>,
+    focus: usize,
+    hover: Option<usize>,
+    top: usize,
+    scroll_x: i32,
+    widths: [i32; 4],
+    drag: Option<ColDrag>,
+    press: Option<RowPress>,
+    wheel: i32,
+    failed: bool,
+    complete: bool,
+    /// A complete snapshot has arrived. `complete` waits until that snapshot is applied.
+    listing_done: bool,
+    /// A model or a failure has been applied for this navigation. The first sort
+    /// may skip type names. The next one fills them. This is not a timing-file flag.
+    saw_first: bool,
+    timed_complete: bool,
+    timed_draw: bool,
+    painted_rows: bool,
+    t0: u64,
+    inflight: Option<Inflight>,
+    pending: bool,
+    /// Newest directory snapshot waiting for a sort. The model keeps the previous one.
+    queued: Option<std::sync::Arc<crate::pane::native::enumerate::Listing>>,
+    renderer: Option<Renderer>,
+    dpi: i32,
+    /// Why the next paint was asked for. Empty means the system uncovered the window.
+    paint_why: &'static str,
+    /// Scroll, resize, theme, data, or a large region. The next paint draws every visible row.
+    paint_all: bool,
+}
+
+impl State {
+    fn new(pane: usize, dpi: i32) -> Self {
+        Self {
+            pane,
+            path: String::new(),
+            generation: Generation::new(),
+            enum_slot: Arc::new(EnumSlot::new()),
+            model_slot: Arc::new(ModelSlot::new()),
+            sort: SortSpec::default(),
+            filter: String::new(),
+            show_hidden: false,
+            model: None,
+            rows: Vec::new(),
+            anchor: None,
+            focus: 0,
+            hover: None,
+            top: 0,
+            scroll_x: 0,
+            widths: layout::default_widths(dpi),
+            drag: None,
+            press: None,
+            wheel: 0,
+            failed: false,
+            complete: false,
+            listing_done: false,
+            saw_first: false,
+            timed_complete: false,
+            timed_draw: false,
+            painted_rows: false,
+            t0: 0,
+            inflight: None,
+            pending: false,
+            queued: None,
+            renderer: None,
+            dpi,
+            paint_why: "full",
+            paint_all: true,
+        }
+    }
+}
+
+fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(f(unsafe { &mut *ptr }))
+    }
+}
+
+fn travels() -> &'static Mutex<Vec<Travel>> {
+    static LOG: OnceLock<Mutex<Vec<Travel>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let mut rows = Vec::with_capacity(crate::MAXP);
+        for _ in 0..crate::MAXP {
+            rows.push(Travel::default());
+        }
+        Mutex::new(rows)
+    })
+}
+
+#[derive(Default)]
+struct Travel {
+    back: Vec<String>,
+    cur: String,
+    fwd: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    New,
+    Back,
+    Forward,
+}
+
+thread_local! {
+    static HOW: Cell<u8> = const { Cell::new(0) };
+    static FORCE_SHELL: Cell<bool> = const { Cell::new(false) };
+}
+
+fn set_how(how: How) {
+    HOW.with(|cell| cell.set(how as u8));
+}
+
+fn take_how() -> How {
+    match HOW.with(|cell| cell.replace(0)) {
+        1 => How::Back,
+        2 => How::Forward,
+        _ => How::New,
+    }
+}
+
+fn clear_how() {
+    HOW.with(|cell| cell.set(0));
+}
+
+pub(crate) fn wants_native(path: &str) -> bool {
+    if FORCE_SHELL.with(|cell| cell.get()) {
+        return false;
+    }
+    list_kind(crate::settings::native_list(), path) == ListKind::Native
+}
+
+pub(crate) fn showing(pane: usize) -> bool {
+    crate::app(|a| a.panes.get(pane).and_then(|p| p.as_ref()).is_some_and(|p| p.list.is_native()))
+}
+
+pub(crate) fn row_count(pane: usize) -> i32 {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| st.rows.len() as i32).unwrap_or(0)
+}
+
+fn native_hwnd(pane: usize) -> HWND {
+    crate::app(|a| a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.native_hwnd).unwrap_or_default())
+}
+
+pub(crate) fn captures(hwnd: HWND) -> bool {
+    class_is_list(hwnd)
+}
+
+fn class_is_list(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    n > 0 && String::from_utf16_lossy(&buf[..n]) == CLASS
+}
+
+/// Back through the shared travel log. `false` leaves the Explorer log in charge.
+pub(crate) unsafe fn go_back(pane: usize) -> bool {
+    travel(pane, true)
+}
+
+pub(crate) unsafe fn go_forward(pane: usize) -> bool {
+    travel(pane, false)
+}
+
+fn travel(pane: usize, back: bool) -> bool {
+    if !crate::settings::native_list() || pane >= crate::MAXP {
+        return false;
+    }
+    let path = {
+        let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
+        let row = &mut logs[pane];
+        if back { row.back.pop() } else { row.fwd.pop() }
+    };
+    let Some(path) = path else { return false };
+    set_how(if back { How::Back } else { How::Forward });
+    let ok = unsafe { crate::navigate(pane, &path) };
+    clear_how();
+    if !ok {
+        let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
+        if back { logs[pane].back.push(path); } else { logs[pane].fwd.push(path); }
+    }
+    ok
+}
+
+pub(crate) unsafe fn go_parent(pane: usize) -> bool {
+    if !showing(pane) {
+        return false;
+    }
+    let cur = crate::app(|a| a.s.paths.get(pane).cloned().unwrap_or_default());
+    let Some(up) = kind::parent_path(&cur) else { return false };
+    crate::navigate(pane, &up)
+}
+
+pub(crate) fn note_shell_arrival(pane: usize, path: &str) {
+    if crate::settings::native_list() {
+        note_arrival(pane, path);
+    } else {
+        let _ = take_how();
+    }
+}
+
+fn note_arrival(pane: usize, path: &str) {
+    if pane >= crate::MAXP {
+        let _ = take_how();
+        return;
+    }
+    let how = take_how();
+    let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
+    let row = &mut logs[pane];
+    if row.cur.eq_ignore_ascii_case(path) {
+        return;
+    }
+    match how {
+        How::Back => {
+            if !row.cur.is_empty() {
+                row.fwd.push(std::mem::take(&mut row.cur));
+            }
+            row.cur = path.to_string();
+        }
+        How::Forward => {
+            if !row.cur.is_empty() {
+                row.back.push(std::mem::take(&mut row.cur));
+            }
+            row.cur = path.to_string();
+        }
+        How::New => {
+            if !row.cur.is_empty() {
+                row.back.push(std::mem::take(&mut row.cur));
+            }
+            row.fwd.clear();
+            row.cur = path.to_string();
+        }
+    }
+}
+
+pub(crate) unsafe fn open_folder(pane: usize, path: &str) -> windows::core::Result<()> {
+    if timing::origin() == 0 {
+        timing::begin(path);
+    }
+    note_arrival(pane, path);
+    timing::mark("arrival_done");
+    let parent = crate::app(|a| a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.hwnd).unwrap_or_default());
+    if parent.0.is_null() {
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+    }
+    let hwnd = ensure_window(parent, pane);
+    if hwnd.0.is_null() {
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+    }
+    timing::mark("window_ready");
+    publish_folder(pane, path, hwnd);
+    timing::mark("publish_done");
+    // The worker starts before focus and before the shell browser is touched.
+    // A cold SetFocus was about 50 ms, and the browser query is not on this path.
+    defer_shell(true);
+    let _release_shell = ShellDefer;
+    crate::layout_pane(parent);
+    timing::mark("layout_done");
+    start_listing(hwnd, path);
+    ensure_renderer(hwnd);
+    pump_first_paint(hwnd);
+    defer_shell(false);
+    if client_box(hwnd).is_some() {
+        crate::layout_pane(parent);
+        let _ = SetFocus(Some(hwnd));
+        timing::mark("focus_done");
+    }
+    unsafe { crate::marks_overlay::on_leaving(pane) };
+    unsafe { crate::dark_sel::on_leaving(pane) };
+    timing::mark("nav_return");
+    Ok(())
+}
+
+thread_local! {
+    static DEFER_SHELL: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn defer_shell(on: bool) {
+    DEFER_SHELL.with(|cell| cell.set(on));
+}
+
+pub(crate) fn shell_deferred() -> bool {
+    DEFER_SHELL.with(|cell| cell.get())
+}
+
+/// Create the drawn-list child and mark the pane native before the pane is sized.
+/// The listing itself starts in [`open_folder`], once the rectangle exists.
+pub(crate) unsafe fn prime_native(pane: usize) {
+    let parent = crate::app(|a| a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.hwnd).unwrap_or_default());
+    if parent.0.is_null() {
+        return;
+    }
+    let hwnd = ensure_window(parent, pane);
+    if hwnd.0.is_null() {
+        return;
+    }
+    crate::app(|a| {
+        if let Some(p) = a.panes.get_mut(pane).and_then(|p| p.as_mut()) {
+            p.native_hwnd = hwnd;
+            p.list.set_native(true);
+        }
+    });
+}
+
+struct ShellDefer;
+
+impl Drop for ShellDefer {
+    fn drop(&mut self) {
+        defer_shell(false);
+    }
+}
+
+/// The pane is often given its real size after `open_folder` returns. Paint then,
+/// so the first sized layout does not wait for the rest of startup.
+pub(crate) fn paint_if_pending(hwnd: HWND) {
+    let ready = with_state(hwnd, |st| st.saw_first && !st.painted_rows).unwrap_or(false);
+    if ready {
+        unsafe { let _ = UpdateWindow(hwnd); }
+    }
+}
+
+unsafe fn ensure_window(parent: HWND, pane: usize) -> HWND {
+    let existing = native_hwnd(pane);
+    if !existing.0.is_null() && IsWindow(Some(existing)).as_bool() {
+        return existing;
+    }
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        windows::core::w!("MaguroNativeList"),
+        windows::core::w!(""),
+        WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VSCROLL | WS_HSCROLL,
+        0,
+        0,
+        0,
+        0,
+        Some(parent),
+        None,
+        None,
+        Some(pane as *const usize as _),
+    )
+    .unwrap_or_default();
+    if !hwnd.0.is_null() {
+        crate::theme_hwnd(hwnd, crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed));
+        crate::app(|a| {
+            if let Some(p) = a.panes.get_mut(pane).and_then(|p| p.as_mut()) {
+                p.native_hwnd = hwnd;
+            }
+        });
+    }
+    hwnd
+}
+
+fn publish_folder(pane: usize, path: &str, list: HWND) {
+    let disp = crate::archive::display_path(path);
+    let mut forked = false;
+    let (host, ticket) = crate::app(|a| {
+        if pane >= a.s.paths.len() {
+            return (HWND::default(), None);
+        }
+        let old = std::mem::replace(&mut a.s.paths[pane], path.to_string());
+        let old_hist = crate::archive::history_path(&old);
+        let new_hist = crate::archive::history_path(path);
+        if !new_hist.is_empty() && !old_hist.eq_ignore_ascii_case(&new_hist) {
+            if old_hist.is_empty() {
+                a.s.recent.retain(|item| !item.eq_ignore_ascii_case(&new_hist));
+                a.s.recent.insert(0, new_hist);
+                a.s.recent.truncate(crate::RECENT);
+            } else {
+                crate::visit(&mut a.s.recent, &old_hist, &new_hist);
+            }
+        }
+        if !crate::pane::recent::same_dir(&old, path) {
+            forked = a.s.fork_locked_nav(pane, &old, path);
+        }
+        let host = a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.hwnd).unwrap_or_default();
+        let mut ticket = None;
+        if let Some(p) = a.panes.get_mut(pane).and_then(|p| p.as_mut()) {
+            p.disp = disp.clone();
+            p.native_hwnd = list;
+            p.list.set_native(true);
+            // Explorer navigation asked for this icon in `on_nav_impl`. A native folder
+            // never browses, so the address pill stayed empty unless we ask here.
+            // The same folder keeps an icon that already arrived.
+            if !(crate::pane::recent::same_dir(&old, path) && p.icon >= 0) {
+                p.icon = -1;
+                p.ticket = crate::next_ticket(&crate::ICON_TICKET);
+                ticket = Some(p.ticket);
+            }
+            p.nav_busy = false;
+        }
+        (host, ticket)
+    });
+    if host.0.is_null() {
+        return;
+    }
+    if let Some(ticket) = ticket {
+        unsafe { crate::request_icon_path(host, ticket, path) };
+    }
+    unsafe {
+        if let Ok(edit) = GetDlgItem(Some(host), crate::ID_EDIT) {
+            let _ = SetWindowTextW(edit, &HSTRING::from(&disp));
+        }
+        crate::sync_addr(host);
+        if let Ok(fav) = GetDlgItem(Some(host), crate::ID_FAV) {
+            let _ = InvalidateRect(Some(fav), None, false);
+        }
+    }
+    if forked || crate::app(|a| a.s.pane_strip_on(pane)) {
+        unsafe { crate::repaint_pane_tabs(pane) };
+    }
+    crate::tabs_invalidate();
+    unsafe { crate::note_save() };
+    let place = crate::classify_ui(path);
+    crate::pane_here(pane, path, place);
+    unsafe { crate::find_retarget(pane) };
+}
+
+fn start_listing(hwnd: HWND, path: &str) {
+    timing::mark("listing_start");
+    let mut job = None;
+    with_state(hwnd, |st| {
+        let same = st.path.eq_ignore_ascii_case(path);
+        if !same {
+            st.anchor = None;
+            st.top = 0;
+            st.focus = 0;
+            st.scroll_x = 0;
+            st.hover = None;
+            st.rows.clear();
+            st.model = None;
+        }
+        st.path = path.to_string();
+        st.failed = false;
+        st.complete = false;
+        st.listing_done = false;
+        st.saw_first = false;
+        st.timed_complete = false;
+        st.timed_draw = false;
+        st.painted_rows = false;
+        st.show_hidden = unsafe { crate::hidden() };
+        st.filter = crate::filter_of(st.pane);
+        st.inflight = None;
+        st.pending = false;
+        let generation = st.generation.bump();
+        st.t0 = timing::origin();
+        job = Some(ListingRequest {
+            dir: PathBuf::from(path),
+            generation,
+            token: st.generation.token(),
+            hwnd: hwnd.0 as isize,
+            msg: WM_NATIVE_ENUM,
+            slot: Arc::clone(&st.enum_slot),
+            timing: StreamTiming::standard(),
+            limits: ReadLimits::standard(),
+            t0: st.t0,
+            #[cfg(test)]
+            on_item: None,
+        });
+    });
+    if let Some(job) = job {
+        let _ = crate::pane::native::enumerate::request_listing(job);
+        timing::mark("worker_spawned");
+    }
+    invalidate_full(hwnd, "data");
+}
+
+fn ensure_renderer(hwnd: HWND) {
+    let Some(rc) = client_box(hwnd) else { return };
+    with_state(hwnd, |st| {
+        if st.renderer.is_some() {
+            return;
+        }
+        let colors = list_colors(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed));
+        timing::mark("render_target_begin");
+        st.renderer = Renderer::new(hwnd, st.dpi, &colors, rc.right as u32, rc.bottom as u32).ok();
+        timing::mark("render_target_end");
+    });
+}
+
+/// Dispatch only this list's enum, model, and paint messages until the first
+/// sorted batch is applied, or until 200 ms. Other window messages stay queued.
+unsafe fn pump_first_paint(hwnd: HWND) {
+    let start = timing::now();
+    loop {
+        if with_state(hwnd, |st| st.saw_first).unwrap_or(true) {
+            // UpdateWindow skips a window that was shown with SWP_NOREDRAW.
+            // Invalidate and paint here, while this navigate is still on the clock.
+            let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                windows::Win32::Graphics::Gdi::RDW_INVALIDATE | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
+            );
+            timing::mark("first_pump_done");
+            return;
+        }
+        if timing::elapsed_us(start, timing::now()) >= 200_000 {
+            timing::mark("first_pump_timeout");
+            return;
+        }
+        let mut msg = MSG::default();
+        let got = PeekMessageW(&mut msg, Some(hwnd), WM_NATIVE_ENUM, WM_NATIVE_MODEL, PM_REMOVE).as_bool()
+            || PeekMessageW(&mut msg, Some(hwnd), WM_PAINT, WM_PAINT, PM_REMOVE).as_bool();
+        if got {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            continue;
+        }
+        let _ = MsgWaitForMultipleObjects(None, false, 10, QS_POSTMESSAGE | QS_PAINT);
+    }
+}
+
+pub(crate) fn set_filter(pane: usize, spec: &str) {
+    let hwnd = native_hwnd(pane);
+    if hwnd.0.is_null() || !showing(pane) {
+        return;
+    }
+    let mut kick = false;
+    with_state(hwnd, |st| {
+        if st.filter != spec {
+            st.filter = spec.to_string();
+            kick = true;
+        }
+    });
+    if kick {
+        kick_model(hwnd);
+        invalidate_full(hwnd, "data");
+    }
+}
+
+pub(crate) unsafe fn reload(pane: usize) {
+    if !showing(pane) {
+        return;
+    }
+    let (hwnd, path) = crate::app(|a| {
+        let p = a.panes.get(pane).and_then(|p| p.as_ref());
+        (p.map(|p| p.native_hwnd).unwrap_or_default(), a.s.paths.get(pane).cloned().unwrap_or_default())
+    });
+    if hwnd.0.is_null() || path.is_empty() {
+        return;
+    }
+    timing::begin(&path);
+    start_listing(hwnd, &path);
+    ensure_renderer(hwnd);
+    pump_first_paint(hwnd);
+}
+
+pub(crate) unsafe fn on_hidden_changed() {
+    let show = crate::hidden();
+    let hwnds = crate::app(|a| a.panes.iter().flatten().filter(|p| p.list.is_native()).map(|p| p.native_hwnd).collect::<Vec<_>>());
+    for hwnd in hwnds {
+        with_state(hwnd, |st| {
+            st.show_hidden = show;
+            rebuild_rows(st);
+        });
+        sync_bars(hwnd);
+        invalidate_full(hwnd, "data");
+    }
+}
+
+pub(crate) unsafe fn restyle_all() {
+    let dark = crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed);
+    let hwnds = crate::app(|a| a.panes.iter().flatten().map(|p| p.native_hwnd).filter(|h| !h.0.is_null()).collect::<Vec<_>>());
+    for hwnd in hwnds {
+        crate::theme_hwnd(hwnd, dark);
+        with_state(hwnd, |st| st.renderer = None);
+        invalidate_full(hwnd, "theme");
+    }
+}
+
+pub(crate) unsafe fn on_key(msg: &crate::imports::MSG) -> bool {
+    if !captures(msg.hwnd) {
+        return false;
+    }
+    let vk = msg.wParam.0 as u16;
+    let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
+    let ctrl = down(VK_CONTROL.0);
+    let alt = down(VK_MENU.0);
+    let shift = down(VK_SHIFT.0);
+    let repeat = msg.lParam.0 & (1 << 30) != 0;
+    dispatch_key(msg.hwnd, vk, ctrl, alt, shift, repeat)
+}
+
+fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat: bool) -> bool {
+    let _ = shift;
+    let key = VIRTUAL_KEY(vk);
+    if !ctrl && !alt {
+        let mv = match key {
+            VK_UP => Some(Move::Up),
+            VK_DOWN => Some(Move::Down),
+            VK_PRIOR => Some(Move::PageUp),
+            VK_NEXT => Some(Move::PageDown),
+            VK_HOME => Some(Move::Home),
+            VK_END => Some(Move::End),
+            _ => None,
+        };
+        if let Some(mv) = mv {
+            if route::route(Gesture::Scroll) == Route::Handle {
+                move_key(hwnd, mv);
+            }
+            return true;
+        }
+        if key == VK_LEFT || key == VK_RIGHT {
+            hscroll_key(hwnd, if key == VK_LEFT { -48 } else { 48 });
+            return true;
+        }
+        if key == VK_F2 {
+            return fallback_key(hwnd, Gesture::Rename, repeat);
+        }
+        if key == VK_RETURN {
+            return fallback_key(hwnd, Gesture::Activate, repeat);
+        }
+        if key == VK_DELETE {
+            return fallback_key(hwnd, Gesture::Delete, repeat);
+        }
+        if types_char(key) {
+            return fallback_key(hwnd, Gesture::TypeToFind, repeat);
+        }
+    }
+    if ctrl && !alt {
+        let gesture = match key {
+            VK_C => Some(Gesture::Copy),
+            VK_X => Some(Gesture::Cut),
+            VK_V => Some(Gesture::Paste),
+            VK_A => Some(Gesture::SelectAll),
+            _ => None,
+        };
+        if let Some(gesture) = gesture {
+            return fallback_key(hwnd, gesture, repeat);
+        }
+    }
+    false
+}
+
+fn types_char(key: VIRTUAL_KEY) -> bool {
+    matches!(key, VK_SPACE)
+        || (VK_0.0..=VK_9.0).contains(&key.0)
+        || (VK_A.0..=VK_Z.0).contains(&key.0)
+        || (VK_OEM_1.0..=VK_OEM_3.0).contains(&key.0)
+        || (VK_OEM_4.0..=VK_OEM_8.0).contains(&key.0)
+        || key == VK_OEM_102
+}
+
+fn fallback_key(hwnd: HWND, gesture: Gesture, repeat: bool) -> bool {
+    if route::route(gesture) != Route::Fallback {
+        return false;
+    }
+    if !repeat {
+        let pane = with_state(hwnd, |st| st.pane);
+        if let Some(pane) = pane {
+            unsafe { fallback(pane) };
+        }
+    }
+    true
+}
+
+fn move_key(hwnd: HWND, mv: Move) {
+    let mut scrolled = false;
+    let mut rows = Vec::new();
+    with_state(hwnd, |st| {
+        let old_focus = st.focus;
+        let old_top = st.top;
+        let page = body_page(hwnd, st.dpi);
+        let next = move_cursor(Cursor { focus: st.focus, top: st.top }, st.rows.len(), page, mv);
+        st.focus = next.focus;
+        st.top = next.top;
+        st.anchor = st.rows.get(st.top).copied();
+        if st.top != old_top {
+            scrolled = true;
+        } else if st.focus != old_focus {
+            rows.push(Some(old_focus));
+            rows.push(Some(st.focus));
+        }
+    });
+    sync_bars(hwnd);
+    if scrolled {
+        invalidate_full(hwnd, "scroll");
+    } else if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "focus");
+    }
+    let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+fn hscroll_key(hwnd: HWND, delta: i32) {
+    with_state(hwnd, |st| {
+        let mut rc = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+        st.scroll_x = clamp_hscroll(st.scroll_x + delta, content_width(&st.widths), rc.right);
+    });
+    sync_bars(hwnd);
+    invalidate_full(hwnd, "scroll");
+    let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+static PENDING_TOP: Mutex<Option<(usize, String)>> = Mutex::new(None);
+
+pub(crate) fn take_pending_top(pane: usize) -> Option<String> {
+    let mut guard = PENDING_TOP.lock().unwrap_or_else(|err| err.into_inner());
+    match guard.as_ref() {
+        Some((slot, _)) if *slot == pane => guard.take().map(|(_, name)| name),
+        _ => None,
+    }
+}
+
+pub(crate) unsafe fn fallback(pane: usize) {
+    let name = top_name(pane);
+    if let Some(name) = name {
+        *PENDING_TOP.lock().unwrap_or_else(|err| err.into_inner()) = Some((pane, name));
+    }
+    let path = crate::app(|a| a.s.paths.get(pane).cloned().unwrap_or_default());
+    let host = crate::app(|a| {
+        if let Some(p) = a.panes.get_mut(pane).and_then(|p| p.as_mut()) {
+            p.list.set_native(false);
+            p.hwnd
+        } else {
+            HWND::default()
+        }
+    });
+    with_state(native_hwnd(pane), |st| {
+        st.generation.bump();
+        st.inflight = None;
+        st.queued = None;
+    });
+    let list = native_hwnd(pane);
+    if !list.0.is_null() {
+        let _ = ShowWindow(list, SW_HIDE);
+    }
+    if !host.0.is_null() {
+        crate::layout_pane(host);
+    }
+    if path.is_empty() {
+        return;
+    }
+    FORCE_SHELL.with(|cell| cell.set(true));
+    let _ = crate::try_nav(pane, &path);
+    FORCE_SHELL.with(|cell| cell.set(false));
+}
+
+fn top_name(pane: usize) -> Option<String> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| {
+        let index = *st.rows.get(st.top)? as usize;
+        st.model.as_ref()?.listing().name(index)
+    })?
+}
+
+pub(crate) unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::crash::catch_wnd(std::panic::AssertUnwindSafe(|| unsafe { list_proc_inner(hwnd, msg, wp, lp) }))
+}
+
+unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cs = &*(lp.0 as *const CREATESTRUCTW);
+            let pane = cs.lpCreateParams as usize;
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let state = Box::new(State::new(pane, dpi));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut State;
+            if !ptr.is_null() {
+                (*ptr).generation.bump();
+                drop(Box::from_raw(ptr));
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            paint(hwnd);
+            LRESULT(0)
+        }
+        WM_SIZE | WM_DPICHANGED => {
+            let dpi = if msg == WM_DPICHANGED { ((wp.0 >> 16) & 0xffff) as i32 } else { GetDpiForWindow(hwnd) as i32 }.max(96);
+            with_state(hwnd, |st| {
+                if dpi != st.dpi {
+                    st.widths = scale_widths(&st.widths, st.dpi, dpi);
+                    st.dpi = dpi;
+                    st.renderer = None;
+                }
+            });
+            sync_bars(hwnd);
+            invalidate_full(hwnd, if msg == WM_DPICHANGED { "dpi" } else { "size" });
+            LRESULT(0)
+        }
+        WM_NATIVE_ENUM => {
+            on_enum(hwnd);
+            LRESULT(0)
+        }
+        WM_NATIVE_MODEL => {
+            on_model(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            on_move(hwnd, xy(lp), (wp.0 as u32) & MK_LBUTTON.0 != 0);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let old = with_state(hwnd, |st| st.hover.take()).flatten();
+            if let Some(row) = old {
+                invalidate_rows(hwnd, &[Some(row)], "hover");
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let _ = SetFocus(Some(hwnd));
+            on_down(hwnd, xy(lp));
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            with_state(hwnd, |st| {
+                st.drag = None;
+                st.press = None;
+            });
+            let _ = ReleaseCapture();
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            on_double(hwnd, xy(lp));
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            if route::route(Gesture::RightClick) == Route::Fallback {
+                let pane = with_state(hwnd, |st| st.pane);
+                if let Some(pane) = pane {
+                    fallback(pane);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            on_wheel(hwnd, ((wp.0 >> 16) & 0xffff) as u16 as i16 as i32);
+            LRESULT(0)
+        }
+        WM_VSCROLL => {
+            on_vscroll(hwnd, (wp.0 & 0xffff) as u32);
+            LRESULT(0)
+        }
+        WM_HSCROLL => {
+            on_hscroll(hwnd, (wp.0 & 0xffff) as u32);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wp.0 as u16;
+            let down = |key: u16| GetKeyState(key as i32) < 0;
+            let repeat = lp.0 & (1 << 30) != 0;
+            if !dispatch_key(hwnd, vk, down(VK_CONTROL.0), down(VK_MENU.0), down(VK_SHIFT.0), repeat) {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            LRESULT(0)
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            let row = with_state(hwnd, |st| if st.rows.is_empty() { None } else { Some(st.focus) }).flatten();
+            if let Some(row) = row {
+                invalidate_rows(hwnd, &[Some(row)], "focus");
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
+            if cursor_on_divider(hwnd) {
+                if let Ok(cursor) = LoadCursorW(None, IDC_SIZEWE) {
+                    SetCursor(Some(cursor));
+                    return LRESULT(1);
+                }
+            }
+            if let Ok(cursor) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(Some(cursor));
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_CAPTURECHANGED => {
+            with_state(hwnd, |st| st.drag = None);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn xy(lp: LPARAM) -> (i32, i32) {
+    (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32)
+}
+
+fn scale_widths(widths: &[i32; 4], from: i32, to: i32) -> [i32; 4] {
+    let from = from.max(1);
+    widths.map(|width| (width * to / from).max(1))
+}
+
+/// Which snapshot to sort for the screen that is up, and which to sort after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchPlan {
+    now: Option<usize>,
+    follow: Option<usize>,
+}
+
+/// Before the first paint, sort the earliest partial and keep a later snapshot
+/// for the pass after that. Once a screen is up, the newest snapshot wins.
+fn batch_plan(saw_first: bool, phases: &[Phase]) -> BatchPlan {
+    let mut first_partial = None;
+    let mut last = None;
+    for (i, phase) in phases.iter().enumerate() {
+        match phase {
+            Phase::Partial => {
+                if first_partial.is_none() {
+                    first_partial = Some(i);
+                }
+                last = Some(i);
+            }
+            Phase::Complete => last = Some(i),
+            Phase::Failed => {}
+        }
+    }
+    if !saw_first {
+        if let Some(partial) = first_partial {
+            if last != Some(partial) {
+                return BatchPlan { now: Some(partial), follow: last };
+            }
+        }
+    }
+    BatchPlan { now: last, follow: None }
+}
+
+fn on_enum(hwnd: HWND) {
+    timing::mark("ui_enum");
+    let notes = with_state(hwnd, |st| st.enum_slot.drain()).unwrap_or_default();
+    let mut kick = false;
+    let mut follow = None;
+    let mut up: Option<(usize, String)> = None;
+    with_state(hwnd, |st| {
+        let mut matched = Vec::new();
+        for note in notes {
+            if note.generation != st.generation.current() {
+                continue;
+            }
+            match note.phase {
+                Phase::Partial | Phase::Complete => {
+                    if note.phase == Phase::Complete {
+                        st.listing_done = true;
+                    }
+                    if note.listing.is_some() {
+                        st.failed = false;
+                        matched.push(note);
+                    }
+                }
+                Phase::Failed => {
+                    st.failed = true;
+                    st.complete = true;
+                    st.listing_done = true;
+                    st.rows.clear();
+                    st.model = None;
+                    if note_not_found(note.error) {
+                        if let Some(parent) = kind::parent_path(&st.path) {
+                            up = Some((st.pane, parent));
+                        }
+                    }
+                    note_timing(st);
+                }
+            }
+        }
+        let phases: Vec<Phase> = matched.iter().map(|note| note.phase).collect();
+        let plan = batch_plan(st.saw_first, &phases);
+        if let Some(listing) = plan.now.and_then(|index| matched[index].listing.clone()) {
+            st.queued = Some(listing);
+            kick = true;
+        }
+        follow = plan.follow.and_then(|index| matched[index].listing.clone());
+    });
+    if kick {
+        kick_model(hwnd);
+    }
+    if let Some(follow) = follow {
+        with_state(hwnd, |st| {
+            st.queued = Some(follow);
+            st.pending = true;
+        });
+    }
+    sync_bars(hwnd);
+    invalidate_full(hwnd, "data");
+    if let Some((pane, parent)) = up {
+        unsafe { let _ = crate::navigate(pane, &parent); }
+    }
+}
+
+fn note_not_found(error: Option<EnumError>) -> bool {
+    matches!(error, Some(EnumError::Win32(code)) if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0)
+}
+
+fn on_model(hwnd: HWND) {
+    timing::mark("ui_model");
+    let notes = with_state(hwnd, |st| st.model_slot.drain()).unwrap_or_default();
+    with_state(hwnd, |st| {
+        let mut skipped = Vec::new();
+        for note in notes {
+            if note.generation != st.generation.current() {
+                continue;
+            }
+            let ptr = std::sync::Arc::as_ptr(note.model.listing()) as usize;
+            let fresh = st.inflight.as_ref().is_some_and(|job| job.ptr == ptr && job.sort == note.model.spec() && job.filter == note.model.filter_spec());
+            if !fresh {
+                // Applying the deferred pass clears `inflight` before a type pass
+                // in the same drain is considered. Keep that pass for the pick below.
+                skipped.push(note.model);
+                continue;
+            }
+            apply_model(hwnd, st, note.model);
+            st.inflight = None;
+        }
+        if st.inflight.is_none() && st.model.as_ref().is_none_or(|model| !model.types_ready()) {
+            if let Some(model) = pick_type_pass(st, skipped) {
+                apply_model(hwnd, st, model);
+            }
+        }
+    });
+    let again = with_state(hwnd, |st| st.pending || (st.queued.is_some() && st.inflight.is_none())).unwrap_or(false);
+    if again {
+        with_state(hwnd, |st| st.pending = false);
+        kick_model(hwnd);
+    } else {
+        let fill = with_state(hwnd, |st| {
+            st.saw_first && st.model.as_ref().is_some_and(|model| !model.types_ready() && model.spec().column != Column::Type)
+        })
+        .unwrap_or(false);
+        if fill {
+            kick_model(hwnd);
+        }
+    }
+    sync_bars(hwnd);
+    invalidate_full(hwnd, "data");
+    unsafe { crate::update_status() };
+}
+
+fn apply_model(hwnd: HWND, st: &mut State, model: ListModel) {
+    let applied = std::sync::Arc::as_ptr(model.listing()) as usize;
+    if st.queued.as_ref().is_some_and(|queued| std::sync::Arc::as_ptr(queued) as usize == applied) {
+        st.queued = None;
+    } else if st.queued.is_some() {
+        st.pending = true;
+    }
+    if st.listing_done && st.queued.is_none() {
+        st.complete = true;
+    }
+    st.model = Some(model);
+    rebuild_rows(st);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let m = metrics(st.dpi);
+    let page = page_rows((rc.bottom - m.header_h).max(0), m.row_h);
+    st.top = anchor_row(&st.rows, st.anchor, page);
+    if st.rows.is_empty() {
+        st.focus = 0;
+    } else if st.focus >= st.rows.len() {
+        st.focus = st.rows.len() - 1;
+    }
+    note_timing(st);
+}
+
+fn rebuild_rows(st: &mut State) {
+    let Some(model) = st.model.as_ref() else {
+        st.rows.clear();
+        return;
+    };
+    let listing = model.listing();
+    let order = model.view();
+    let show = st.show_hidden;
+    st.rows = shown_rows(|index| listing.items().get(index as usize).map(|item| item.attrs), order, show);
+}
+
+fn note_timing(st: &mut State) {
+    // The first-paint pump and the type-name follow-up both read `saw_first`.
+    // The timing file is optional, so the flag has to move before that return.
+    let first = !st.saw_first;
+    st.saw_first = true;
+    if st.t0 == 0 || !timing::enabled() {
+        return;
+    }
+    if first {
+        timing::write_line(st.t0, "first_rows");
+    }
+    if st.complete && !st.timed_complete {
+        st.timed_complete = true;
+        timing::write_line(st.t0, "complete");
+    }
+}
+
+/// A type pass drained with the deferred pass. `inflight` matched only the first,
+/// so the labels would otherwise be thrown away and the column would stay blank.
+fn pick_type_pass(st: &State, skipped: Vec<ListModel>) -> Option<ListModel> {
+    let sort = st.sort;
+    let filter = st.filter.as_str();
+    let want = st.queued.as_ref().map(|listing| std::sync::Arc::as_ptr(listing) as usize).or_else(|| st.model.as_ref().map(|model| std::sync::Arc::as_ptr(model.listing()) as usize))?;
+    skipped.into_iter().rev().find(|model| {
+        model.types_ready() && model.spec() == sort && model.filter_spec() == filter && std::sync::Arc::as_ptr(model.listing()) as usize == want
+    })
+}
+
+fn kick_model(hwnd: HWND) {
+    let mut req = None;
+    with_state(hwnd, |st| {
+        let Some(listing) = st.queued.clone().or_else(|| st.model.as_ref().map(|model| std::sync::Arc::clone(model.listing()))) else {
+            return;
+        };
+        let ptr = std::sync::Arc::as_ptr(&listing) as usize;
+        let sort = st.sort;
+        let filter = st.filter.clone();
+        if st.inflight.as_ref().is_some_and(|job| job.ptr == ptr && job.sort == sort && job.filter == filter) {
+            return;
+        }
+        if st.inflight.is_some() {
+            st.pending = true;
+            st.queued = Some(listing);
+            return;
+        }
+        let base = st.model.as_ref().map(|model| model.keys().clone());
+        st.inflight = Some(Inflight { ptr, sort, filter: filter.clone() });
+        st.queued = Some(std::sync::Arc::clone(&listing));
+        req = Some(ModelRequest {
+            listing,
+            base_keys: base,
+            sort,
+            filter,
+            generation: st.generation.current(),
+            token: st.generation.token(),
+            hwnd: hwnd.0 as isize,
+            msg: WM_NATIVE_MODEL,
+            slot: Arc::clone(&st.model_slot),
+            t0: st.t0,
+            defer_types: !st.saw_first && st.sort.column != Column::Type,
+        });
+    });
+    if let Some(req) = req {
+        let _ = request_model(req);
+    }
+}
+
+fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
+    let mut fallback_pane = None;
+    let mut resize = false;
+    let mut rows = Vec::new();
+    with_state(hwnd, |st| {
+        if let Some(drag) = st.drag.as_ref() {
+            let m = metrics(st.dpi);
+            let width = layout::resize_width(drag.origin_w + (x - drag.origin_x), m.min_col);
+            if width != st.widths[drag.index] {
+                st.widths[drag.index] = width;
+                resize = true;
+            }
+            return;
+        }
+        if button {
+            if let Some(press) = st.press.as_ref() {
+                let dx = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
+                let dy = unsafe { GetSystemMetrics(SM_CYDRAG) }.max(4);
+                if (x - press.x).abs() >= dx || (y - press.y).abs() >= dy {
+                    fallback_pane = Some(st.pane);
+                    return;
+                }
+            }
+        }
+        let hit = hit_of(hwnd, st, x, y);
+        let hover = match hit {
+            Hit::Row(row) => Some(row),
+            _ => None,
+        };
+        if let Some(changed) = hover_rows(st.hover, hover) {
+            st.hover = hover;
+            rows.extend(changed);
+        }
+    });
+    if let Some(pane) = fallback_pane {
+        if route::route(Gesture::DragStart) == Route::Fallback {
+            unsafe { fallback(pane) };
+        }
+        return;
+    }
+    track_leave(hwnd);
+    if resize {
+        invalidate_full(hwnd, "size");
+    } else if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "hover");
+    }
+}
+
+fn on_down(hwnd: HWND, (x, y): (i32, i32)) {
+    let mut pane_active = None;
+    let mut rows = Vec::new();
+    let mut header = false;
+    let mut resize = false;
+    with_state(hwnd, |st| {
+        pane_active = Some(st.pane);
+        let hit = hit_of(hwnd, st, x, y);
+        match hit {
+            Hit::Divider(index) => {
+                st.drag = Some(ColDrag { index, origin_x: x, origin_w: st.widths[index] });
+                st.press = None;
+                resize = true;
+            }
+            Hit::Header(column) => {
+                if route::route(Gesture::Header) == Route::Handle {
+                    st.sort = next_sort(st.sort, column);
+                    st.pending = true;
+                    header = true;
+                }
+            }
+            Hit::Row(row) => {
+                // Focus moves in this message. There is no rename timer.
+                let old = st.focus;
+                st.focus = row;
+                st.press = Some(RowPress { x, y });
+                unsafe { let _ = SetCapture(hwnd); }
+                if old != row {
+                    rows.push(Some(old));
+                    rows.push(Some(row));
+                }
+            }
+            Hit::None => st.press = None,
+        }
+    });
+    if let Some(pane) = pane_active {
+        unsafe { crate::set_active(pane) };
+    }
+    let resort = with_state(hwnd, |st| st.pending && st.drag.is_none()).unwrap_or(false);
+    if resort {
+        with_state(hwnd, |st| st.pending = false);
+        kick_model(hwnd);
+    }
+    if resize {
+        invalidate_full(hwnd, "size");
+    } else if header {
+        invalidate_header(hwnd, "sort");
+    } else if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "focus");
+    }
+}
+
+fn on_double(hwnd: HWND, (x, y): (i32, i32)) {
+    let mut fit = None;
+    let mut activate = false;
+    with_state(hwnd, |st| {
+        match hit_of(hwnd, st, x, y) {
+            Hit::Divider(index) => fit = Some(index),
+            Hit::Row(_) => activate = true,
+            _ => {}
+        }
+        st.drag = None;
+    });
+    if let Some(index) = fit {
+        fit_column(hwnd, index);
+        invalidate_full(hwnd, "size");
+        return;
+    }
+    if activate {
+        let pane = with_state(hwnd, |st| st.pane);
+        if let Some(pane) = pane {
+            unsafe { fallback(pane) };
+        }
+    }
+}
+
+fn fit_column(hwnd: HWND, index: usize) {
+    with_state(hwnd, |st| {
+        let m = metrics(st.dpi);
+        let em = (crate::ui::FONT_PX * st.dpi / 96).max(1);
+        let char_w = (em * 3 / 5).max(1);
+        let headers = header_texts();
+        let header = headers[index].chars().count() as i32 * char_w;
+        let widest = widest_cell(st, index) * char_w;
+        let pad = m.pad_x * 2 + if index == 0 { m.icon + m.pad_x } else { 0 };
+        st.widths[index] = layout::fitted_width(header, &[widest], pad, m.min_col);
+    });
+    sync_bars(hwnd);
+}
+
+fn widest_cell(st: &State, index: usize) -> i32 {
+    let Some(model) = st.model.as_ref() else { return 0 };
+    let listing = model.listing();
+    let mut best = 0i32;
+    match layout::COLUMNS[index] {
+        Column::Name => {
+            for &row in &st.rows {
+                best = best.max(listing.items().get(row as usize).map(|item| item.name_len as i32).unwrap_or(0));
+            }
+        }
+        Column::Type => {
+            for &row in &st.rows {
+                best = best.max(model.type_label(row as usize).chars().count() as i32);
+            }
+        }
+        Column::DateModified => best = 18,
+        Column::Size => best = 12,
+    }
+    best
+}
+
+fn on_wheel(hwnd: HWND, delta: i32) {
+    if route::route(Gesture::Wheel) != Route::Handle {
+        return;
+    }
+    let mut lines = 3u32;
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    let lines = if lines == u32::MAX { -1 } else { lines as i32 };
+    with_state(hwnd, |st| {
+        let steps = wheel_rows(&mut st.wheel, delta, lines);
+        let page = body_page(hwnd, st.dpi);
+        let delta_rows = if lines < 0 { steps * page as i32 } else { steps };
+        scroll_rows(st, delta_rows, page);
+    });
+    sync_bars(hwnd);
+    invalidate_full(hwnd, "scroll");
+}
+
+fn bar_is(code: u32, cmd: SCROLLBAR_COMMAND) -> bool {
+    code as i32 == cmd.0
+}
+
+fn on_vscroll(hwnd: HWND, code: u32) {
+    if bar_is(code, SB_ENDSCROLL) {
+        return;
+    }
+    with_state(hwnd, |st| {
+        let page = body_page(hwnd, st.dpi);
+        let count = st.rows.len();
+        let mut info = scroll_info(st.top as i32, count as i32, page as u32);
+        if bar_is(code, SB_THUMBTRACK) || bar_is(code, SB_THUMBPOSITION) {
+            info.fMask = SIF_TRACKPOS;
+            unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut info); }
+            st.top = clamp_top(info.nTrackPos.max(0) as usize, count, page);
+        } else {
+            let delta: i32 = if bar_is(code, SB_LINEUP) {
+                -1
+            } else if bar_is(code, SB_LINEDOWN) {
+                1
+            } else if bar_is(code, SB_PAGEUP) {
+                -(page as i32)
+            } else if bar_is(code, SB_PAGEDOWN) {
+                page as i32
+            } else if bar_is(code, SB_TOP) {
+                i32::MIN / 4
+            } else if bar_is(code, SB_BOTTOM) {
+                i32::MAX / 4
+            } else {
+                0
+            };
+            scroll_rows(st, delta, page);
+        }
+        st.anchor = st.rows.get(st.top).copied();
+    });
+    sync_bars(hwnd);
+    invalidate_full(hwnd, "scroll");
+}
+
+fn on_hscroll(hwnd: HWND, code: u32) {
+    if bar_is(code, SB_ENDSCROLL) {
+        return;
+    }
+    with_state(hwnd, |st| {
+        let mut rc = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+        let view = rc.right;
+        let content = content_width(&st.widths);
+        let page = (view / 2).max(16);
+        let delta = if bar_is(code, SB_THUMBTRACK) || bar_is(code, SB_THUMBPOSITION) {
+            let mut info = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_TRACKPOS, ..Default::default() };
+            unsafe { let _ = GetScrollInfo(hwnd, SB_HORZ, &mut info); }
+            info.nTrackPos - st.scroll_x
+        } else if bar_is(code, SB_LINELEFT) {
+            -16
+        } else if bar_is(code, SB_LINERIGHT) {
+            16
+        } else if bar_is(code, SB_PAGELEFT) {
+            -page
+        } else if bar_is(code, SB_PAGERIGHT) {
+            page
+        } else if bar_is(code, SB_LEFT) {
+            -st.scroll_x
+        } else if bar_is(code, SB_RIGHT) {
+            content
+        } else {
+            0
+        };
+        st.scroll_x = clamp_hscroll(st.scroll_x + delta, content, view);
+    });
+    sync_bars(hwnd);
+    invalidate_full(hwnd, "scroll");
+}
+
+fn scroll_rows(st: &mut State, delta: i32, page: usize) {
+    let count = st.rows.len();
+    let next = if delta < 0 {
+        st.top.saturating_sub((-delta) as usize)
+    } else {
+        st.top.saturating_add(delta as usize)
+    };
+    st.top = clamp_top(next, count, page);
+    st.anchor = st.rows.get(st.top).copied();
+    if count == 0 {
+        st.focus = 0;
+        return;
+    }
+    let last = st.top + page - 1;
+    if st.focus < st.top {
+        st.focus = st.top;
+    } else if st.focus > last {
+        st.focus = last.min(count - 1);
+    }
+}
+
+fn scroll_info(pos: i32, count: i32, page: u32) -> SCROLLINFO {
+    SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_ALL,
+        nMin: 0,
+        nMax: (count - 1).max(0),
+        nPage: page.max(1),
+        nPos: pos.max(0),
+        nTrackPos: 0,
+    }
+}
+
+fn sync_bars(hwnd: HWND) {
+    with_state(hwnd, |st| {
+        let mut rc = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+        let page = body_page(hwnd, st.dpi);
+        st.top = clamp_top(st.top, st.rows.len(), page);
+        let mut info = scroll_info(st.top as i32, st.rows.len() as i32, page as u32);
+        unsafe { SetScrollInfo(hwnd, SB_VERT, &info, true) };
+        let content = content_width(&st.widths);
+        st.scroll_x = clamp_hscroll(st.scroll_x, content, rc.right);
+        info.nMax = (content - 1).max(0);
+        info.nPage = rc.right.max(1) as u32;
+        info.nPos = st.scroll_x;
+        unsafe { SetScrollInfo(hwnd, SB_HORZ, &info, true) };
+    });
+}
+
+fn body_page(hwnd: HWND, dpi: i32) -> usize {
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let m = metrics(dpi);
+    page_rows((rc.bottom - m.header_h).max(0), m.row_h)
+}
+
+fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
+    let _ = hwnd;
+    let m = metrics(st.dpi);
+    hit_test(x, y, st.scroll_x, st.top, &m, &st.widths, st.rows.len())
+}
+
+fn cursor_on_divider(hwnd: HWND) -> bool {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    with_state(hwnd, |st| matches!(hit_of(hwnd, st, pt.x, pt.y), Hit::Divider(_))).unwrap_or(false)
+}
+
+fn track_leave(hwnd: HWND) {
+    // Arm leave only while the cursor is really inside. A posted WM_MOUSEMOVE from a
+    // test does not move the cursor; tracking it would deliver WM_MOUSELEAVE at once
+    // and wipe the row highlight before it can be seen.
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return;
+    }
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return;
+    }
+    if pt.x < 0 || pt.y < 0 || pt.x >= rc.right || pt.y >= rc.bottom {
+        return;
+    }
+    let mut ev = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+    unsafe { let _ = TrackMouseEvent(&mut ev); }
+}
+
+fn client_box(hwnd: HWND) -> Option<RECT> {
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() || rc.right <= 0 || rc.bottom <= 0 {
+        return None;
+    }
+    Some(rc)
+}
+
+fn px_of(rc: RECT) -> PxRect {
+    PxRect { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom }
+}
+
+fn mark_paint(st: &mut State, why: &'static str, all: bool) {
+    if all {
+        st.paint_all = true;
+        st.paint_why = why;
+    } else if !st.paint_all {
+        st.paint_why = why;
+    }
+}
+
+fn invalidate_full(hwnd: HWND, why: &'static str) {
+    with_state(hwnd, |st| mark_paint(st, why, true));
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+fn invalidate_header(hwnd: HWND, why: &'static str) {
+    let Some(rc) = client_box(hwnd) else { return };
+    let header_h = with_state(hwnd, |st| {
+        mark_paint(st, why, false);
+        metrics(st.dpi).header_h
+    });
+    let Some(header_h) = header_h else { return };
+    if with_state(hwnd, |st| st.paint_all).unwrap_or(false) {
+        unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        return;
+    }
+    let band = RECT { left: 0, top: 0, right: rc.right, bottom: header_h.max(1) };
+    unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+}
+
+fn invalidate_rows(hwnd: HWND, rows: &[Option<usize>], why: &'static str) {
+    let Some(rc) = client_box(hwnd) else { return };
+    let rects = with_state(hwnd, |st| {
+        if st.paint_all {
+            return None;
+        }
+        mark_paint(st, why, false);
+        let m = metrics(st.dpi);
+        Some(invalidate_rects(rows, st.top, &m, rc.right, rc.bottom))
+    })
+    .flatten();
+    match rects {
+        None => unsafe { let _ = InvalidateRect(Some(hwnd), None, false); },
+        Some(rects) if rects.is_empty() => {}
+        Some(rects) => {
+            for rect in rects {
+                let band = RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+                unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+            }
+        }
+    }
+}
+
+fn paint(hwnd: HWND) {
+    let Some(rc) = client_box(hwnd) else { return };
+    let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+    let kind = unsafe { GetUpdateRgn(hwnd, region, false) };
+    let mut bounds = RECT::default();
+    unsafe { let _ = GetRgnBox(region, &mut bounds); }
+    let mut ps = PAINTSTRUCT::default();
+    let _ = unsafe { BeginPaint(hwnd, &mut ps) };
+    unsafe { let _ = EndPaint(hwnd, &ps); }
+
+    let started = if timing::enabled() { timing::now() } else { 0 };
+    let planned = with_state(hwnd, |st| {
+        let fresh = st.renderer.is_none();
+        let update = if kind.0 == 0 || kind == NULLREGION { px_of(ps.rcPaint) } else { px_of(bounds) };
+        let large = update_covers_most(update, rc.right, rc.bottom);
+        let all = st.paint_all || fresh || large || kind.0 == 0;
+        let why = if all && (large || fresh) && !st.paint_all { "full" } else if st.paint_why.is_empty() { "expose" } else { st.paint_why };
+        st.paint_all = false;
+        st.paint_why = "";
+        let m = metrics(st.dpi);
+        let header_hit = update.top < m.header_h && update.bottom > 0;
+        let rows = if all {
+            let (start, end) = visible_band(st.top, (rc.bottom - m.header_h).max(0), m.row_h, st.rows.len());
+            (start..end).collect::<Vec<_>>()
+        } else if kind == COMPLEXREGION {
+            visible_rows_in_region(region, st.top, st.rows.len(), &m, rc.right, rc.bottom)
+        } else {
+            rows_touching(&[update], st.top, st.rows.len(), &m, rc.right, rc.bottom)
+        };
+        let header = all || header_hit;
+        let mut clips = Vec::new();
+        if !all {
+            if header {
+                clips.push(PxRect { left: 0, top: 0, right: rc.right, bottom: m.header_h.max(1) });
+            }
+            for &row in &rows {
+                if let Some(rect) = row_invalidate_rect(row, st.top, &m, rc.right, rc.bottom) {
+                    clips.push(rect);
+                }
+            }
+        }
+        let frame = build_frame(hwnd, st, rc.right, rc.bottom, &rows);
+        (frame, clips, all, header || all, why, rows.len())
+    });
+    unsafe { let _ = DeleteObject(region.into()); }
+    let Some((frame, clips, full, header, why, drawn)) = planned else { return };
+    let colors = frame.colors;
+    let dpi = frame.dpi;
+    let ok = with_state(hwnd, |st| {
+        let ready = st.renderer.as_mut().is_some_and(|renderer| renderer.prepare(hwnd, dpi, &colors, rc.right as u32, rc.bottom as u32));
+        if !ready {
+            st.renderer = Renderer::new(hwnd, dpi, &colors, rc.right as u32, rc.bottom as u32).ok();
+        }
+        let first = !st.timed_draw;
+        if first {
+            timing::mark("begin_draw");
+        }
+        let painted = st.renderer.as_mut().is_some_and(|renderer| renderer.paint(&frame, &clips, header, full));
+        if first {
+            timing::mark_extra("end_draw", &format!("rows={drawn}"));
+            if drawn > 0 {
+                st.timed_draw = true;
+                st.painted_rows = true;
+            } else if st.failed || (st.complete && st.rows.is_empty()) {
+                st.timed_draw = true;
+            }
+        } else if drawn > 0 {
+            st.painted_rows = true;
+        }
+        painted
+    });
+    if timing::enabled() {
+        timing::write_paint(why, drawn, timing::elapsed_us(started, timing::now()));
+    }
+    if ok == Some(false) {
+        with_state(hwnd, |st| st.renderer = None);
+        invalidate_full(hwnd, "device");
+    }
+}
+
+fn visible_rows_in_region(region: HRGN, top: usize, count: usize, m: &layout::Metrics, client_w: i32, client_h: i32) -> Vec<usize> {
+    let mut rows = Vec::new();
+    for row in top..count {
+        let Some(rect) = row_invalidate_rect(row, top, m, client_w, client_h) else { break };
+        let band = RECT { left: rect.left.max(0), top: rect.top, right: rect.right.min(client_w), bottom: rect.bottom };
+        if unsafe { RectInRegion(region, &band).as_bool() } {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &[usize]) -> Frame {
+    let m = metrics(st.dpi);
+    let focused = unsafe { GetFocus() } == hwnd;
+    let mut rows = Vec::with_capacity(rows_to_draw.len());
+    if let Some(model) = st.model.as_ref() {
+        let listing = model.listing();
+        for &row in rows_to_draw {
+            if row >= st.rows.len() {
+                continue;
+            }
+            let index = st.rows[row] as usize;
+            let item = listing.items().get(index);
+            let dir = item.is_some_and(|item| item.is_dir != 0);
+            let name = listing.name_units(index).unwrap_or_default().to_vec();
+            let written = item.map(|item| item.written).unwrap_or(0);
+            let selected = st.focus == row && !st.rows.is_empty();
+            let look = row_look(selected, focused, st.hover == Some(row));
+            // The paint brushes use this same look. The call keeps the colour table live.
+            let _ = row_style(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed), look);
+            rows.push(RowPaint {
+                name,
+                date: format_filetime(written, None),
+                kind: model.type_label(index).to_string(),
+                size: format_size(item.map(|item| item.size).unwrap_or(0), dir, None),
+                dir,
+                look,
+                slot: row,
+            });
+        }
+    }
+    let empty = if st.failed {
+        Some(crate::tr(crate::Key::CanTOpenThisFolder).to_string())
+    } else if st.complete && st.rows.is_empty() {
+        Some(crate::tr(crate::Key::FolderEmpty).to_string())
+    } else {
+        None
+    };
+    Frame {
+        rows,
+        view_top: st.top,
+        widths: st.widths,
+        scroll_x: st.scroll_x,
+        header_h: m.header_h,
+        row_h: m.row_h,
+        radius: m.radius,
+        icon: m.icon,
+        icon_gap: m.icon_gap,
+        pad_x: m.pad_x,
+        client_w: width,
+        colors: list_colors(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed)),
+        sort: st.sort,
+        headers: header_texts(),
+        empty,
+        dpi: st.dpi,
+    }
+}
+
+fn header_texts() -> [String; 4] {
+    [
+        crate::tr(crate::Key::Name).to_string(),
+        crate::tr(crate::Key::DateModified).to_string(),
+        crate::tr(crate::Key::ListColType).to_string(),
+        crate::tr(crate::Key::Size).to_string(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, RegisterClassW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP};
+
+    use super::{batch_plan, on_enum, on_model, with_state, BatchPlan, Inflight, WM_NATIVE_ENUM, WM_NATIVE_MODEL};
+    use crate::pane::native::enumerate::{EnumNote, Generation, Listing, Phase};
+    use crate::pane::native::model::{request_model, ModelRequest, SortSpec};
+
+    #[test]
+    fn the_first_screen_uses_the_earliest_partial() {
+        let phases = [Phase::Partial, Phase::Partial, Phase::Complete];
+        assert_eq!(batch_plan(false, &phases), BatchPlan { now: Some(0), follow: Some(2) });
+        assert_eq!(batch_plan(true, &phases), BatchPlan { now: Some(2), follow: None });
+    }
+
+    #[test]
+    fn one_complete_batch_is_the_screen() {
+        assert_eq!(batch_plan(false, &[Phase::Complete]), BatchPlan { now: Some(0), follow: None });
+        assert_eq!(batch_plan(false, &[Phase::Failed, Phase::Partial]), BatchPlan { now: Some(1), follow: None });
+    }
+
+    /// The timing clock is off (`t0 == 0`). A partial still paints first, and the
+    /// complete follow-up has to fill type names. This failed when `saw_first`
+    /// moved only inside the timing-file branch.
+    #[test]
+    fn the_type_column_fills_after_the_partial_without_a_timing_clock() {
+        let window = list_window();
+        let mut full = Listing::new();
+        full.push_synthetic("docs", 1, 0, true);
+        full.push_synthetic("notes.txt", 2, 40, false);
+        let partial = Arc::new(full.prefix(1));
+        let full = Arc::new(full);
+        let (generation, slot) = with_state(window.0, |st| {
+            st.t0 = 0;
+            st.saw_first = false;
+            (st.generation.current(), Arc::clone(&st.enum_slot))
+        })
+        .unwrap();
+        let worker = std::thread::current().id();
+        slot.push(EnumNote { generation, phase: Phase::Partial, listing: Some(partial), error: None, worker });
+        slot.push(EnumNote { generation, phase: Phase::Complete, listing: Some(Arc::clone(&full)), error: None, worker });
+        on_enum(window.0);
+        let ready = pump_models(window.0, Duration::from_secs(5), |st| {
+            st.model.as_ref().is_some_and(|model| model.types_ready() && model.listing().len() == full.len())
+        });
+        assert!(ready, "type pass did not arrive");
+        with_state(window.0, |st| {
+            let model = st.model.as_ref().unwrap();
+            let folder = labeled(model, &full, true);
+            let file = labeled(model, &full, false);
+            assert!(!folder.is_empty(), "folder type");
+            assert!(!file.is_empty(), "file type");
+        });
+    }
+
+    /// Deferred and typed models for one listing land in one drain. Applying the
+    /// deferred model used to clear `inflight` and drop the labels.
+    #[test]
+    fn a_type_pass_in_the_same_drain_is_not_dropped() {
+        let window = list_window();
+        let mut listing = Listing::new();
+        listing.push_synthetic("docs", 1, 0, true);
+        listing.push_synthetic("notes.txt", 2, 40, false);
+        let listing = Arc::new(listing);
+        let generation = Generation::new();
+        let built = |defer_types: bool| {
+            let slot = Arc::new(crate::pane::native::model::ModelSlot::new());
+            request_model(ModelRequest {
+                listing: Arc::clone(&listing),
+                base_keys: None,
+                sort: SortSpec::default(),
+                filter: String::new(),
+                generation: generation.current(),
+                token: generation.token(),
+                hwnd: 0,
+                msg: 0,
+                slot: Arc::clone(&slot),
+                t0: 0,
+                defer_types,
+            })
+            .join()
+            .unwrap();
+            slot.drain().pop().unwrap().model
+        };
+        let deferred = built(true);
+        let typed = built(false);
+        assert!(!deferred.types_ready());
+        assert!(typed.types_ready());
+        let ptr = Arc::as_ptr(&listing) as usize;
+        let (gen, slot) = with_state(window.0, |st| {
+            st.t0 = 0;
+            st.saw_first = false;
+            st.sort = SortSpec::default();
+            st.filter.clear();
+            st.queued = Some(Arc::clone(&listing));
+            st.inflight = Some(Inflight { ptr, sort: st.sort, filter: st.filter.clone() });
+            (st.generation.current(), Arc::clone(&st.model_slot))
+        })
+        .unwrap();
+        let worker = std::thread::current().id();
+        slot.push(crate::pane::native::model::ModelNote { generation: gen, model: deferred, worker });
+        slot.push(crate::pane::native::model::ModelNote { generation: gen, model: typed, worker });
+        on_model(window.0);
+        with_state(window.0, |st| {
+            let model = st.model.as_ref().expect("model");
+            assert!(model.types_ready());
+            assert!(!labeled(model, &listing, true).is_empty(), "folder type");
+            assert!(!labeled(model, &listing, false).is_empty(), "file type");
+        });
+    }
+
+    fn labeled(model: &crate::pane::native::model::ListModel, listing: &Listing, dir: bool) -> String {
+        let index = model
+            .view()
+            .iter()
+            .copied()
+            .find(|&index| (listing.items()[index as usize].is_dir != 0) == dir)
+            .expect("row");
+        model.type_label(index as usize).to_string()
+    }
+
+    struct ListWindow(HWND);
+    impl Drop for ListWindow {
+        fn drop(&mut self) {
+            unsafe { let _ = DestroyWindow(self.0); }
+        }
+    }
+
+    fn list_window() -> ListWindow {
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| unsafe {
+            let inst = GetModuleHandleW(None).unwrap_or_default();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(super::list_proc),
+                hInstance: inst.into(),
+                lpszClassName: windows::core::w!("MaguroNativeList"),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("MaguroNativeList"), windows::core::w!(""), WS_POPUP, 0, 0, 640, 480, None, None, None, None).unwrap_or_default()
+        };
+        assert!(!hwnd.0.is_null(), "native list window");
+        ListWindow(hwnd)
+    }
+
+    fn pump_models(hwnd: HWND, limit: Duration, mut done: impl FnMut(&super::State) -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, Some(hwnd), WM_NATIVE_ENUM, WM_NATIVE_MODEL, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let ready = with_state(hwnd, |st| done(st)).unwrap_or(false);
+            if ready {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+}
+

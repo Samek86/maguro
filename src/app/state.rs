@@ -122,6 +122,8 @@ pub(crate) struct Pane {
     pub(crate) spin: Option<(Instant, Instant)>,
     /// File list under the shell view. The status timer reuses it while it is still that child.
     pub(crate) list_hwnd: HWND,
+    /// Drawn list for ordinary folders. Null until the first native folder.
+    pub(crate) native_hwnd: HWND,
 }
 
 pub(crate) struct Desk {

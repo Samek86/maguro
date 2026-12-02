@@ -33,7 +33,7 @@ pub(crate) mod vdisk;
 pub(crate) use cache::{
     display_path, history_path, parent_of_archive, plan, session_load_path, session_store_path, shutdown, startup, touch_path, tree_folder, up_from, Plan,
 };
-pub(crate) use kind::archive_crumb_index;
+pub(crate) use kind::{archive_crumb_index, browse_kind, disk_kind};
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

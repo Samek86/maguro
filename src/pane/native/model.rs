@@ -148,21 +148,29 @@ impl NameKeys {
 }
 
 /// One sort key per distinct type name, and one type index per item.
+/// `labels` is the friendly name for each type id, filled on the worker.
 #[derive(Clone, Debug)]
 pub(crate) struct TypeKeys {
     bytes: Vec<u8>,
     offs: Vec<u32>,
     item: Vec<u32>,
+    labels: Vec<String>,
     by_ext: HashMap<String, u32>,
 }
 
 impl TypeKeys {
     fn empty() -> Self {
-        Self { bytes: Vec::new(), offs: vec![0], item: Vec::new(), by_ext: HashMap::new() }
+        Self { bytes: Vec::new(), offs: vec![0], item: Vec::new(), labels: Vec::new(), by_ext: HashMap::new() }
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.item.len()
+    }
+
+    /// Friendly type name for item `index`. Empty when this snapshot has no type row yet.
+    pub(crate) fn label(&self, index: usize) -> &str {
+        let Some(&id) = self.item.get(index) else { return "" };
+        self.labels.get(id as usize).map(String::as_str).unwrap_or("")
     }
 
     fn span(&self, id: u32) -> &[u8] {
@@ -212,7 +220,7 @@ impl ListModel {
             sorted: Vec::new(),
             view: Vec::new(),
         };
-        model.rebuild();
+        model.rebuild(false);
         model
     }
 
@@ -232,10 +240,28 @@ impl ListModel {
         &self.listing
     }
 
+    pub(crate) fn spec(&self) -> SortSpec {
+        self.sort
+    }
+
+    pub(crate) fn filter_spec(&self) -> &str {
+        &self.filter
+    }
+
+    /// Friendly type name. Built on the worker with the sort keys. Empty if the item is missing.
+    pub(crate) fn type_label(&self, index: usize) -> &str {
+        self.types.as_ref().map(|types| types.label(index)).unwrap_or("")
+    }
+
+    /// Friendly names are present for every row. The first paint can skip them.
+    pub(crate) fn types_ready(&self) -> bool {
+        self.types.as_ref().is_some_and(|types| types.len() == self.listing.len())
+    }
+
     /// New column or direction. Name keys are kept. The filter is applied again.
     pub(crate) fn resort(&mut self, sort: SortSpec) {
         self.sort = sort;
-        self.rebuild();
+        self.rebuild(false);
     }
 
     /// New `PathMatchSpecW` spec, applied to the full sorted order. `""` keeps every row.
@@ -252,18 +278,24 @@ impl ListModel {
             self.types = Some(type_keys(&listing, Some(types)));
         }
         self.listing = listing;
-        self.rebuild();
+        self.rebuild(false);
     }
 
-    fn rebuild(&mut self) {
-        if self.sort.column == Column::Type {
-            let ready = self.types.as_ref().is_some_and(|types| types.len() == self.listing.len());
-            if !ready {
-                let old = self.types.take();
-                self.types = Some(type_keys(&self.listing, old));
-            }
+    fn rebuild(&mut self, defer_types: bool) {
+        // Name, date, and size do not need type labels. The first paint skips
+        // `AssocQueryStringW` and a later pass fills the Type column.
+        let count = self.listing.len();
+        let ready = self.types_ready();
+        let skip = defer_types && self.sort.column != Column::Type;
+        if !ready && !skip {
+            let old = self.types.take();
+            self.types = Some(type_keys(&self.listing, old));
+            super::timing::mark_worker_extra("types_done", &format!("items={count}"));
+        } else if skip && !ready {
+            super::timing::mark_worker_extra("types_deferred", &format!("items={count}"));
         }
         self.sorted = sort(&self.listing, &self.keys, self.types.as_ref(), self.sort);
+        super::timing::mark_worker_extra("sort_done", &format!("items={count}"));
         self.view = filter(&self.listing, &self.sorted, &self.filter);
     }
 }
@@ -401,6 +433,10 @@ pub(crate) struct ModelRequest {
     pub hwnd: isize,
     pub msg: u32,
     pub slot: Arc<ModelSlot>,
+    /// Navigation clock. `0` when timing is off.
+    pub t0: u64,
+    /// Skip type-name queries so the first screen can paint first.
+    pub defer_types: bool,
 }
 
 /// Safe on the UI thread. Key making, sorting, and filtering run on `maguro-sort`.
@@ -410,16 +446,23 @@ pub(crate) fn request_model(req: ModelRequest) -> std::thread::JoinHandle<()> {
 }
 
 fn model_worker(req: ModelRequest) {
+    super::timing::set_clock(req.t0);
+    super::timing::mark_worker("model_running");
     let worker = std::thread::current().id();
     if stale(&req.token, req.generation) {
+        super::timing::set_clock(0);
         return;
     }
+    let count = req.listing.len();
     let keys = make_keys_mode(&req.listing, req.base_keys, KeyMode::Auto);
+    super::timing::mark_worker_extra("keys_done", &format!("items={count}"));
     if stale(&req.token, req.generation) {
+        super::timing::set_clock(0);
         return;
     }
-    let model = ListModel::from_ready(req.listing, keys, req.sort, req.filter);
+    let model = ListModel::from_ready(req.listing, keys, req.sort, req.filter, req.defer_types);
     if stale(&req.token, req.generation) {
+        super::timing::set_clock(0);
         return;
     }
     let generation = req.generation;
@@ -427,12 +470,13 @@ fn model_worker(req: ModelRequest) {
     let msg = req.msg;
     req.slot.push(ModelNote { generation, model, worker });
     post(hwnd, msg, generation);
+    super::timing::set_clock(0);
 }
 
 impl ListModel {
-    fn from_ready(listing: Arc<Listing>, keys: NameKeys, sort: SortSpec, filter: String) -> Self {
+    fn from_ready(listing: Arc<Listing>, keys: NameKeys, sort: SortSpec, filter: String, defer_types: bool) -> Self {
         let mut model = Self { listing, keys, types: None, sort, filter, sorted: Vec::new(), view: Vec::new() };
-        model.rebuild();
+        model.rebuild(defer_types);
         model
     }
 }
@@ -442,6 +486,7 @@ fn stale(token: &AtomicU64, generation: u64) -> bool {
 }
 
 fn post(hwnd_bits: isize, msg: u32, generation: u64) {
+    super::timing::mark_worker("post_model");
     if hwnd_bits == 0 || msg == 0 {
         return;
     }
@@ -764,6 +809,7 @@ fn intern_type(types: &mut TypeKeys, key: &str) -> u32 {
             types.bytes.push(0);
         }
     }
+    types.labels.push(label);
     let end = u32::try_from(types.bytes.len()).unwrap_or(before as u32);
     if end as usize != types.bytes.len() {
         types.bytes.truncate(before);
@@ -1435,12 +1481,93 @@ mod tests {
             hwnd: 0,
             msg: 0,
             slot: Arc::clone(&slot),
+            t0: 0,
+            defer_types: false,
         });
         handle.join().unwrap();
         let notes = slot.drain();
         assert_eq!(notes.len(), 1);
         assert_ne!(notes[0].worker, std::thread::current().id());
         assert_eq!(notes[0].model.view().len(), 2);
+        assert!(notes[0].model.types_ready());
+    }
+
+    #[test]
+    fn the_first_sort_can_paint_before_type_names() {
+        let _mark = UiMark::new();
+        let mut listing = Listing::new();
+        listing.push_synthetic("b.txt", 1, 2, false);
+        listing.push_synthetic("a", 1, 1, true);
+        let generation = Generation::new();
+        let slot = Arc::new(ModelSlot::new());
+        let handle = request_model(ModelRequest {
+            listing: Arc::new(listing),
+            base_keys: None,
+            sort: SortSpec::default(),
+            filter: String::new(),
+            generation: generation.current(),
+            token: generation.token(),
+            hwnd: 0,
+            msg: 0,
+            slot: Arc::clone(&slot),
+            t0: 0,
+            defer_types: true,
+        });
+        handle.join().unwrap();
+        let notes = slot.drain();
+        assert_eq!(notes.len(), 1);
+        assert!(!notes[0].model.types_ready());
+        assert_eq!(notes[0].model.type_label(0), "");
+        assert_eq!(notes[0].model.view().len(), 2);
+    }
+
+    #[test]
+    fn a_deferred_sort_then_the_type_pass_labels_a_folder_and_a_file() {
+        let _mark = UiMark::new();
+        let mut listing = Listing::new();
+        listing.push_synthetic("notes.txt", 2, 20, false);
+        listing.push_synthetic("docs", 1, 0, true);
+        let listing = Arc::new(listing);
+        let generation = Generation::new();
+        let slot = Arc::new(ModelSlot::new());
+        let request = |defer_types: bool, base_keys| {
+            request_model(ModelRequest {
+                listing: Arc::clone(&listing),
+                base_keys,
+                sort: SortSpec::default(),
+                filter: String::new(),
+                generation: generation.current(),
+                token: generation.token(),
+                hwnd: 0,
+                msg: 0,
+                slot: Arc::clone(&slot),
+                t0: 0,
+                defer_types,
+            })
+        };
+        request(true, None).join().unwrap();
+        let deferred = slot.drain().pop().unwrap();
+        assert!(!deferred.model.types_ready());
+        let folder = view_index(&listing, &deferred.model, true);
+        let file = view_index(&listing, &deferred.model, false);
+        assert_eq!(deferred.model.type_label(folder), "");
+        assert_eq!(deferred.model.type_label(file), "");
+        request(false, Some(deferred.model.keys().clone())).join().unwrap();
+        let ready = slot.drain().pop().unwrap();
+        assert!(ready.model.types_ready());
+        let folder = view_index(&listing, &ready.model, true);
+        let file = view_index(&listing, &ready.model, false);
+        assert!(!ready.model.type_label(folder).is_empty(), "folder type");
+        assert!(!ready.model.type_label(file).is_empty(), "file type");
+    }
+
+    fn view_index(listing: &Listing, model: &ListModel, dir: bool) -> usize {
+        model
+            .view()
+            .iter()
+            .copied()
+            .find(|&index| (listing.items()[index as usize].is_dir != 0) == dir)
+            .expect("row") as usize
     }
 
     #[test]
@@ -1459,6 +1586,8 @@ mod tests {
             hwnd: 0,
             msg: 0,
             slot: Arc::clone(&slot),
+            t0: 0,
+            defer_types: false,
         });
         handle.join().unwrap();
         assert!(slot.drain().is_empty());

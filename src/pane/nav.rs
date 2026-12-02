@@ -1243,6 +1243,7 @@ pub(crate) unsafe fn net_done(h: HWND, id: usize) {
 }
 
 pub(crate) unsafe fn navigate(i: usize, path: &str) -> bool {
+    crate::pane::native::timing::enter(path);
     go_near(i, path)
 }
 
@@ -1331,12 +1332,22 @@ pub(crate) unsafe fn try_nav(i: usize, path: &str) -> Result<()> {
     // extracted cache, or start the extract and leave this pane where it is.
     match crate::archive::plan(path) {
         crate::archive::Plan::Normal => {}
-        crate::archive::Plan::Browse(dest) => return try_nav(i, &dest),
+        crate::archive::Plan::Browse(dest) => {
+            crate::pane::native::timing::mark("plan_done");
+            return try_nav(i, &dest);
+        }
         crate::archive::Plan::Extract { .. } => {
             crate::archive::begin_open(i, path);
             return Ok(());
         }
-        crate::archive::Plan::Missing(parent) => return try_nav(i, &parent),
+        crate::archive::Plan::Missing(parent) => {
+            crate::pane::native::timing::mark("plan_done");
+            return try_nav(i, &parent);
+        }
+    }
+    crate::pane::native::timing::mark("plan_done");
+    if super::native::wants_native(path) {
+        return super::native::open_folder(i, path);
     }
     if share_path(path) {
         // Accepted: BrowseToIDList runs on WM_NET, after the worker has a PIDL or the wait ends.
@@ -1554,6 +1565,15 @@ pub(crate) unsafe fn browse(i: usize, flags: u32) {
             }
             return;
         }
+        if super::native::go_parent(i) {
+            return;
+        }
+    }
+    if flags == SBSP_NAVIGATEBACK && super::native::go_back(i) {
+        return;
+    }
+    if flags == SBSP_NAVIGATEFORWARD && super::native::go_forward(i) {
+        return;
     }
     let history = flags == SBSP_NAVIGATEBACK || flags == SBSP_NAVIGATEFORWARD;
     if folder_step(net_failed(i), history) == FolderStep::Stay {
@@ -1578,6 +1598,10 @@ pub(crate) unsafe fn browse_item(i: usize, si: &IShellItem) {
     // A deleted folder still sitting in the tree must not be handed to the shell view.
     if local_path_gone(&path) {
         _ = go_near(i, &path);
+        return;
+    }
+    if super::native::wants_native(&path) {
+        let _ = navigate(i, &path);
         return;
     }
     if let Some(h) = pane_hwnd(i) {
@@ -1645,6 +1669,13 @@ pub(crate) unsafe fn local_directory(path: &str) -> bool {
 }
 
 pub(crate) unsafe fn focus_view(i: usize) {
+    if super::native::showing(i) {
+        let hwnd = app(|a| a.panes.get(i).and_then(|p| p.as_ref()).map(|p| p.native_hwnd).unwrap_or_default());
+        if !hwnd.0.is_null() {
+            let _ = SetFocus(Some(hwnd));
+            return;
+        }
+    }
     if let Some(sv) = view_of::<IShellView>(i) {
         _ = sv.UIActivate(SVUIA_ACTIVATE_FOCUS.0 as u32);
         if let Ok(h) = sv.GetWindow() {
@@ -1921,6 +1952,8 @@ pub(crate) unsafe fn go_edit(i: usize) {
     crate::shell::openlog::trace("input", || "source=address".into());
     let Some(e) = pane_ctl(i, ID_EDIT) else { return };
     let raw = text_of(e);
+    crate::pane::native::timing::arm(raw.trim());
+    let _hold = crate::pane::native::timing::HoldRelease;
     if let Some(parsed) = crate::remote::parse_remote_url(raw.trim()) {
         open_typed_remote(parsed);
         return;
@@ -1934,6 +1967,7 @@ pub(crate) unsafe fn go_edit(i: usize) {
     let cur_raw = app(|a| a.s.paths[i].clone());
     let cur_share = share_path(&cur_raw);
     let is_dir = (is_fs(&cur_raw) && !cur_share).then(|| std::fs::metadata(&cur_raw).is_ok_and(|m| m.is_dir()));
+    crate::pane::native::timing::mark("addr_meta");
     let cur = edit_cur_ok(is_fs(&cur_raw), cur_share, is_dir).then_some(cur_raw);
     // ShellExecute's working directory. A share is left out here: a dead one would freeze the window.
     // The share is passed only after an off-thread resolve has already returned.
@@ -2010,13 +2044,21 @@ pub(crate) unsafe fn go_edit(i: usize) {
             }
             let (mut pidl, mut sfgao) = (std::ptr::null_mut(), 0u32);
             crate::shell::openlog::trace("resolve-start", || format!("source=address target={target}"));
+            crate::pane::native::timing::mark("addr_parse_begin");
             let parsed = SHParseDisplayName(&HSTRING::from(&target), None, &mut pidl, SFGAO_FOLDER.0, Some(&mut sfgao)).is_ok() && !pidl.is_null();
+            crate::pane::native::timing::mark("addr_parse_end");
             if parsed {
                 // SFGAO_FOLDER can still be 0 while the path is a local directory, junction, or symlink.
                 let folder = sfgao & SFGAO_FOLDER.0 != 0 || local_directory(&target) || local_symlink_dir(&target);
                 crate::shell::openlog::trace("resolve-end", || format!("source=address ok=1 folder={}", folder as u8));
                 let r = if folder {
-                    eb_of(i).is_some_and(|eb| browse_id(&eb, pidl, SBSP_ABSOLUTE).is_ok()).then_some(true)
+                    // The drawn list is showing. Browsing the hidden Explorer view would
+                    // change the address and leave the drawn rows on the previous folder.
+                    if super::native::wants_native(&target) {
+                        navigate(i, &target).then_some(true)
+                    } else {
+                        eb_of(i).is_some_and(|eb| browse_id(&eb, pidl, SBSP_ABSOLUTE).is_ok()).then_some(true)
+                    }
                 } else {
                     // A share, or a folder the shell did not describe, still launches. Record this pane
                     // so the handoff browses here instead of opening a tab.
@@ -2584,7 +2626,9 @@ pub(crate) unsafe fn apply_filter(i: usize) {
             note_filter_view(h, &spec);
         }
     }
-    if let (true, Some(sv)) = (changed, view_of::<IShellView>(i)) {
+    if changed && super::native::showing(i) {
+        super::native::set_filter(i, &spec);
+    } else if let (true, Some(sv)) = (changed, view_of::<IShellView>(i)) {
         _ = sv.Refresh(); // re-enumerates, asking IncludeObject again
     }
     if let (true, Some(pane)) = (changed, app(|a| a.panes[i].as_ref().map(|p| p.hwnd))) {
@@ -3405,6 +3449,29 @@ unsafe fn finish_theme_refresh(i: usize, h: HWND, shown: &str) {
     _ = PostMessageW(Some(h), WM_THEME_SCROLL, WPARAM(0), LPARAM(0));
 }
 
+/// Put `name` on screen when the shell list is a real list-view of a modest size.
+unsafe fn scroll_shell_to_name(i: usize, want: &str) {
+    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let Ok(count) = fv.ItemCount(SVGIO_ALLVIEW) else { return };
+    let hwnd = view_list(&fv);
+    let mut class = [0u16; 32];
+    let n = GetClassNameW(hwnd, &mut class) as usize;
+    let list = n > 0 && String::from_utf16_lossy(&class[..n]) == "SysListView32";
+    if !super::native::layout::shell_scroll_is_cheap(list, count) {
+        return;
+    }
+    for idx in 0..count {
+        let Ok(pidl) = fv.Item(idx) else { continue };
+        let got = name(pidl, SIGDN_PARENTRELATIVE);
+        CoTaskMemFree(Some(pidl as _));
+        if got.eq_ignore_ascii_case(want) {
+            // LVM_ENSUREVISIBLE. Partial is false: the row only has to be on screen.
+            let _ = SendMessageW(hwnd, 0x1013, Some(WPARAM(idx as usize)), Some(LPARAM(0)));
+            break;
+        }
+    }
+}
+
 pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
     let ran = crate::crash::guard(std::panic::AssertUnwindSafe(|| unsafe { on_nav_impl(i, pidl) }));
     if ran.is_err() {
@@ -3601,6 +3668,10 @@ unsafe fn on_nav_impl(i: usize, pidl: *const ITEMIDLIST) {
     note_save();
     if crate::folderview::is_dirty() {
         note_folder_views();
+    }
+    super::native::note_shell_arrival(i, &parse);
+    if let Some(name) = super::native::take_pending_top(i) {
+        scroll_shell_to_name(i, &name);
     }
     super::recent::on_arrived(i, &parse);
     crate::shell::listsync::retarget(app(|a| a.main));

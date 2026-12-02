@@ -2100,7 +2100,7 @@ mod tests {
         assert_eq!(tx(crate::Key::NativeList), "New file list (experimental)");
         assert_eq!(
             tx(crate::Key::NativeListHint),
-            "A faster file list drawn by Maguro. It is still being built, so turning it on changes nothing yet."
+            "A faster file list drawn by Maguro for ordinary folders. Special folders still use the Explorer list."
         );
         check("New file list (experimental)");
         check(tx(crate::Key::NativeListHint));
@@ -2109,7 +2109,7 @@ mod tests {
         assert_eq!(tx(crate::Key::NativeList), "새 파일 목록 (시험)");
         assert_eq!(
             tx(crate::Key::NativeListHint),
-            "Maguro가 직접 그리는 빠른 파일 목록이에요. 아직 만드는 중이라 지금은 켜도 바뀌는 것이 없어요."
+            "일반 폴더는 Maguro가 직접 그리는 빠른 목록으로 보여요. 특수 폴더는 계속 탐색기 목록을 써요."
         );
         check("새 파일 목록 (시험)");
         check(tx(crate::Key::NativeListHint));
@@ -2118,7 +2118,7 @@ mod tests {
         assert_eq!(tx(crate::Key::NativeList), "新しいファイル一覧 (試験)");
         assert_eq!(
             tx(crate::Key::NativeListHint),
-            "Maguro が自分で描く高速なファイル一覧です。開発中のため、今はオンにしても何も変わりません。"
+            "通常のフォルダーは Maguro が描く高速な一覧です。特殊フォルダーは引き続きエクスプローラーの一覧です。"
         );
         check("新しいファイル一覧 (試験)");
         check(tx(crate::Key::NativeListHint));

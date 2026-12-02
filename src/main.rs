@@ -143,6 +143,7 @@ fn main() -> Result<()> {
         OleInitialize(None)?; // OLE (not just COM) for drag & drop
         // This thread pumps the window loop. A later list must not read the disk here.
         crate::pane::native::mark_ui_thread();
+        crate::pane::native::warm_paint();
         // marks.json only. A second process that hands off and exits does not reach this.
         crate::marks::load_live();
         if let Some(f) = session_arg(&args) {
@@ -176,6 +177,14 @@ fn main() -> Result<()> {
             hInstance: hinst,
             hCursor: arrow,
             lpszClassName: w!("MaguroPane"),
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(crate::pane::native::list_proc),
+            hInstance: hinst,
+            hCursor: arrow,
+            lpszClassName: w!("MaguroNativeList"),
             ..Default::default()
         });
         RegisterClassW(&WNDCLASSW {
