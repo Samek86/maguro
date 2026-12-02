@@ -300,6 +300,7 @@ fn handle_line(line: &str) -> String {
     let reply = match cmd {
         "key" => handle_key(&value),
         "wait" => handle_wait(&value),
+        "wait-quiet" => handle_wait_quiet(&value),
         "counters" => counters_reply(),
         "counters_reset" => {
             reset_counters();
@@ -354,6 +355,52 @@ fn handle_wait(value: &Value) -> String {
         map.insert("v".into(), json!(1));
     }
     serde_json::to_string(&body).unwrap_or_else(|_| fail("timed out waiting for ready"))
+}
+
+fn handle_wait_quiet(value: &Value) -> String {
+    let timeout_ms = value.get("timeout_ms").and_then(|item| item.as_u64()).unwrap_or(10_000).clamp(1, 120_000);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut last;
+    loop {
+        last = call_ui(r#"{"v":1,"cmd":"state"}"#);
+        if let Some(answer) = quiet_answer(&last) {
+            return answer;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let Ok(mut body) = serde_json::from_str::<Value>(&last) else {
+        return fail("timed out waiting for the watcher to go quiet");
+    };
+    if let Some(map) = body.as_object_mut() {
+        map.insert("ok".into(), json!(false));
+        map.insert("quiet".into(), json!(false));
+        map.insert("error".into(), json!("timed out waiting for the watcher to go quiet"));
+        map.insert("v".into(), json!(1));
+    }
+    serde_json::to_string(&body).unwrap_or_else(|_| fail("timed out waiting for the watcher to go quiet"))
+}
+
+/// `Some` when the list is quiet, or when the channel cannot answer. `None` while a batch is still open.
+fn quiet_answer(body: &str) -> Option<String> {
+    let Ok(mut value) = serde_json::from_str::<Value>(body) else {
+        return Some(fail("state was not json"));
+    };
+    if value.get("ok") == Some(&json!(false)) {
+        return Some(body.to_string());
+    }
+    let pending = value.get("watch").and_then(|watch| watch.get("pending")).and_then(|item| item.as_bool());
+    match pending {
+        Some(true) => None,
+        Some(false) | None => {
+            if let Some(map) = value.as_object_mut() {
+                map.insert("quiet".into(), json!(true));
+            }
+            Some(serde_json::to_string(&value).unwrap_or_else(|_| body.to_string()))
+        }
+    }
 }
 
 fn handle_key(value: &Value) -> String {

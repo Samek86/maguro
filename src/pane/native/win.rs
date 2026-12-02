@@ -30,7 +30,9 @@ use crate::pane::native::paint::{Frame, GroupHeaderPaint, Renderer, RowPaint};
 use crate::pane::native::open;
 use crate::pane::native::route::{self, shown_rows, Gesture, Route};
 use crate::pane::native::counters;
+use crate::pane::native::delta;
 use crate::pane::native::timing;
+use crate::pane::native::watch;
 
 const WM_NATIVE_ENUM: u32 = WM_APP + 140;
 const WM_NATIVE_MODEL: u32 = WM_APP + 141;
@@ -127,6 +129,8 @@ struct State {
     down: Option<open::Press>,
     /// This listing is the undo of a failed open. A second failure stays put.
     no_revert: bool,
+    /// Directory watch for the folder this pane is showing.
+    watch: watch::PaneWatch,
 }
 
 impl State {
@@ -185,6 +189,7 @@ impl State {
             recall: None,
             down: None,
             no_revert: false,
+            watch: watch::PaneWatch::new(),
         }
     }
 
@@ -627,6 +632,7 @@ fn start_listing(hwnd: HWND, path: &str) {
         st.pending = false;
         let generation = st.generation.bump();
         st.t0 = timing::origin();
+        st.watch.restart(hwnd, path);
         job = Some(ListingRequest {
             dir: PathBuf::from(path),
             generation,
@@ -1099,6 +1105,7 @@ pub(crate) unsafe fn fallback(pane: usize) {
         st.generation.bump();
         st.inflight = None;
         st.queued = None;
+        st.watch.stop();
     });
     let list = native_hwnd(pane);
     if !list.0.is_null() {
@@ -1183,6 +1190,14 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_NATIVE_MODEL => {
             on_model(hwnd);
+            LRESULT(0)
+        }
+        watch::WM_NATIVE_WATCH => {
+            on_watch(hwnd);
+            LRESULT(0)
+        }
+        watch::WM_NATIVE_SHELL => {
+            on_watch_shell(hwnd, wp, lp);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1336,6 +1351,9 @@ fn on_enum(hwnd: HWND) {
             if note.generation != st.generation.current() {
                 continue;
             }
+            if st.watch.relisting() && matches!(note.phase, Phase::Partial) {
+                continue;
+            }
             match note.phase {
                 Phase::Partial | Phase::Complete => {
                     if note.phase == Phase::Complete {
@@ -1350,6 +1368,9 @@ fn on_enum(hwnd: HWND) {
                     st.failed = true;
                     st.complete = true;
                     st.listing_done = true;
+                    if st.watch.relisting() {
+                        st.watch.finish_relist();
+                    }
                     st.rows.clear();
                     st.model = None;
                     if note_not_found(note.error) {
@@ -1382,8 +1403,11 @@ fn on_enum(hwnd: HWND) {
             st.pending = true;
         });
     }
+    let hold = with_state(hwnd, |st| st.watch.relisting() && !st.failed).unwrap_or(false);
     sync_bars(hwnd);
-    invalidate_full(hwnd, "data");
+    if !hold {
+        invalidate_full(hwnd, "data");
+    }
     if let Some((pane, parent)) = up {
         unsafe { let _ = crate::navigate(pane, &parent); }
     } else if revert {
@@ -1646,12 +1670,34 @@ fn on_model(hwnd: HWND) {
             kick_model(hwnd);
         }
     }
-    sync_bars(hwnd);
-    invalidate_full(hwnd, "data");
-    unsafe { crate::update_status() };
+    let (paint, skip_full) = with_state(hwnd, |st| {
+        let paint = st.watch.take_paint();
+        let skip_full = paint.is_none() && st.watch.relisting();
+        (paint, skip_full)
+    })
+    .unwrap_or((None, false));
+    if let Some(paint) = paint {
+        present_delta(hwnd, paint);
+    } else if !skip_full {
+        sync_bars(hwnd);
+        invalidate_full(hwnd, "data");
+        unsafe { crate::update_status() };
+    }
+    pump_watch(hwnd);
 }
 
 fn apply_model(hwnd: HWND, st: &mut State, model: ListModel) {
+    if st.watch.relisting() {
+        let paint = install_kept(hwnd, st, model, None);
+        st.complete = true;
+        st.listing_done = true;
+        st.failed = false;
+        st.queued = None;
+        st.inflight = None;
+        st.watch.store_paint(paint);
+        st.watch.finish_relist();
+        return;
+    }
     let applied = std::sync::Arc::as_ptr(model.listing()) as usize;
     if st.queued.as_ref().is_some_and(|queued| std::sync::Arc::as_ptr(queued) as usize == applied) {
         st.queued = None;
@@ -3603,6 +3649,7 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
             "build_us": st.group_us,
             "groups": groups,
             "rows": rows,
+            "watch": watch_state(st),
         })
     })
 }
@@ -3869,6 +3916,361 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
         cell_h,
         icon_px,
         grid_columns: columns,
+    }
+}
+
+fn watch_state(st: &State) -> serde_json::Value {
+    let stats = st.watch.stats();
+    serde_json::json!({
+        "path": stats.path,
+        "watching": stats.watching,
+        "events": stats.events,
+        "batches": stats.batches,
+        "relists": stats.relists,
+        "pending": stats.pending,
+        "shell": stats.shell,
+    })
+}
+
+fn on_watch(hwnd: HWND) {
+    let mut climb = false;
+    let mut relist = false;
+    let mut kick = false;
+    with_state(hwnd, |st| {
+        for note in st.watch.take_notes() {
+            if note.generation != st.watch.generation() || note.epoch != st.watch.epoch() {
+                continue;
+            }
+            match note.body {
+                watch::ReadyBody::Quiet => {
+                    st.watch.note_batch();
+                    st.watch.set_applying(false);
+                }
+                watch::ReadyBody::Relist => {
+                    st.watch.set_applying(false);
+                    relist = true;
+                }
+                watch::ReadyBody::Model { model, change, sort, filter } => {
+                    st.watch.note_batch();
+                    st.watch.set_applying(false);
+                    if sort != st.sort || filter != st.filter {
+                        st.queued = Some(std::sync::Arc::new(watch::listing_from(&change.rows)));
+                        kick = true;
+                    } else {
+                        let paint = install_kept(hwnd, st, model, Some(change));
+                        st.watch.store_paint(paint);
+                        st.complete = true;
+                        st.listing_done = true;
+                        st.failed = false;
+                    }
+                }
+            }
+        }
+        for batch in st.watch.drain_incoming() {
+            if batch.generation != st.watch.generation() {
+                st.watch.ack();
+                continue;
+            }
+            st.watch.ack();
+            if batch.gone {
+                climb = true;
+                break;
+            }
+            if relist || st.watch.relisting() {
+                if !batch.relist {
+                    st.watch.enqueue(batch);
+                }
+                continue;
+            }
+            if batch.relist {
+                relist = true;
+                continue;
+            }
+            if st.watch.applying() || st.model.is_none() {
+                st.watch.enqueue(batch);
+                continue;
+            }
+            begin_apply(hwnd, st, batch.events);
+        }
+    });
+    if climb {
+        climb_away(hwnd);
+        return;
+    }
+    let paint = with_state(hwnd, |st| st.watch.take_paint()).flatten();
+    if let Some(paint) = paint {
+        present_delta(hwnd, paint);
+    }
+    if kick {
+        kick_model(hwnd);
+    }
+    if relist {
+        begin_relist(hwnd);
+        return;
+    }
+    pump_watch(hwnd);
+}
+
+fn on_watch_shell(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+    let watched = with_state(hwnd, |st| st.path.clone()).unwrap_or_default();
+    if unsafe { watch::shell_effect(wp, lp, &watched) } == delta::ShellEffect::Climb {
+        climb_away(hwnd);
+    }
+}
+
+fn pump_watch(hwnd: HWND) {
+    let mut relist = false;
+    let mut climb = false;
+    with_state(hwnd, |st| {
+        if st.watch.applying() || st.watch.relisting() {
+            return;
+        }
+        while let Some(batch) = st.watch.pop_queued() {
+            if batch.generation != st.watch.generation() {
+                continue;
+            }
+            if batch.gone {
+                climb = true;
+                return;
+            }
+            if batch.relist {
+                relist = true;
+                return;
+            }
+            if st.model.is_none() {
+                st.watch.defer(batch);
+                return;
+            }
+            begin_apply(hwnd, st, batch.events);
+            return;
+        }
+    });
+    if climb {
+        climb_away(hwnd);
+    } else if relist {
+        begin_relist(hwnd);
+    }
+}
+
+fn begin_apply(hwnd: HWND, st: &mut State, events: Vec<delta::DirEvent>) {
+    let Some(model) = st.model.as_ref() else {
+        st.watch.defer(watch::Incoming { generation: st.watch.generation(), relist: false, gone: false, events });
+        return;
+    };
+    let rows = watch::records_of(model.listing());
+    let sort = st.sort;
+    let filter = st.filter.clone();
+    let generation = st.watch.generation();
+    let epoch = st.watch.bump_epoch();
+    let dir = st.path.clone();
+    st.watch.set_applying(true);
+    watch::spawn_apply(dir, rows, events, sort, filter, generation, epoch, hwnd.0 as isize, st.watch.apply_slot());
+}
+
+fn begin_relist(hwnd: HWND) {
+    let job = with_state(hwnd, |st| {
+        let path = st.path.clone();
+        if path.is_empty() {
+            st.watch.set_applying(false);
+            return None;
+        }
+        st.watch.restart(hwnd, &path);
+        st.watch.mark_relisting();
+        st.listing_done = false;
+        st.inflight = None;
+        st.pending = false;
+        st.queued = None;
+        let generation = st.generation.bump();
+        Some(crate::pane::native::enumerate::ListingRequest {
+            dir: PathBuf::from(path),
+            generation,
+            token: st.generation.token(),
+            hwnd: hwnd.0 as isize,
+            msg: WM_NATIVE_ENUM,
+            slot: Arc::clone(&st.enum_slot),
+            timing: StreamTiming::standard(),
+            limits: ReadLimits::standard(),
+            t0: st.t0,
+            #[cfg(test)]
+            on_item: None,
+        })
+    });
+    if let Some(job) = job.flatten() {
+        let _ = crate::pane::native::enumerate::request_listing(job);
+    }
+}
+
+fn install_kept(hwnd: HWND, st: &mut State, model: ListModel, carried: Option<delta::Change>) -> watch::DeltaPaint {
+    let old_names = row_names(st);
+    let focus_name = focus_name_of(st);
+    let top_name = top_anchor_name(st);
+    let old_item_top = old_names.iter().position(|name| name.eq_ignore_ascii_case(&top_name)).unwrap_or(0);
+    let grouped = st.grouped();
+    let icon = st.icon();
+    let screen = if grouped && icon { item_screen(st, &top_name) } else { 0 };
+    let visual_off = if grouped && !icon { visual_offset(st, &top_name) } else { 0 };
+    let old_recs = st.model.as_ref().map(|model| watch::records_of(model.listing())).unwrap_or_default();
+    st.model = Some(model);
+    let new_recs = st.model.as_ref().map(|model| watch::records_of(model.listing())).unwrap_or_default();
+    let (refresh, dropped, renames) = match carried {
+        Some(change) => (change.refresh, change.dropped, change.renames),
+        None => delta::diff_records(&old_recs, &new_recs),
+    };
+    rebuild_rows(st);
+    let new_names = row_names(st);
+    let (focus_i, top_i) = delta::place(&old_names, &new_names, &focus_name, &top_name, &renames);
+    let new_item_top = if st.rows.is_empty() {
+        st.focus = 0;
+        st.top = 0;
+        st.scroll_y = 0;
+        0
+    } else {
+        st.focus = focus_i.min(st.rows.len() - 1);
+        let top_i = top_i.min(st.rows.len() - 1);
+        if grouped && icon {
+            ensure_flow(hwnd, st);
+            if let Some((_, y)) = st.flow.item_origin(top_i) {
+                let g = icon_geom(hwnd, st);
+                st.scroll_y = group::clamp_scroll(y.saturating_sub(screen), st.flow.content_h(), g.body_h);
+            }
+            st.top = top_i;
+        } else if grouped {
+            ensure_flow(hwnd, st);
+            let visual = st.flow.detail_row_of_item(top_i).unwrap_or(0);
+            let page = body_page(hwnd, st.dpi);
+            st.top = layout::clamp_top(visual.saturating_sub(visual_off), st.flow.detail_len(), page);
+        } else if icon {
+            let g = icon_geom(hwnd, st);
+            st.top = grid::clamp_top(top_i, st.rows.len(), g.grid.columns.max(1), g.page_rows);
+        } else {
+            let page = body_page(hwnd, st.dpi);
+            st.top = layout::clamp_top(top_i, st.rows.len(), page);
+        }
+        top_i
+    };
+    let page = visible_page(hwnd, st);
+    let plan = delta::paint_plan(&old_names, &new_names, old_item_top, new_item_top, page, &refresh);
+    let mut full = plan.full;
+    let mut rows = plan.rows;
+    if grouped && (full || !rows.is_empty()) {
+        full = true;
+        rows.clear();
+    }
+    watch::DeltaPaint { full, rows, refresh, dropped, path: st.path.clone() }
+}
+
+fn row_names(st: &State) -> Vec<String> {
+    let Some(model) = st.model.as_ref() else { return Vec::new() };
+    st.rows.iter().filter_map(|&index| model.listing().name(index as usize)).collect()
+}
+
+fn top_anchor_name(st: &State) -> String {
+    if st.rows.is_empty() {
+        return String::new();
+    }
+    let index = if st.grouped() && !st.icon() {
+        let mut found = None;
+        let end = st.flow.detail_len().max(st.top.saturating_add(1));
+        for visual in st.top..end {
+            if let Place::Item(item) = st.flow.place_details(visual) {
+                found = Some(item);
+                break;
+            }
+        }
+        found.unwrap_or(st.top.min(st.rows.len() - 1))
+    } else if st.grouped() && st.icon() {
+        let h = st.flow.cell_h.max(1);
+        st.flow.items_in_y(st.scroll_y, st.scroll_y.saturating_add(h)).first().copied().unwrap_or(st.focus.min(st.rows.len() - 1))
+    } else {
+        st.top.min(st.rows.len() - 1)
+    };
+    st.model.as_ref().and_then(|model| st.rows.get(index).and_then(|&row| model.listing().name(row as usize))).unwrap_or_default()
+}
+
+fn visual_offset(st: &State, name: &str) -> usize {
+    let Some(item) = find_name(st, name) else { return 0 };
+    st.flow.detail_row_of_item(item).unwrap_or(st.top).saturating_sub(st.top)
+}
+
+fn item_screen(st: &State, name: &str) -> i32 {
+    let Some(item) = find_name(st, name) else { return 0 };
+    let Some((_, y)) = st.flow.item_origin(item) else { return 0 };
+    y - st.scroll_y
+}
+
+fn visible_page(hwnd: HWND, st: &State) -> usize {
+    if st.icon() && !st.grouped() {
+        let g = icon_geom(hwnd, st);
+        let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, st.rows.len());
+        range.end.saturating_sub(range.start).max(1)
+    } else if st.icon() {
+        let g = icon_geom(hwnd, st);
+        g.page_rows.saturating_mul(g.grid.columns.max(1)).max(1)
+    } else {
+        body_page(hwnd, st.dpi).max(1)
+    }
+}
+
+fn present_delta(hwnd: HWND, paint: watch::DeltaPaint) {
+    icons::forget(&paint.path, &paint.dropped);
+    icons::forget(&paint.path, &paint.refresh);
+    thumbs::forget(&paint.path, &paint.dropped);
+    if paint.full {
+        invalidate_full(hwnd, "data");
+    } else if !paint.rows.is_empty() {
+        let rows: Vec<Option<usize>> = paint.rows.into_iter().map(Some).collect();
+        invalidate_rows(hwnd, &rows, "data");
+    }
+    let refresh = paint.refresh;
+    let wanted = with_state(hwnd, |st| {
+        let hit = refresh.iter().any(|name| find_name(st, name).is_some());
+        if hit {
+            st.icon_force = true;
+        }
+        hit
+    })
+    .unwrap_or(false);
+    if wanted {
+        schedule_icons(hwnd);
+    }
+    sync_bars(hwnd);
+    unsafe { crate::update_status() };
+}
+
+fn climb_away(hwnd: HWND) {
+    let Some((pane, path)) = with_state(hwnd, |st| {
+        let pane = st.pane;
+        let path = st.path.clone();
+        st.watch.stop();
+        (pane, path)
+    }) else {
+        return;
+    };
+    let up = crate::pane::near_dir(&path, |candidate| std::fs::metadata(candidate).map(|meta| meta.is_dir()));
+    let Some(up) = up else {
+        with_state(hwnd, |st| {
+            st.failed = true;
+            st.complete = true;
+            st.rows.clear();
+            st.model = None;
+        });
+        invalidate_full(hwnd, "data");
+        unsafe { crate::update_status() };
+        return;
+    };
+    if up.eq_ignore_ascii_case(&path) {
+        return;
+    }
+    let leaf = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("").to_string();
+    unsafe {
+        crate::app(|app| crate::pane::gone_note(app, &path, &up));
+        crate::update_status();
+    }
+    if !leaf.is_empty() {
+        set_recall(open::Recall::reveal(leaf));
+    }
+    if unsafe { !crate::navigate(pane, &up) } {
+        clear_recall();
     }
 }
 

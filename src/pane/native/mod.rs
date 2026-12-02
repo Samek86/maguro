@@ -5,6 +5,7 @@
 //! directory: [`enumerate`] posts snapshots and [`model`] sorts them.
 
 mod counters;
+mod delta;
 mod textcache;
 pub(crate) mod enumerate;
 pub(crate) mod icons;
@@ -19,6 +20,7 @@ mod open;
 mod paint;
 mod route;
 pub(crate) mod timing;
+mod watch;
 mod win;
 
 pub(crate) use counters::{arm as arm_counters, armed, reset as reset_counters, snapshot as counter_snapshot};

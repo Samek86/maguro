@@ -386,6 +386,10 @@ impl IndexCache {
         self.path.insert(key, slot);
     }
 
+    fn forget_path(&mut self, key: &str) {
+        self.path.remove(key);
+    }
+
     fn insert_cloud(&mut self, mask: u32, overlay: u8) {
         self.cloud.insert(mask, overlay);
     }
@@ -618,9 +622,35 @@ impl Book {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.high.len() + self.low.len()
     }
+
+    fn drop_paths(&mut self, keys: &[String]) -> u64 {
+        let mut dropped = 0;
+        dropped += drop_paths_in(&mut self.high, &mut self.pending, keys);
+        dropped += drop_paths_in(&mut self.low, &mut self.pending, keys);
+        dropped
+    }
+}
+
+fn drop_paths_in(queue: &mut VecDeque<Job>, pending: &mut HashSet<String>, keys: &[String]) -> u64 {
+    let mut kept = VecDeque::new();
+    let mut dropped = 0u64;
+    while let Some(job) = queue.pop_front() {
+        let hit = match &job.kind {
+            Work::Path { path } => keys.iter().any(|key| path.eq_ignore_ascii_case(key)),
+            _ => false,
+        };
+        if hit {
+            pending.remove(&job.dedup);
+            dropped += 1;
+        } else {
+            kept.push_back(job);
+        }
+    }
+    *queue = kept;
+    dropped
 }
 
 impl Default for Book {
@@ -691,6 +721,19 @@ fn ensure_pool() {
             let _ = std::thread::Builder::new().name(format!("maguro-icon-{i}")).spawn(worker);
         }
     });
+}
+
+/// Drop path-scoped icons and queued lookups for names that left the folder or changed.
+pub(crate) fn forget(dir: &str, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let keys: Vec<String> = names.iter().map(|name| child_path(dir, name).to_ascii_lowercase()).collect();
+    let mut rt = runtime();
+    for key in &keys {
+        rt.index.forget_path(key);
+    }
+    rt.dropped += rt.book.drop_paths(&keys);
 }
 
 /// Drop queued work for the previous view. The next [`request`] sets the window.

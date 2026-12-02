@@ -15,7 +15,8 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::SetEvent;
 
 pub(crate) use model::WatchJson;
-use model::{leaf_name, parent_of, same_path, AddFail, Book, Burst, ChangeKind, Follow, Status, MAX_WATCHES};
+pub(crate) use model::{parse_named, ChangeKind, NamedChange};
+use model::{leaf_name, parent_of, same_path, AddFail, Book, Burst, Follow, Status, MAX_WATCHES};
 
 use crate::imports::*;
 
