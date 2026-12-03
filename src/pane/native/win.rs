@@ -25,9 +25,10 @@ use crate::pane::native::kind::{self, list_kind, ListKind};
 use crate::pane::native::grid::{self, Mode};
 use crate::pane::native::group::{self, Flow, GroupKey, GroupSpec, Place, SlotKey};
 use crate::pane::native::layout::{
-    self, anchor_row, autofit_span, clamp_hscroll, clamp_top, content_width, hit_test, hover_rows, invalidate_rects, list_colors, metrics, next_sort, page_rows, row_invalidate_rect, row_look,
-    row_style, rows_touching, scroll_paint, update_covers_most, visible_band, wheel_rows, BlitBand, FullReason, Hit, PxRect, ScrollBox, ScrollPaint,
+    self, anchor_row, autofit_span, clamp_hscroll, clamp_top, hit_shown, hit_test, hover_rows, invalidate_rects, list_colors, metrics, next_sort, page_rows, row_invalidate_rect, row_look, row_style,
+    rows_touching, scroll_paint, shown_width, update_covers_most, visible_band, wheel_rows, BlitBand, FullReason, Hit, PxRect, ScrollBox, ScrollPaint,
 };
+use crate::pane::native::snap;
 use crate::pane::native::model::{request_model, Column, ListModel, ModelRequest, ModelSlot, SortSpec};
 use crate::pane::native::paint::{Frame, GroupHeaderPaint, Renderer, RowPaint};
 use crate::pane::native::open;
@@ -75,6 +76,17 @@ struct State {
     top: usize,
     scroll_x: i32,
     widths: [i32; 4],
+    /// Visible columns in on-screen order. Empty is treated as every column.
+    shown: Vec<Column>,
+    /// Mode and icon from the snap just applied. Cleared when the user changes the view,
+    /// so the shell pair is what gets stored.
+    echo_mode: Option<(i32, i32)>,
+    /// A header drag finished. The next remember merges widths into the stored column string.
+    columns_dirty: bool,
+    /// A header click changed the sort.
+    sort_dirty: bool,
+    /// Stored group text this list cannot draw. Echoed so a poll does not clear it.
+    group_echo: Option<String>,
     drag: Option<ColDrag>,
     wheel: i32,
     /// Selected listing indexes. Focus stays in `focus` (a view index).
@@ -174,6 +186,11 @@ impl State {
             top: 0,
             scroll_x: 0,
             widths: layout::default_widths(dpi),
+            shown: layout::COLUMNS.to_vec(),
+            echo_mode: None,
+            columns_dirty: false,
+            sort_dirty: false,
+            group_echo: None,
             drag: None,
             wheel: 0,
             sel: select::Selection::new(),
@@ -837,6 +854,11 @@ fn publish_folder(pane: usize, path: &str, list: HWND) {
     let place = crate::classify_ui(path);
     crate::pane_here(pane, path, place);
     unsafe { crate::find_retarget(pane) };
+    let plan = crate::open_view_for(pane, path);
+    apply_folder_view(pane, plan.mode, plan.icon, plan.columns.as_deref(), plan.group.as_deref());
+    if crate::folderview::is_dirty() {
+        unsafe { crate::note_folder_views() };
+    }
 }
 
 fn start_listing(hwnd: HWND, path: &str) {
@@ -1488,7 +1510,7 @@ fn hscroll_key(hwnd: HWND, delta: i32) {
     with_state(hwnd, |st| {
         let mut rc = RECT::default();
         let _ = unsafe { GetClientRect(hwnd, &mut rc) };
-        st.scroll_x = clamp_hscroll(st.scroll_x + delta, content_width(&st.widths), rc.right);
+        st.scroll_x = clamp_hscroll(st.scroll_x + delta, column_span(st), rc.right);
     });
     sync_bars(hwnd);
     invalidate_full(hwnd, "scroll");
@@ -1544,9 +1566,17 @@ fn on_mode_wheel(hwnd: HWND, delta: i32) {
 }
 
 fn apply_mode(hwnd: HWND, mode: Mode) {
+    place_mode(hwnd, mode, true);
+}
+
+/// `user` remembers the change. A folder-view apply passes false so the apply itself is not stored again.
+fn place_mode(hwnd: HWND, mode: Mode, user: bool) {
     let pane = with_state(hwnd, |st| {
         if st.view == mode {
             return None;
+        }
+        if user {
+            st.echo_mode = None;
         }
         st.view = mode;
         st.scroll_x = 0;
@@ -1581,16 +1611,48 @@ fn apply_mode(hwnd: HWND, mode: Mode) {
     })
     .flatten();
     if let Some(pane) = pane {
-        let (shell_mode, icon) = mode.shell();
-        crate::app(|app| {
-            if pane < app.s.views.len() {
-                app.s.views[pane] = (shell_mode, icon);
+        if user {
+            let remember = crate::app(|app| app.s.remember_views);
+            if !remember {
+                let (shell_mode, icon) = mode.shell();
+                crate::app(|app| {
+                    if pane < app.s.views.len() {
+                        app.s.views[pane] = (shell_mode, icon);
+                    }
+                });
             }
-        });
+            fill_builtin_if_needed(hwnd, pane, mode);
+            unsafe { crate::save_view(pane) };
+        }
     }
     invalidate_full(hwnd, "view");
     sync_bars(hwnd);
     let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+/// Details with no column list yet gets Name, Date modified, Size, the same set the shell path stores.
+fn fill_builtin_if_needed(hwnd: HWND, pane: usize, mode: Mode) {
+    if mode != Mode::Details {
+        return;
+    }
+    let empty = crate::app(|app| {
+        let path = app.s.paths.get(pane).cloned().unwrap_or_default();
+        if !crate::is_fs(&path) {
+            return false;
+        }
+        match app.panes.get(pane).and_then(|slot| slot.as_ref()).and_then(|slot| slot.view_watch.as_ref()) {
+            Some(watch) => watch.applied.columns.is_empty(),
+            None => app.s.cols.get(pane).is_none_or(|cols| cols.is_empty()),
+        }
+    });
+    if !empty {
+        return;
+    }
+    let text = crate::folderview::default_details_columns();
+    with_state(hwnd, |st| {
+        snap::apply_columns(&mut st.widths, &mut st.shown, &mut st.sort, &text);
+        st.columns_dirty = true;
+    });
 }
 
 /// The pane's drawn mode, as the shell `(mode, icon size)` pair. `None` when this hwnd is not showing.
@@ -1599,7 +1661,7 @@ pub(crate) fn mode_pair(pane: usize) -> Option<(i32, i32)> {
     with_state(hwnd, |st| st.view.shell())
 }
 
-/// View menu and the harness. Session memory only: folder-view persistence is a later change.
+/// View menu and the harness. A change is remembered with the folder when that setting is on.
 pub(crate) fn set_pane_mode(pane: usize, mode: Mode) -> bool {
     if !showing(pane) {
         return false;
@@ -1609,6 +1671,120 @@ pub(crate) fn set_pane_mode(pane: usize, mode: Mode) -> bool {
         return false;
     }
     apply_mode(hwnd, mode);
+    true
+}
+
+/// Draw a folder view that was chosen the same way the Explorer list chooses one.
+/// Does not write folder-views.json. `mode`/`icon` of 0 leave the current mode in place
+/// when this list cannot draw that shell mode; the echo still matches the snap.
+pub(crate) fn apply_folder_view(pane: usize, mode: i32, icon: i32, columns: Option<&str>, group: Option<&str>) {
+    let hwnd = native_hwnd(pane);
+    if hwnd.0.is_null() {
+        return;
+    }
+    let place = grid::from_shell(mode, icon);
+    with_state(hwnd, |st| {
+        st.echo_mode = Some((mode, icon));
+        st.columns_dirty = false;
+        st.sort_dirty = false;
+        st.group_echo = None;
+        if let Some(text) = columns {
+            if !text.is_empty() {
+                snap::apply_columns(&mut st.widths, &mut st.shown, &mut st.sort, text);
+            }
+        }
+        if let Some(text) = group {
+            snap::assign_group(&mut st.group, &mut st.group_echo, text);
+        }
+    });
+    if let Some(mode) = place {
+        place_mode(hwnd, mode, false);
+    } else {
+        invalidate_full(hwnd, "view");
+        sync_bars(hwnd);
+    }
+}
+
+/// What a poll should treat as the live view. Unedited fields stay equal to the applied snap.
+pub(crate) fn live_snap(pane: usize) -> Option<crate::folderview::ViewSnap> {
+    let hwnd = native_hwnd(pane);
+    let applied = crate::app(|app| {
+        app.panes.get(pane).and_then(|slot| slot.as_ref()).and_then(|slot| slot.view_watch.as_ref()).map(|watch| watch.applied.clone())
+    });
+    with_state(hwnd, |st| {
+        let (mode, icon) = st.echo_mode.unwrap_or_else(|| st.view.shell());
+        let columns = match applied.as_ref() {
+            Some(snap) => snap::live_columns(&snap.columns, shown_of(st), &st.widths, st.sort, st.columns_dirty, st.sort_dirty),
+            None => snap::text_from_shown(shown_of(st), &st.widths, Some(st.sort)),
+        };
+        let group = snap::live_group(st.group, st.group_echo.as_deref());
+        crate::folderview::ViewSnap { mode, icon, columns, group }
+    })
+}
+
+/// The stored snap now matches the screen. Later polls echo it instead of rebuilding it.
+pub(crate) fn accept_saved(pane: usize) {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| {
+        st.columns_dirty = false;
+        st.sort_dirty = false;
+        if st.echo_mode.is_none() {
+            st.echo_mode = Some(st.view.shell());
+        }
+    });
+}
+
+pub(crate) struct ViewTouch {
+    pub columns: bool,
+    pub sort: bool,
+    pub mode: bool,
+}
+
+pub(crate) fn view_touch(pane: usize) -> ViewTouch {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| ViewTouch { columns: st.columns_dirty, sort: st.sort_dirty, mode: st.echo_mode.is_none() }).unwrap_or(ViewTouch { columns: false, sort: false, mode: false })
+}
+
+/// Header-click equivalent: one sort column, then the normal remember path.
+pub(crate) fn user_sort(pane: usize, id: &str, descending: bool) -> bool {
+    let Some(column) = snap::column_from_id(id) else { return false };
+    let hwnd = native_hwnd(pane);
+    let ok = with_state(hwnd, |st| {
+        let direction = if descending { crate::pane::native::model::Direction::Descending } else { crate::pane::native::model::Direction::Ascending };
+        st.sort = snap::sort_of(column, direction);
+        st.sort_dirty = true;
+        true
+    })
+    .unwrap_or(false);
+    if !ok {
+        return false;
+    }
+    kick_model(hwnd);
+    invalidate_header(hwnd, "sort");
+    unsafe { crate::save_view(pane) };
+    true
+}
+
+/// Header-drag equivalent: one column's pixel width, then the normal remember path.
+pub(crate) fn user_column_width(pane: usize, id: &str, px: i32) -> bool {
+    let Some(column) = snap::column_from_id(id) else { return false };
+    if px <= 0 {
+        return false;
+    }
+    let hwnd = native_hwnd(pane);
+    let ok = with_state(hwnd, |st| {
+        let slot = layout::col_index(column);
+        st.widths[slot] = px;
+        st.columns_dirty = true;
+        true
+    })
+    .unwrap_or(false);
+    if !ok {
+        return false;
+    }
+    invalidate_full(hwnd, "size");
+    sync_bars(hwnd);
+    unsafe { crate::save_view(pane) };
     true
 }
 
@@ -2732,7 +2908,10 @@ fn kill_band_timer(hwnd: HWND) {
 
 fn on_up(hwnd: HWND) {
     let acted = with_state(hwnd, |st| {
-        st.drag = None;
+        let dragged = st.drag.take().is_some();
+        if dragged {
+            st.columns_dirty = true;
+        }
         let effect = st.pointer.up();
         let rect = st.band_drawn.take();
         let rows = match effect {
@@ -2742,11 +2921,11 @@ fn on_up(hwnd: HWND) {
             }
             _ => Vec::new(),
         };
-        (rows, rect)
+        (rows, rect, dragged, st.pane)
     });
     kill_band_timer(hwnd);
     unsafe { let _ = ReleaseCapture(); }
-    let Some((rows, rect)) = acted else { return };
+    let Some((rows, rect, dragged, pane)) = acted else { return };
     if !rows.is_empty() {
         invalidate_rows(hwnd, &rows, "select");
     }
@@ -2754,27 +2933,39 @@ fn on_up(hwnd: HWND) {
         invalidate_band(hwnd, rect);
     }
     refresh_chrome(hwnd);
+    if dragged {
+        unsafe { crate::save_view(pane) };
+    }
 }
 
 fn on_capture_lost(hwnd: HWND) {
     let acted = with_state(hwnd, |st| {
-        st.drag = None;
+        let dragged = st.drag.take().is_some();
+        if dragged {
+            st.columns_dirty = true;
+        }
+        let pane = st.pane;
         if st.pointer.cancel() != Effect::BandCancel {
-            return None;
+            return Some((dragged, pane, None));
         }
         let before = st.sel.clone();
         st.sel = st.band_base.clone();
         let rows = diff_tokens(hwnd, st, &before);
         let rect = st.band_drawn.take();
-        Some((rows, rect))
+        Some((dragged, pane, Some((rows, rect))))
     });
     kill_band_timer(hwnd);
-    let Some(Some((rows, rect))) = acted else { return };
-    if !rows.is_empty() {
-        invalidate_rows(hwnd, &rows, "select");
+    let Some((dragged, pane, band)) = acted.flatten() else { return };
+    if let Some((rows, rect)) = band {
+        if !rows.is_empty() {
+            invalidate_rows(hwnd, &rows, "select");
+        }
+        if let Some(rect) = rect {
+            invalidate_band(hwnd, rect);
+        }
     }
-    if let Some(rect) = rect {
-        invalidate_band(hwnd, rect);
+    if dragged {
+        unsafe { crate::save_view(pane) };
     }
 }
 
@@ -3700,6 +3891,7 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
                 st.down = Some(open::Press::Empty);
                 if route::route(Gesture::Header) == Route::Handle {
                     st.sort = next_sort(st.sort, column);
+                    st.sort_dirty = true;
                     st.pending = true;
                     header = true;
                 }
@@ -3758,8 +3950,14 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
     }
     let resort = with_state(hwnd, |st| st.pending && st.drag.is_none()).unwrap_or(false);
     if resort {
-        with_state(hwnd, |st| st.pending = false);
+        let pane = with_state(hwnd, |st| {
+            st.pending = false;
+            st.pane
+        });
         kick_model(hwnd);
+        if let Some(pane) = pane {
+            unsafe { crate::save_view(pane) };
+        }
     }
     if resize {
         invalidate_full(hwnd, "size");
@@ -3801,7 +3999,14 @@ fn on_double(hwnd: HWND, (x, y): (i32, i32)) {
     });
     if let Some(index) = fit {
         fit_column(hwnd, index);
+        let pane = with_state(hwnd, |st| {
+            st.columns_dirty = true;
+            st.pane
+        });
         invalidate_full(hwnd, "size");
+        if let Some(pane) = pane {
+            unsafe { crate::save_view(pane) };
+        }
         return;
     }
     if let Some(row) = open_at {
@@ -3993,7 +4198,7 @@ fn on_hscroll(hwnd: HWND, code: u32) {
         let mut rc = RECT::default();
         let _ = unsafe { GetClientRect(hwnd, &mut rc) };
         let view = rc.right;
-        let content = content_width(&st.widths);
+        let content = column_span(st);
         let page = (view / 2).max(16);
         let delta = if bar_is(code, SB_THUMBTRACK) || bar_is(code, SB_THUMBPOSITION) {
             let mut info = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_TRACKPOS, ..Default::default() };
@@ -4146,7 +4351,7 @@ fn sync_bars(hwnd: HWND) {
             info.nMax = max;
             info.nPos = pos;
             unsafe { SetScrollInfo(hwnd, SB_VERT, &info, true) };
-            let content = content_width(&st.widths);
+            let content = column_span(st);
             st.scroll_x = clamp_hscroll(st.scroll_x, content, rc.right);
             info.nMax = (content - 1).max(0);
             info.nPage = rc.right.max(1) as u32;
@@ -4174,7 +4379,7 @@ fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
         }
         let m = metrics(st.dpi);
         if y < m.header_h {
-            return hit_test(x, y, st.scroll_x, st.top, &m, &st.widths, st.flow.detail_len());
+            return hit_columns(st, x, y, st.flow.detail_len());
         }
         return match st.flow.detail_hit(y, m.header_h, m.row_h, st.top) {
             Place::Header(band) => Hit::Group(band),
@@ -4190,8 +4395,24 @@ fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
         };
     }
     let _ = hwnd;
+    hit_columns(st, x, y, st.rows.len())
+}
+
+fn shown_of(st: &State) -> &[Column] {
+    if st.shown.is_empty() { layout::COLUMNS.as_slice() } else { st.shown.as_slice() }
+}
+
+fn column_span(st: &State) -> i32 {
+    shown_width(&st.widths, shown_of(st))
+}
+
+fn hit_columns(st: &State, x: i32, y: i32, count: usize) -> Hit {
     let m = metrics(st.dpi);
-    hit_test(x, y, st.scroll_x, st.top, &m, &st.widths, st.rows.len())
+    let shown = shown_of(st);
+    if shown == layout::COLUMNS.as_slice() {
+        return hit_test(x, y, st.scroll_x, st.top, &m, &st.widths, count);
+    }
+    hit_shown(x, y, st.scroll_x, st.top, &m, &st.widths, shown, count)
 }
 
 fn cursor_on_divider(hwnd: HWND) -> bool {
@@ -5111,6 +5332,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
         rows,
         view_top: st.top,
         widths: st.widths,
+        shown: shown_of(st).to_vec(),
         scroll_x: if icon_view { 0 } else { st.scroll_x },
         header_h: if icon_view { 0 } else { m.header_h },
         row_h: g.as_ref().map(|g| g.cell_h).unwrap_or(m.row_h),
@@ -5470,6 +5692,7 @@ pub(crate) fn set_pane_group(pane: usize, spec: GroupSpec) -> bool {
     let ok = with_state(hwnd, |st| {
         let focus = st.rows.get(st.focus).copied();
         st.group = spec;
+        st.group_echo = None;
         apply_group(st, focus);
         st.flow.cell_w = 0;
         ensure_flow(hwnd, st);
@@ -5490,6 +5713,7 @@ pub(crate) fn set_pane_group(pane: usize, spec: GroupSpec) -> bool {
         invalidate_full(hwnd, "group");
         sync_bars(hwnd);
         schedule_icons(hwnd);
+        unsafe { crate::save_view(pane) };
     }
     ok
 }
@@ -5522,6 +5746,21 @@ pub(crate) fn channel_group(hwnd: HWND, text: &str) -> std::result::Result<Chann
     }
     flush_list(hwnd);
     channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+fn detail_columns(st: &State) -> Vec<serde_json::Value> {
+    let dpi = st.dpi.max(1);
+    shown_of(st)
+        .iter()
+        .map(|column| {
+            let width = st.widths[layout::col_index(*column)];
+            serde_json::json!({
+                "id": snap::column_id(*column),
+                "width_px": width,
+                "width_dip": width * 96 / dpi,
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
@@ -5600,6 +5839,10 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
             "menu": crate::context_menu_state(),
             "native": true,
             "kind": "native",
+            "view": st.view.name(),
+            "sort": snap::column_id(st.sort.column),
+            "sort_dir": if st.sort.direction == crate::pane::native::model::Direction::Ascending { "asc" } else { "desc" },
+            "detail_columns": detail_columns(st),
             "rename": rename_state(hwnd),
             "cut": super::clip::cut_names(&st.path),
             "clipboard": clip_count,

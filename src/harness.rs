@@ -348,7 +348,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -639,6 +639,8 @@ fn dispatch_ui(line: &str) -> String {
         "navigate" => navigate_reply(&value),
         "scroll" => scroll_reply(&value),
         "view" => view_reply(&value),
+        "column" => column_reply(&value),
+        "sort" => sort_reply(&value),
         "state" => state_reply(),
         "status" => status_reply(),
         "preview" => preview_reply(&value),
@@ -1189,6 +1191,15 @@ fn view_reply(value: &Value) -> String {
     let Some(mode) = value.get("mode").and_then(|item| item.as_str()).filter(|mode| !mode.is_empty()) else {
         return fail("view needs a mode");
     };
+    let pane = crate::active_pane();
+    if !showing(pane) {
+        let Some(native) = crate::pane::native::grid::parse(mode) else {
+            return fail("view mode must be details, small, medium, large, or extra");
+        };
+        let (shell_mode, icon) = native.shell();
+        unsafe { crate::commit_pane_view(pane, shell_mode, icon) };
+        return finish(json!({"kind": "explorer", "view": mode}));
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -1197,6 +1208,40 @@ fn view_reply(value: &Value) -> String {
         Ok(view) => finish(visible_body(&view)),
         Err(message) => fail(&message),
     }
+}
+
+fn sort_reply(value: &Value) -> String {
+    let Some(id) = value.get("id").and_then(|item| item.as_str()).filter(|id| !id.is_empty()) else {
+        return fail("sort needs an id");
+    };
+    let descending = value.get("dir").and_then(|item| item.as_str()).is_some_and(|dir| dir.eq_ignore_ascii_case("desc") || dir.eq_ignore_ascii_case("descending"));
+    let pane = crate::active_pane();
+    let ok = unsafe { crate::set_shown_sort(pane, id, descending) };
+    if !ok {
+        return fail("the sort could not be stored");
+    }
+    if showing(pane) {
+        return state_reply();
+    }
+    finish(json!({"kind": "explorer", "id": id, "dir": if descending { "desc" } else { "asc" }}))
+}
+
+fn column_reply(value: &Value) -> String {
+    let Some(id) = value.get("id").and_then(|item| item.as_str()).filter(|id| !id.is_empty()) else {
+        return fail("column needs an id");
+    };
+    let Some(width) = value.get("width").and_then(|item| item.as_i64()).filter(|width| *width > 0) else {
+        return fail("column needs a width");
+    };
+    let pane = crate::active_pane();
+    let ok = unsafe { crate::set_shown_column_width(pane, id, width as i32) };
+    if !ok {
+        return fail("the column width could not be stored");
+    }
+    if showing(pane) {
+        return state_reply();
+    }
+    finish(json!({"kind": "explorer", "id": id, "width": width}))
 }
 
 fn open_reply(value: &Value) -> String {
@@ -1443,6 +1488,11 @@ fn group_reply(value: &Value) -> String {
     let Some(key) = value.get("key").and_then(|item| item.as_str()).filter(|key| !key.is_empty()) else {
         return fail("group needs a key");
     };
+    let pane = crate::active_pane();
+    if !showing(pane) {
+        let ok = unsafe { crate::set_shown_group(pane, key) };
+        return if ok { finish(json!({"kind": "explorer", "group": key})) } else { fail("group needs none, name, date, type, or size") };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),

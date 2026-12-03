@@ -11,9 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-#[cfg(test)]
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{FILETIME, PROPERTYKEY, SYSTEMTIME};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK};
 use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows::Win32::System::Time::FileTimeToSystemTime;
@@ -110,15 +108,15 @@ pub(crate) fn parse_spec(text: &str) -> Option<GroupSpec> {
 }
 
 /// Shell group column text: `guid/pid=dir`, or empty when grouping is off.
-#[cfg(test)]
-fn to_group_text(spec: GroupSpec) -> String {
+/// Same shape the hosted list writes into folder-views.json.
+pub(crate) fn to_group_text(spec: GroupSpec) -> String {
     let Some(key) = property_key(spec.key) else { return String::new() };
     let dir = if spec.dir == GroupDir::Asc { 1 } else { -1 };
     format!("{:?}/{}={dir}", key.fmtid, key.pid)
 }
 
-#[cfg(test)]
-fn from_group_text(text: &str) -> GroupSpec {
+/// `""` and a property this list does not group by both become "not grouped".
+pub(crate) fn from_group_text(text: &str) -> GroupSpec {
     let text = text.trim();
     if text.is_empty() {
         return GroupSpec::default();
@@ -135,7 +133,6 @@ fn from_group_text(text: &str) -> GroupSpec {
     GroupSpec { key: which, dir: if dir >= 0 { GroupDir::Asc } else { GroupDir::Desc } }
 }
 
-#[cfg(test)]
 fn property_key(key: GroupKey) -> Option<PROPERTYKEY> {
     Some(match key {
         GroupKey::None => return None,
