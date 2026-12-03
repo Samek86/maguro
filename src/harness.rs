@@ -348,7 +348,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -640,6 +640,10 @@ fn dispatch_ui(line: &str) -> String {
         "scroll" => scroll_reply(&value),
         "view" => view_reply(&value),
         "state" => state_reply(),
+        "status" => status_reply(),
+        "preview" => preview_reply(&value),
+        "peek" => peek_reply(&value),
+        "pick" => pick_reply(&value),
         "open" => open_reply(&value),
         "up" => up_reply(),
         "group" => group_reply(&value),
@@ -1347,9 +1351,92 @@ fn state_reply() -> String {
         Err(message) => return fail(&message),
     };
     match channel_state(hwnd) {
-        Some(body) => finish(body),
+        Some(mut body) => {
+            if let Some(map) = body.as_object_mut() {
+                map.insert("status".into(), json!(crate::app(|app| app.status.clone())));
+            }
+            finish(body)
+        }
         None => fail("native list is not showing"),
     }
+}
+
+/// Status sentence, preview, and Quick Look. Refreshes the bar first so a
+/// background window, whose status timer is paused, still reports the selection.
+fn status_reply() -> String {
+    unsafe { crate::update_status() };
+    let (text, kind_native, peek_open, peek_name) = crate::app(|app| {
+        let pane = app.s.active;
+        let native = app.panes.get(pane).and_then(|slot| slot.as_ref()).is_some_and(|slot| slot.list.is_native());
+        (app.status.clone(), native, !app.peek.0.is_null(), app.peek_name.clone())
+    });
+    let (peek_path, peek_ready) = crate::peek_shown();
+    finish(json!({
+        "status": text,
+        "kind": kind_name(kind_native),
+        "preview": crate::preview_path(),
+        "preview_phase": crate::preview_phase(),
+        "peek": peek_path,
+        "peek_name": peek_name,
+        "peek_open": peek_open,
+        "peek_ready": peek_ready,
+    }))
+}
+
+fn preview_reply(value: &Value) -> String {
+    let want = value.get("on").and_then(|item| item.as_bool());
+    unsafe {
+        let on = crate::app(|app| app.s.preview_on);
+        match want {
+            Some(flag) if flag == on && flag => crate::run_preview(true),
+            Some(flag) if flag != on => crate::toggle_preview(),
+            None => crate::toggle_preview(),
+            _ => {}
+        }
+    }
+    status_reply()
+}
+
+/// Select one row through the list seam. `ctrl` adds. Used so the Explorer
+/// list, which has no drawn-list click target, can be compared with the same
+/// counts. The native list's click path is unchanged.
+fn pick_reply(value: &Value) -> String {
+    let Some(index) = value.get("index").and_then(|item| item.as_i64()) else {
+        return fail("pick needs an index");
+    };
+    if index < 0 || index > i32::MAX as i64 {
+        return fail("pick index is out of range");
+    }
+    let ctrl = value.get("ctrl").and_then(|item| item.as_bool()).unwrap_or(false);
+    let flags = if ctrl {
+        windows::Win32::UI::Shell::SVSI_SELECT.0 | windows::Win32::UI::Shell::SVSI_FOCUSED.0
+    } else {
+        windows::Win32::UI::Shell::SVSI_SELECT.0
+            | windows::Win32::UI::Shell::SVSI_DESELECTOTHERS.0
+            | windows::Win32::UI::Shell::SVSI_FOCUSED.0
+            | windows::Win32::UI::Shell::SVSI_ENSUREVISIBLE.0
+    };
+    let pane = crate::active_pane();
+    let ok = unsafe { crate::rows_at(pane).is_some_and(|rows| rows.select_index(index as i32, flags as u32).is_ok()) };
+    if !ok {
+        return fail("the row could not be selected");
+    }
+    status_reply()
+}
+
+fn peek_reply(value: &Value) -> String {
+    let close = value.get("close").and_then(|item| item.as_bool()).unwrap_or(false);
+    unsafe {
+        if close {
+            let hwnd = crate::app(|app| app.peek);
+            if !hwnd.0.is_null() {
+                crate::close_peek(hwnd);
+            }
+        } else {
+            crate::open_peek(crate::active_pane());
+        }
+    }
+    status_reply()
 }
 
 fn group_reply(value: &Value) -> String {
@@ -1543,7 +1630,14 @@ fn shot_reply(value: &Value) -> String {
             Ok(hwnd) => hwnd,
             Err(message) => return fail(&message),
         },
-        _ => return fail("target must be main or list"),
+        "peek" => {
+            let hwnd = crate::app(|app| app.peek);
+            if hwnd.0.is_null() {
+                return fail("quick look is not open");
+            }
+            hwnd
+        }
+        _ => return fail("target must be main, list, or peek"),
     };
     if !hwnd_owned(hwnd) {
         return fail("the target window is not part of this process");

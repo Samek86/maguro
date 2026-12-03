@@ -346,6 +346,18 @@ impl Selection {
         if self.all { !bit } else { bit }
     }
 
+    /// Identity of the set. The anchor is not part of it: moving the anchor
+    /// without changing which rows are selected does not change the status line.
+    pub(crate) fn stamp(&self) -> u64 {
+        let mut hash = 0xcbf29ce484222325u64;
+        hash = hash.wrapping_mul(0x100000001b3).wrapping_add(u64::from(self.all));
+        hash = hash.wrapping_mul(0x100000001b3).wrapping_add(self.len as u64);
+        for word in &self.bits {
+            hash = hash.wrapping_mul(0x100000001b3).wrapping_add(*word);
+        }
+        hash
+    }
+
     pub(crate) fn count_listing(&self) -> usize {
         let bits = popcount(&self.bits);
         if self.all { self.len.saturating_sub(bits) } else { bits }
@@ -811,6 +823,25 @@ mod tests {
         assert_eq!(sel.count_listing(), 1);
         assert!(sel.contains(50_000));
         assert!(!sel.contains(50_001));
+    }
+
+    #[test]
+    fn stamp_changes_only_when_the_set_changes() {
+        let mut sel = Selection::new();
+        sel.click_one(10, 1);
+        let first = sel.stamp();
+        assert_eq!(sel.stamp(), first);
+        sel.click_one(10, 2);
+        assert_ne!(sel.stamp(), first);
+        let picked = sel.stamp();
+        sel.set_anchor(Some(4));
+        assert_eq!(sel.stamp(), picked, "the anchor is not the selection");
+        sel.select_all(10);
+        let all = sel.stamp();
+        sel.select_all(10);
+        assert_eq!(sel.stamp(), all);
+        sel.toggle(10, 3);
+        assert_ne!(sel.stamp(), all);
     }
 
     #[test]

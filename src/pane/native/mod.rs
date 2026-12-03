@@ -36,7 +36,7 @@ pub(crate) use filedrop::{channel_drop_begin, channel_drop_commit, channel_drop_
 pub(crate) use enumerate::mark_ui_thread;
 pub(crate) use win::{
     begin_rename, begin_rename_named, captures, channel_drag, channel_focus, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_up, channel_view, fallback, flush_list, go_back, go_forward, go_parent, list_hwnd, list_proc, mode_pair, note_shell_arrival, on_clipboard, on_hidden_changed, on_key, open_folder, paint_if_pending, prime_native, rename_capture, rename_hwnd, set_rename_composition,
-    channel_group, channel_state, channel_toggle_group, pane_group, reload, restyle_all, row_count, select_view_flags, selected_child, selected_count, selected_focus, selected_folder, selected_neighbour, selected_paths, selected_total, name_selected, set_filter, set_pane_group, set_pane_mode, shell_deferred, showing, take_pending_top, wants_native, ChannelPick, ChannelScroll, ChannelView,
+    channel_group, channel_state, channel_toggle_group, focused_names, label_at, pane_group, reload, restyle_all, row_count, select_parsing_name, select_view_flags, selected_child, selected_count, selected_focus, selected_folder, selected_neighbour, selected_paths, selected_total, name_selected, set_filter, set_pane_group, set_pane_mode, shell_deferred, showing, status_snap, take_pending_top, wants_native, ChannelPick, ChannelScroll, ChannelView, ListedSize,
 };
 
 /// Direct2D and DirectWrite, once, on the UI thread, before the first folder.

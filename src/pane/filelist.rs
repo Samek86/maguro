@@ -246,6 +246,28 @@ impl FolderRows {
         self.shell()?.GetItem::<IShellItem>(index)
     }
 
+    /// Filesystem path and display name. The drawn list answers from its own
+    /// row, without creating a shell item.
+    pub(crate) unsafe fn label_at(&self, index: i32) -> Result<(String, String)> {
+        if let Some(pane) = self.native() {
+            return crate::pane::native::label_at(pane, index).ok_or_else(|| windows::core::Error::from(E_FAIL));
+        }
+        let it = self.item_at(index)?;
+        let path = it
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .ok()
+            .or_else(|| it.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok())
+            .map(|raw| crate::pwstr(raw))
+            .unwrap_or_default();
+        let name = it.GetDisplayName(SIGDN_NORMALDISPLAY).ok().map(|raw| crate::pwstr(raw)).filter(|name| !name.is_empty()).unwrap_or_else(|| {
+            std::path::Path::new(&path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone())
+        });
+        if path.is_empty() {
+            return Err(E_FAIL.into());
+        }
+        Ok((path, name))
+    }
+
     pub(crate) unsafe fn selection_state(&self, pidl: *const ITEMIDLIST) -> Result<u32> {
         if let Some(pane) = self.native() {
             let name = pidl_relative_name(pidl).ok_or_else(|| windows::core::Error::from(E_FAIL))?;

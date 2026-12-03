@@ -305,6 +305,9 @@ fn in_rect(r: RECT, x: i32, y: i32) -> bool {
 }
 
 unsafe fn focused_file(i: usize) -> (String, String) {
+    if super::native::showing(i) {
+        return super::native::focused_names(i).unwrap_or_default();
+    }
     let Some(fv) = super::filelist::rows_at(i) else { return (String::new(), String::new()) };
     let idx = fv.focused().unwrap_or(-1);
     if idx < 0 {
@@ -418,6 +421,31 @@ pub(crate) unsafe fn run_preview(force: bool) {
     }
     enqueue(Work { hwnd: key, gen, path, w: bw, h: bh, skip_handler: false });
     _ = InvalidateRect(Some(h), None, false);
+}
+
+/// Path the preview pane is showing. Empty when the pane is hidden or has no item.
+pub(crate) fn preview_path() -> String {
+    let (on, h) = app(|a| (a.s.preview_on, a.preview_hwnd));
+    if !on || h.0.is_null() {
+        return String::new();
+    }
+    slots().get(&key_of(h)).map(|slot| slot.path.clone()).unwrap_or_default()
+}
+
+/// `off`, `idle`, `opening`, `handler`, `shown`, or `empty`.
+pub(crate) fn preview_phase() -> &'static str {
+    let (on, h) = app(|a| (a.s.preview_on, a.preview_hwnd));
+    if !on || h.0.is_null() {
+        return "off";
+    }
+    match slots().get(&key_of(h)).map(|slot| slot.kind) {
+        Some(Kind::Idle) => "idle",
+        Some(Kind::Opening) => "opening",
+        Some(Kind::Handler) => "handler",
+        Some(Kind::Shown) => "shown",
+        Some(Kind::Empty) => "empty",
+        None => "idle",
+    }
 }
 
 pub(crate) unsafe fn preview_clear() {
