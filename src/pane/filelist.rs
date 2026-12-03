@@ -446,6 +446,18 @@ impl ShellRows {
     }
 }
 
+/// Empty-space menu for a folder the drawn list is showing.
+/// A folder `IContextMenu` has no Paste row. The shell view's background object does,
+/// and that is the menu Explorer shows on empty space. No window is created.
+pub(crate) unsafe fn background_menu_for(folder: &IShellFolder, owner: HWND) -> Option<IContextMenu> {
+    if let Ok(view) = folder.CreateViewObject::<IShellView>(owner) {
+        if let Ok(menu) = view.GetItemObject::<IContextMenu>(SVGIO_BACKGROUND) {
+            return Some(menu);
+        }
+    }
+    folder.CreateViewObject::<IContextMenu>(owner).ok()
+}
+
 #[cfg(test)]
 mod tests {
     /// Source paths, relative to `src/`, that may name the Explorer view.

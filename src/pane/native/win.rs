@@ -133,6 +133,8 @@ struct State {
     group_us: u64,
     /// Strips a grouped icon blit did not fully contain.
     pending_partials: Vec<PxRect>,
+    /// Cells that held an item and do not after the count dropped. The next paint fills them and draws no item.
+    pending_clear: Vec<PxRect>,
     /// Focus and scroll for the folder that is about to appear.
     recall: Option<open::Recall>,
     /// What the last button-down hit, so a header double-click cannot open a row.
@@ -203,6 +205,7 @@ impl State {
             hot_group: None,
             group_us: 0,
             pending_partials: Vec::new(),
+            pending_clear: Vec::new(),
             recall: None,
             down: None,
             right: None,
@@ -929,6 +932,9 @@ thread_local! {
     /// Posted harness keys do not update `GetKeyState`. The key messages themselves do.
     static KEY_CTRL: Cell<bool> = const { Cell::new(false) };
     static KEY_SHIFT: Cell<bool> = const { Cell::new(false) };
+    /// A chord this list handled. The character TranslateMessage posts for that
+    /// key must not become type-to-find. Cleared on the next keydown.
+    static EAT_CHAR: Cell<bool> = const { Cell::new(false) };
 }
 
 fn note_mod(vk: u16, down: bool) {
@@ -940,11 +946,20 @@ fn note_mod(vk: u16, down: bool) {
     }
 }
 
+fn eat_char() {
+    EAT_CHAR.with(|cell| cell.set(true));
+}
+
+fn take_eat_char() -> bool {
+    EAT_CHAR.with(|cell| cell.replace(false))
+}
+
 pub(crate) unsafe fn on_key(msg: &crate::imports::MSG) -> bool {
     if !captures(msg.hwnd) {
         return false;
     }
     let vk = msg.wParam.0 as u16;
+    EAT_CHAR.with(|cell| cell.set(false));
     note_mod(vk, true);
     let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
     let ctrl = down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get());
@@ -957,13 +972,18 @@ pub(crate) unsafe fn on_key(msg: &crate::imports::MSG) -> bool {
 fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat: bool) -> bool {
     let icon = with_state(hwnd, |st| st.icon()).unwrap_or(false);
     let banding = with_state(hwnd, |st| st.pointer.banding()).unwrap_or(false);
-    // Letters, F2, Del, and the clipboard chords return false so the app
-    // shortcut table sees them. A plain letter then arrives as WM_CHAR.
+    // Letters and F2 return false so the app shortcut table sees them.
+    // Copy, cut, paste, and delete are handled here and do not reach the
+    // hidden Explorer list.
     if crate::menu_is_open() {
         return true;
     }
     if !super::keys::eat_keydown(vk, ctrl, alt, shift, icon, banding) {
         if let Some(gesture) = app_gesture(vk, ctrl, alt, shift) {
+            if route::route(gesture) == Route::Handle {
+                return clip_key(hwnd, gesture, shift, repeat);
+            }
+            // Rename still belongs to the app handler.
             let _ = route::leaves_to_app(gesture);
         }
         return false;
@@ -1047,6 +1067,113 @@ fn app_gesture(vk: u16, ctrl: bool, alt: bool, shift: bool) -> Option<Gesture> {
         };
     }
     None
+}
+
+fn clip_key(hwnd: HWND, gesture: Gesture, shift: bool, repeat: bool) -> bool {
+    // Before any shell call. Those calls can pump, and the 'c' in Ctrl+C
+    // would otherwise become type-to-find.
+    eat_char();
+    match gesture {
+        Gesture::Copy | Gesture::Cut => {
+            if !repeat {
+                copy_selection(hwnd, gesture == Gesture::Cut);
+            }
+            true
+        }
+        Gesture::Paste => {
+            if let Some(pane) = with_state(hwnd, |st| st.pane) {
+                let started = unsafe { crate::paste_key(repeat, || crate::try_paste(pane)) };
+                if !started {
+                    unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+                }
+            }
+            true
+        }
+        Gesture::Delete => {
+            if !repeat {
+                if let Some(pane) = with_state(hwnd, |st| st.pane) {
+                    unsafe { crate::delete_selection(pane, shift) };
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn copy_selection(hwnd: HWND, cut: bool) {
+    let started = std::time::Instant::now();
+    let pack = with_state(hwnd, |st| {
+        let paths: Vec<String> = selected_paths_of(st, 1_000_000).into_iter().map(|(path, _)| path).collect();
+        (st.path.clone(), paths)
+    });
+    let Some((folder, paths)) = pack else {
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    };
+    let listed = started.elapsed().as_micros() as u64;
+    if paths.is_empty() {
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    }
+    let placing = std::time::Instant::now();
+    super::clip::begin_place();
+    let ok = unsafe { super::clip::place(&folder, &paths, cut, hwnd) };
+    super::clip::end_place();
+    super::clip::note_times(listed, placing.elapsed().as_micros() as u64);
+    if !ok {
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    }
+    apply_cut_diff();
+}
+
+fn selected_paths_of(st: &State, limit: usize) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for (view, id) in st.rows.iter().copied().enumerate() {
+        if out.len() >= limit {
+            break;
+        }
+        if st.sel.contains(id) {
+            if let Some(item) = child_path(st, view) {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+/// The clipboard changed. Grey only the rows that joined or left the cut set.
+pub(crate) fn on_clipboard() {
+    apply_cut_diff();
+}
+
+fn apply_cut_diff() {
+    let Some(diff) = (unsafe { super::clip::pull() }) else { return };
+    let changed = super::clip::affected(&diff.old, &diff.new);
+    if changed.is_empty() {
+        return;
+    }
+    let hwnds = crate::app(|app| {
+        app.panes.iter().flatten().filter(|pane| pane.list.is_native() && !pane.native_hwnd.0.is_null()).map(|pane| pane.native_hwnd).collect::<Vec<_>>()
+    });
+    for hwnd in hwnds {
+        let rows = with_state(hwnd, |st| cut_tokens(st, &changed)).unwrap_or_default();
+        if !rows.is_empty() {
+            invalidate_rows(hwnd, &rows, "cut");
+        }
+    }
+}
+
+fn cut_tokens(st: &State, paths: &std::collections::HashSet<String>) -> Vec<Option<usize>> {
+    let mut rows = Vec::new();
+    for (view, _) in st.rows.iter().copied().enumerate() {
+        let Some((path, _)) = child_path(st, view) else { continue };
+        if paths.contains(&path.trim_end_matches(['\\', '/']).to_ascii_lowercase()) {
+            rows.push(Some(paint_token(st, view)));
+        }
+    }
+    rows
 }
 
 /// This keydown plus any repeats of it already queued for this window.
@@ -1151,6 +1278,9 @@ fn mods_down() -> (bool, bool) {
 }
 
 fn on_char_unit(hwnd: HWND, unit: u16) {
+    if take_eat_char() {
+        return;
+    }
     crate::harness::note_char();
     let skip = IME_SKIP.with(|cell| cell.get());
     if skip > 0 {
@@ -1497,6 +1627,10 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             on_watch_shell(hwnd, wp, lp);
             LRESULT(0)
         }
+        super::clip::WM_NATIVE_BORN => {
+            on_born(hwnd);
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             on_move(hwnd, xy(lp), (wp.0 as u32) & MK_LBUTTON.0 != 0);
             LRESULT(0)
@@ -1572,6 +1706,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_KEYDOWN => {
             IME_SKIP.with(|cell| cell.set(0));
+            EAT_CHAR.with(|cell| cell.set(false));
             let vk = wp.0 as u16;
             note_mod(vk, true);
             // TrackPopupMenu has its own loop. Keys that land here are not menu keys.
@@ -3797,6 +3932,31 @@ fn invalidate_header(hwnd: HWND, why: &'static str) {
     unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
 }
 
+fn invalidate_clears(hwnd: HWND, rects: &[PxRect]) {
+    if rects.is_empty() {
+        return;
+    }
+    let skip = with_state(hwnd, |st| {
+        if st.paint_all {
+            return true;
+        }
+        mark_paint(st, "data", false);
+        false
+    })
+    .unwrap_or(true);
+    if skip {
+        return;
+    }
+    counters::note_invalidate();
+    for rect in rects {
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            continue;
+        }
+        let band = RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+        unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+    }
+}
+
 fn invalidate_rows(hwnd: HWND, rows: &[Option<usize>], why: &'static str) {
     let Some(rc) = client_box(hwnd) else { return };
     let rects = with_state(hwnd, |st| {
@@ -4279,6 +4439,13 @@ fn paint(hwnd: HWND) {
             if let Some(rect) = st.pointer.band_rect() {
                 clips.push(PxRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom });
             }
+            for rect in std::mem::take(&mut st.pending_clear) {
+                if rect.right > rect.left && rect.bottom > rect.top && !clips.contains(&rect) {
+                    clips.push(rect);
+                }
+            }
+        } else {
+            st.pending_clear.clear();
         }
         let frame = build_frame(hwnd, st, rc.right, rc.bottom, &rows);
         (frame, clips, all, header, why, rows.len())
@@ -4380,6 +4547,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
     let mut group_headers = Vec::new();
     if let Some(model) = st.model.as_ref() {
         let listing = model.listing();
+        let cuts = super::clip::names_in(&st.path);
         for &row in rows_to_draw {
             let (list_index, slot, placed, origin_x, origin_y) = if st.grouped() && st.icon() {
                 let Some((x, y)) = st.flow.item_origin(row) else { continue };
@@ -4427,6 +4595,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
             let selected = st.rows.get(list_index).is_some_and(|id| st.sel.contains(*id));
             let is_focus = st.focus == list_index && !st.rows.is_empty();
             let look = row_look(selected, focused, st.hover == Some(list_index));
+            let cut = cuts.contains(&name_text.to_ascii_lowercase());
             // The paint brushes use this same look. The call keeps the colour table live.
             let _ = row_style(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed), look);
             // Icon cells draw the name only. The date and size strings ask the locale per row.
@@ -4446,6 +4615,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
                 thumb_w,
                 thumb_h,
                 look,
+                cut,
                 focused: is_focus,
                 focus_live: focused,
                 slot,
@@ -4801,6 +4971,8 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
         let mut bar = scroll_info(st.top as i32, st.rows.len() as i32, page as u32);
         bar.fMask = SIF_POS | SIF_RANGE | SIF_PAGE;
         unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut bar); }
+        let (clip_count, clip_idlist, _) = unsafe { super::clip::snapshot() };
+        let (list_us, place_us) = super::clip::last_times();
         serde_json::json!({
             "path": view.path,
             "focus": if focused { serde_json::json!(view.focus) } else { serde_json::Value::Null },
@@ -4825,6 +4997,11 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
             "anchor_name": anchor_name(st).map(|name| serde_json::json!(name)).unwrap_or(serde_json::Value::Null),
             "menu": crate::context_menu_state(),
             "rename": rename_state(hwnd),
+            "cut": super::clip::cut_names(&st.path),
+            "clipboard": clip_count,
+            "idlist": clip_idlist,
+            "clip_list_us": list_us,
+            "clip_place_us": place_us,
         })
     })
 }
@@ -5275,6 +5452,49 @@ fn begin_relist(hwnd: HWND) {
     }
 }
 
+fn apply_born(hwnd: HWND, st: &mut State, born: &[String]) -> Option<(bool, Vec<usize>)> {
+    let mut views: Vec<usize> = born.iter().filter_map(|name| find_name(st, name)).collect();
+    views.sort_unstable();
+    views.dedup();
+    let &first = views.first()?;
+    let len = listing_len(st);
+    st.sel.clear();
+    for view in &views {
+        if let Some(&id) = st.rows.get(*view) {
+            st.sel.set_on(len, id);
+        }
+    }
+    st.focus = first;
+    if let Some(&id) = st.rows.get(first) {
+        st.sel.set_anchor(Some(id));
+    }
+    let top = st.top;
+    let y = st.scroll_y;
+    reveal_focus(hwnd, st);
+    Some((st.top != top || st.scroll_y != y, views))
+}
+
+fn on_born(hwnd: HWND) {
+    let plan = with_state(hwnd, |st| {
+        let names = row_names(st);
+        let born = super::clip::claim(&st.path, &names);
+        if born.is_empty() {
+            return None;
+        }
+        apply_born(hwnd, st, &born)
+    })
+    .flatten();
+    let Some((jumped, views)) = plan else { return };
+    if jumped {
+        invalidate_full(hwnd, "data");
+    } else if !views.is_empty() {
+        let rows: Vec<Option<usize>> = views.into_iter().map(Some).collect();
+        invalidate_rows(hwnd, &rows, "data");
+    }
+    sync_bars(hwnd);
+    unsafe { crate::update_status() };
+}
+
 fn install_kept(hwnd: HWND, st: &mut State, model: ListModel, carried: Option<delta::Change>) -> watch::DeltaPaint {
     let old_names = row_names(st);
     let old_scroll = st.top;
@@ -5331,14 +5551,87 @@ fn install_kept(hwnd: HWND, st: &mut State, model: ListModel, carried: Option<de
         }
         st.top
     };
+    let focus_removed = !focus_name.is_empty() && !new_names.iter().any(|name| name.eq_ignore_ascii_case(&focus_name));
+    let born = super::clip::claim(&st.path, &new_names);
+    let mut extra = Vec::new();
+    let mut jumped = false;
+    if !born.is_empty() {
+        if let Some((jump, views)) = apply_born(hwnd, st, &born) {
+            jumped = jump;
+            extra = views;
+        }
+    } else if focus_removed && !st.rows.is_empty() {
+        let view = st.focus.min(st.rows.len() - 1);
+        if let Some(&id) = st.rows.get(view) {
+            st.sel.click_one(listing_len(st), id);
+        }
+        let top = st.top;
+        let y = st.scroll_y;
+        reveal_focus(hwnd, st);
+        jumped = st.top != top || st.scroll_y != y;
+        extra.push(view);
+    }
     let plan = delta::paint_plan(&old_names, &new_names, old_scroll, new_item_top, page, &refresh);
-    let mut full = plan.full;
+    let mut full = plan.full || jumped;
     let mut rows = plan.rows;
+    if !full {
+        for view in extra {
+            if !rows.contains(&view) {
+                rows.push(view);
+            }
+        }
+    }
     if grouped && (full || !rows.is_empty()) {
         full = true;
         rows.clear();
     }
+    let shrunk = new_names.len() < old_names.len();
+    if full {
+        st.pending_clear.clear();
+    } else if shrunk && grouped {
+        full = true;
+        rows.clear();
+        st.pending_clear.clear();
+    } else if shrunk {
+        note_vacated(hwnd, st, old_names.len(), new_names.len(), &mut rows);
+    }
     watch::DeltaPaint { full, rows, refresh, dropped, path: st.path.clone() }
+}
+
+/// Remember on-screen slots that the count drop emptied, and redraw the cells their inflate overlaps.
+fn note_vacated(hwnd: HWND, st: &mut State, old_count: usize, new_count: usize, rows: &mut Vec<usize>) {
+    let Some(rc) = client_box(hwnd) else { return };
+    let m = metrics(st.dpi);
+    let (indexes, columns) = if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let indexes = grid::vacated(old_count, new_count, st.top, g.grid.columns, g.body_h, g.grid.cell_h);
+        for index in &indexes {
+            if let Some(rect) = grid::slot_dirty(*index, st.top, g.grid.columns, g.grid.cell_w, g.grid.cell_h, rc.right, rc.bottom, m.inflate) {
+                if !st.pending_clear.contains(&rect) {
+                    st.pending_clear.push(rect);
+                }
+            }
+        }
+        (indexes, g.grid.columns)
+    } else {
+        let body = (rc.bottom - m.header_h).max(0);
+        let indexes = grid::vacated(old_count, new_count, st.top, 1, body, m.row_h);
+        for index in &indexes {
+            if let Some(rect) = row_invalidate_rect(*index, st.top, &m, rc.right, rc.bottom) {
+                if !st.pending_clear.contains(&rect) {
+                    st.pending_clear.push(rect);
+                }
+            }
+        }
+        (indexes, 1)
+    };
+    for index in indexes {
+        for near in grid::adjacent(index, columns, new_count) {
+            if !rows.contains(&near) {
+                rows.push(near);
+            }
+        }
+    }
 }
 
 fn row_names(st: &State) -> Vec<String> {
@@ -5395,10 +5688,15 @@ fn present_delta(hwnd: HWND, paint: watch::DeltaPaint) {
     icons::forget(&paint.path, &paint.refresh);
     thumbs::forget(&paint.path, &paint.dropped);
     if paint.full {
+        with_state(hwnd, |st| st.pending_clear.clear());
         invalidate_full(hwnd, "data");
-    } else if !paint.rows.is_empty() {
-        let rows: Vec<Option<usize>> = paint.rows.into_iter().map(Some).collect();
-        invalidate_rows(hwnd, &rows, "data");
+    } else {
+        let clears = with_state(hwnd, |st| st.pending_clear.clone()).unwrap_or_default();
+        if !paint.rows.is_empty() {
+            let rows: Vec<Option<usize>> = paint.rows.into_iter().map(Some).collect();
+            invalidate_rows(hwnd, &rows, "data");
+        }
+        invalidate_clears(hwnd, &clears);
     }
     let refresh = paint.refresh;
     let wanted = with_state(hwnd, |st| {

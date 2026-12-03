@@ -31,22 +31,21 @@ pub(crate) enum Route {
     Handle,
 }
 
-/// Copy, cut, paste, rename, and delete stay with the app handler. The
-/// keyboard does not open the Explorer list for them.
+/// Rename still goes to the app handler. Copy, cut, paste, and delete are
+/// handled on this list, so this is false for them.
 pub(crate) fn leaves_to_app(gesture: Gesture) -> bool {
-    const APP: [Gesture; 5] = [Gesture::Rename, Gesture::Delete, Gesture::Copy, Gesture::Cut, Gesture::Paste];
-    APP.contains(&gesture) && route(gesture) == Route::Fallback
+    route(gesture) == Route::Fallback && matches!(gesture, Gesture::Rename)
 }
 
 pub(crate) fn route(gesture: Gesture) -> Route {
     match gesture {
         // Activate is handled here: double-click and Enter call the same
         // navigate and file-open paths as the Explorer list.
-        // Right-click opens the shell menu from this selection. Select-all and
-        // type-to-find are handled here. Copy, cut, paste, rename, and delete
-        // stay with the app key handler; the keyboard does not open the
-        // Explorer list for them.
-        Gesture::DragStart | Gesture::Rename | Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste => Route::Fallback,
+        // Right-click opens the shell menu from this selection. Copy, cut,
+        // paste, and delete use this selection and do not reach the hidden
+        // Explorer list. Rename and drag still fall back.
+        Gesture::DragStart | Gesture::Rename => Route::Fallback,
+        Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste => Route::Handle,
         Gesture::RightClick => Route::Handle,
         Gesture::SelectAll | Gesture::TypeToFind => Route::Handle,
         Gesture::Scroll | Gesture::Header | Gesture::Wheel | Gesture::Activate => Route::Handle,
@@ -74,17 +73,15 @@ mod tests {
 
     #[test]
     fn fallback_routing_matches_the_unsupported_set() {
-        let fallback = [
-            Gesture::DragStart,
-            Gesture::Rename,
-            Gesture::Delete,
-            Gesture::Copy,
-            Gesture::Cut,
-            Gesture::Paste,
-        ];
+        let fallback = [Gesture::DragStart, Gesture::Rename];
         for gesture in fallback {
             assert_eq!(route(gesture), Route::Fallback, "{gesture:?}");
         }
+        for gesture in [Gesture::Delete, Gesture::Copy, Gesture::Cut, Gesture::Paste] {
+            assert_eq!(route(gesture), Route::Handle, "{gesture:?}");
+            assert!(!leaves_to_app(gesture), "{gesture:?}");
+        }
+        assert!(leaves_to_app(Gesture::Rename));
         assert_eq!(route(Gesture::SelectAll), Route::Handle);
         assert_eq!(route(Gesture::TypeToFind), Route::Handle);
         assert_eq!(route(Gesture::Scroll), Route::Handle);

@@ -830,6 +830,7 @@ mod tests {
             include_str!("watch.rs"),
             include_str!("select.rs"),
             include_str!("keys.rs"),
+            include_str!("clip.rs"),
         );
         // Rubber-band autoscroll is the only timer. It is a one-shot: the
         // handler kills it, and arms it again only while the button is still

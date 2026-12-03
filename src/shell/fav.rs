@@ -1234,7 +1234,8 @@ pub(crate) unsafe fn show_native_ctx(pane: usize, pt: POINT, background: bool, s
     super::ctxmenu::log_phase("probe-arm", t_arm);
     let t_cm = std::time::Instant::now();
     let cm = if background {
-        folder.CreateViewObject::<IContextMenu>(owner).ok()
+        // The folder's own menu has no Paste. The empty-space menu does, so Fast paste has a row under it.
+        crate::pane::background_menu_for(&folder, owner)
     } else {
         folder.GetUIObjectOf::<IContextMenu>(owner, &refs, None).ok().or_else(|| menu_for_paths(&paths))
     };

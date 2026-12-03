@@ -59,8 +59,9 @@ pub(crate) struct Geom {
     pub grouped: bool,
 }
 
-/// `true` when this keydown belongs to the list. Anything else is left for the
-/// app shortcut table, including F2, Del, and the clipboard chords.
+/// `true` when this keydown belongs to the list. Anything else returns to the
+/// window, which handles copy, cut, paste, and delete on this selection.
+/// F2 and the other app chords stay with the app shortcut table.
 pub(crate) fn eat_keydown(vk: u16, ctrl: bool, alt: bool, shift: bool, icon: bool, banding: bool) -> bool {
     if alt {
         return false;

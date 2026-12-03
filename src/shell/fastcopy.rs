@@ -183,6 +183,18 @@ pub(crate) struct FastJob {
     pub(crate) busy: crate::Busy,
 }
 
+fn note_fast_created(items: &[Item], copied: &[(String, bool)]) {
+    if copied.is_empty() {
+        return;
+    }
+    let made: Vec<String> = items
+        .iter()
+        .filter(|item| !item.skip && copied.iter().any(|(path, _)| path.eq_ignore_ascii_case(&item.src)))
+        .map(|item| item.dest.clone())
+        .collect();
+    crate::pane::native::clip::note_created(&made);
+}
+
 pub(crate) fn run_fast(job: FastJob) {
     let Some(exe) = robocopy_exe() else {
         complain(job.owner, &tr(Key::RobocopyWasNotFound).to_string());
@@ -262,6 +274,7 @@ pub(crate) fn run_fast(job: FastJob) {
             }
         }
     }
+    note_fast_created(&items, &copied);
     let _ = std::fs::remove_dir_all(&dir);
     if !copied.is_empty() || failed {
         notify_dir(&job.dst);

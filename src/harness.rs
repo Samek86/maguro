@@ -308,6 +308,13 @@ fn handle_line(line: &str) -> String {
     }
     let cmd = value.get("cmd").and_then(|item| item.as_str()).unwrap_or("");
     let reply = match cmd {
+        "copy" => post_list_chord(0x43, true, false),
+        "cut" => post_list_chord(0x58, true, false),
+        "paste" => post_list_chord(0x56, true, false),
+        "delete" => {
+            let shift = value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false);
+            post_list_chord(0x2E, false, shift)
+        }
         "key" => handle_key(&value),
         "char" => handle_char(&value),
         "click" => handle_click(&value),
@@ -455,6 +462,28 @@ fn handle_key(value: &Value) -> String {
         return fail("the key was not dispatched");
     }
     finish(json!({"posted": true, "vk": vk, "target": target}))
+}
+
+fn post_list_chord(vk: u16, ctrl: bool, shift: bool) -> String {
+    let hwnd = match list_from_info() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    if !hwnd_owned(hwnd) {
+        return fail("the target window is not part of this process");
+    }
+    KEY_SEEN.store(false, Ordering::Release);
+    KEY_VK.store(vk as u32, Ordering::Release);
+    let posted = post_chord(hwnd, vk, ctrl, false, shift, WM_KEYDOWN, WM_KEYUP);
+    let seen = posted && wait_key(Duration::from_secs(2));
+    KEY_VK.store(0, Ordering::Release);
+    if !posted {
+        return fail("the key could not be posted");
+    }
+    if !seen {
+        return fail("the key was not dispatched");
+    }
+    finish(json!({"posted": true, "vk": vk, "ctrl": ctrl, "shift": shift}))
 }
 
 fn handle_char(value: &Value) -> String {

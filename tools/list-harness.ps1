@@ -103,6 +103,14 @@ function Convert-Command([string]$CommandName, [string]$RawJson, [string]$ShotPa
         $body.cmd = 'open'
         $body.index = [int]$CommandName.Substring(5).Trim()
     }
+    if ($CommandName -eq 'copy' -or $CommandName -eq 'cut' -or $CommandName -eq 'paste') {
+        $body.cmd = $CommandName
+    }
+    if ($CommandName -like 'delete*') {
+        $parts = @($CommandName.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
+        $body.cmd = 'delete'
+        $body.shift = $parts -contains 'shift'
+    }
     if ($CommandName -like 'key *') {
         $parts = @($CommandName.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
         if ($parts.Count -lt 2) { throw 'key needs a virtual-key code' }
