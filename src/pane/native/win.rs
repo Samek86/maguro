@@ -4468,6 +4468,21 @@ fn mark_paint(st: &mut State, why: &'static str, all: bool) {
     }
 }
 
+/// Redraw every native list so a mark add, remove, or the star setting shows at once.
+pub(crate) fn repaint_marks() {
+    let hwnds = crate::app(|app| {
+        app.panes
+            .iter()
+            .flatten()
+            .filter(|pane| pane.list.is_native() && !pane.native_hwnd.0.is_null())
+            .map(|pane| pane.native_hwnd)
+            .collect::<Vec<_>>()
+    });
+    for hwnd in hwnds {
+        invalidate_full(hwnd, "marks");
+    }
+}
+
 fn invalidate_full(hwnd: HWND, why: &'static str) {
     with_state(hwnd, |st| {
         st.blit_dy = None;
@@ -5226,6 +5241,8 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
     let focused = unsafe { GetFocus() } == hwnd;
     let mut rows = Vec::with_capacity(rows_to_draw.len());
     let mut group_headers = Vec::new();
+    let marked_names = super::stars::ok_names(&st.path);
+    let (shell_mode, shell_icon) = st.view.shell();
     if let Some(model) = st.model.as_ref() {
         let listing = model.listing();
         let cuts = super::clip::names_in(&st.path);
@@ -5303,6 +5320,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
                 placed,
                 origin_x,
                 origin_y,
+                marked: super::stars::name_marked(&marked_names, &name_text),
             });
         }
     }
@@ -5354,6 +5372,8 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
         group_headers,
         grouped: st.grouped(),
         band: st.pointer.band_rect().map(|rect| PxRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }),
+        shell_mode,
+        shell_icon,
     }
 }
 
@@ -5390,6 +5410,8 @@ pub(crate) struct ChannelRow {
     pub col: usize,
     /// `icon`, `placeholder`, or `thumbnail`. What this cell is drawing.
     pub show: String,
+    /// This row has an ok mark, so the list paints a star on its icon.
+    pub star: bool,
 }
 
 /// Snapshot of one drawn list. `None` from [`channel_view`] means the hwnd is not ours.
@@ -5798,11 +5820,11 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
                 }
             }
             for row in &view.rows {
-                rows.push(serde_json::json!({"kind": "item", "index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder, "row": row.row, "col": row.col, "show": row.show}));
+                rows.push(serde_json::json!({"kind": "item", "index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder, "row": row.row, "col": row.col, "show": row.show, "star": row.star}));
             }
         } else {
             for row in &view.rows {
-                rows.push(serde_json::json!({"kind": "item", "index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder, "row": row.row, "col": row.col, "show": row.show}));
+                rows.push(serde_json::json!({"kind": "item", "index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder, "row": row.row, "col": row.col, "show": row.show, "star": row.star}));
             }
         }
         let groups: Vec<_> = st.flow.bands.iter().map(|band| serde_json::json!({"id": band.id, "name": band.name, "count": band.count, "collapsed": band.collapsed})).collect();
@@ -5860,6 +5882,7 @@ fn state_item(st: &State, index: usize) -> Option<serde_json::Value> {
     let item = listing.items().get(item_index);
     let folder = item.is_some_and(|item| item.is_dir != 0);
     let name = listing.name(item_index).unwrap_or_default();
+    let star = super::stars::name_marked(&super::stars::ok_names(&st.path), &name);
     Some(serde_json::json!({
         "kind": "item",
         "index": index,
@@ -5868,6 +5891,7 @@ fn state_item(st: &State, index: usize) -> Option<serde_json::Value> {
         "type": model.type_label(item_index),
         "size": format_size(item.map(|item| item.size).unwrap_or(0), folder, None),
         "folder": folder,
+        "star": star,
     }))
 }
 
@@ -6052,6 +6076,7 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
     } else {
         (start..end).collect()
     };
+    let marked_names = super::stars::ok_names(&st.path);
     let mut rows = Vec::new();
     if let Some(model) = st.model.as_ref() {
         let listing = model.listing();
@@ -6070,6 +6095,7 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
             let icon = row_icon(&st.path, &name, attrs, link, px);
             let thumb = thumbs::lookup(&st.path, &name, file_size, written, px, folder, st.view);
             let show = thumbs::cell_face(matches!(icon, IconState::Ready(_)), thumb).to_string();
+            let star = super::stars::name_marked(&marked_names, &name);
             rows.push(ChannelRow {
                 index: row,
                 name,
@@ -6080,6 +6106,7 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
                 row: cell_row,
                 col: cell_col,
                 show,
+                star,
             });
             if rows.len() == 4096 {
                 break;

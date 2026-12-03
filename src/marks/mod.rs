@@ -53,6 +53,24 @@ pub(crate) fn commit_edit(f: impl FnOnce(&mut Store) -> bool) {
     }
 }
 
+/// Test channel. `Store::add` / `Store::remove`, the same calls the context menu makes.
+/// Saves when the store changes and posts the star refresh.
+pub(crate) fn harness_set(path: &str, remove: bool) -> bool {
+    let mut changed = false;
+    commit_edit(|store| {
+        let did = if remove {
+            store.remove(path).unwrap_or(false)
+        } else if store.get(path).is_some() {
+            false
+        } else {
+            store.add(path).is_ok()
+        };
+        changed = did;
+        did
+    });
+    changed
+}
+
 pub(crate) fn count_in_folder(folder: &str) -> usize {
     let g = live().lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().map(|s| count_ok(s, folder)).unwrap_or(0)
