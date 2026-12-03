@@ -2882,8 +2882,209 @@ unsafe fn list_still(list: HWND, view: HWND) -> bool {
     false
 }
 
+/// Saved folder view, else the user default, else this pane's columns.
+/// A filesystem folder with no remembered columns gets Name, Date modified, Size.
+/// Shell places still refuse the pane's filesystem columns when nothing was saved for them.
+pub(crate) struct OpenView {
+    pub mode: i32,
+    pub icon: i32,
+    pub columns: Option<String>,
+    pub group: Option<String>,
+}
+
+pub(crate) fn open_view_for(i: usize, path: &str) -> OpenView {
+    app(|a| bind_open_view(a, i, path, false))
+}
+
+fn bind_open_view(a: &mut App, i: usize, path: &str, refreshing: bool) -> OpenView {
+    if i >= a.s.views.len() || i >= a.s.cols.len() {
+        return OpenView { mode: 4, icon: 16, columns: None, group: None };
+    }
+    let fs = is_fs(path);
+    let remember = a.s.remember_views;
+    let view_key = crate::archive::display_path(path);
+    let choice = if remember { crate::folderview::choose(&view_key) } else { crate::folderview::Choice::None };
+    let pane_view = a.s.views[i];
+    let own = a.s.cols[i].clone();
+    let folder = match choice {
+        crate::folderview::Choice::Saved(v) | crate::folderview::Choice::Default(v) => Some(v),
+        crate::folderview::Choice::None => None,
+    };
+    let pending = if refreshing {
+        None
+    } else {
+        a.panes.get_mut(i).and_then(|p| p.as_mut()).and_then(|p| p.pending.take().filter(|c| !c.is_empty()))
+    };
+    let saved = folder.as_ref().map(|v| v.columns.as_str());
+    let mode = folder.as_ref().map(|v| v.mode).unwrap_or(pane_view.0);
+    let details = mode == 0 || mode == 4;
+    let fallback = if folder.is_some() || !fs { String::new() } else { pending.or_else(|| (!own.is_empty()).then_some(own)).unwrap_or_default() };
+    let cols = crate::folderview::pick_folder_columns(saved, &fallback, details, fs);
+    let view = folder.as_ref().map(|v| (v.mode, v.icon)).unwrap_or(pane_view);
+    let group = folder.as_ref().and_then(|v| v.group.clone());
+    // A theme rebuild keeps the watch taken before the browse. A new baseline here would
+    // store the shell's rebuilt columns as a user edit.
+    if !refreshing {
+        if let Some(p) = a.panes.get_mut(i).and_then(|p| p.as_mut()) {
+            if remember {
+                p.view_watch = crate::folderview::normalize_folder_key(&view_key).map(|key| {
+                    let mut applied = folder.clone().unwrap_or(crate::folderview::ViewSnap {
+                        mode: view.0,
+                        icon: view.1,
+                        columns: String::new(),
+                        group: None,
+                    });
+                    if applied.columns.is_empty() {
+                        if let Some(c) = &cols {
+                            applied.columns = c.clone();
+                        }
+                    }
+                    let quiet = crate::folderview::watch_quiet(&applied.columns);
+                    crate::folderview::ViewWatch { key, applied, baseline: None, quiet }
+                });
+            } else {
+                p.view_watch = None;
+            }
+        }
+    }
+    OpenView { mode: view.0, icon: view.1, columns: cols, group }
+}
+
+unsafe fn remember_native(i: usize) {
+    let Some(mut live) = super::native::live_snap(i) else { return };
+    let remember = app(|a| a.s.remember_views);
+    if !remember {
+        let touch: super::native::ViewTouch = super::native::view_touch(i);
+        if !touch.columns && !touch.sort && !touch.mode {
+            return;
+        }
+        let mut changed = false;
+        app(|a| {
+            if touch.mode && i < a.s.views.len() && a.s.views[i] != (live.mode, live.icon) {
+                a.s.views[i] = (live.mode, live.icon);
+                changed = true;
+            }
+            let path = a.s.paths.get(i).cloned().unwrap_or_default();
+            if (touch.columns || touch.sort) && is_fs(&path) && i < a.s.cols.len() && a.s.cols[i] != live.columns {
+                a.s.cols[i] = live.columns.clone();
+                changed = true;
+            }
+        });
+        if changed {
+            note_save();
+            super::native::accept_saved(i);
+        }
+        return;
+    }
+    let path = app(|a| a.s.paths.get(i).cloned().unwrap_or_default());
+    let Some(key) = crate::folderview::normalize_folder_key(&path) else { return };
+    let Some(mut watch) = app(|a| a.panes.get(i).and_then(|p| p.as_ref()).and_then(|p| p.view_watch.clone())) else { return };
+    if watch.key != key {
+        return;
+    }
+    if crate::folderview::settle_builtin_columns(&mut watch, &live.columns) {
+        app(|a| {
+            if let Some(p) = a.panes.get_mut(i).and_then(|p| p.as_mut()) {
+                p.view_watch = Some(watch);
+            }
+        });
+        return;
+    }
+    live.columns = crate::folderview::align_columns(&watch.applied.columns, &live.columns);
+    let save = crate::folderview::observe(&mut watch, &live);
+    if save {
+        watch.applied = live.clone();
+    }
+    app(|a| {
+        if let Some(p) = a.panes.get_mut(i).and_then(|p| p.as_mut()) {
+            p.view_watch = Some(watch);
+        }
+    });
+    if save && crate::folderview::remember(&key, live) {
+        note_folder_views();
+        super::native::accept_saved(i);
+    }
+}
+
+/// One column width, through the same remember path as a finished header drag.
+pub(crate) unsafe fn set_shown_column_width(i: usize, id: &str, px: i32) -> bool {
+    if px <= 0 {
+        return false;
+    }
+    if super::native::showing(i) {
+        return super::native::user_column_width(i, id, px);
+    }
+    let key = match id {
+        "name" => crate::folderview::PKEY_ItemNameDisplay,
+        "date" => crate::folderview::PKEY_DateModified,
+        "type" => crate::folderview::PKEY_ItemTypeText,
+        "size" => crate::folderview::PKEY_Size,
+        _ => return false,
+    };
+    let Some(fv) = view_of::<IFolderView2>(i) else { return false };
+    let lv = view_list(&fv);
+    let live = read_cols(&fv, lv).unwrap_or_default();
+    let (mut cols, sort) = parse_cols(&live);
+    let mut found = false;
+    for (col, width) in cols.iter_mut() {
+        if col.fmtid == key.fmtid && col.pid == key.pid {
+            *width = px as u32;
+            found = true;
+        }
+    }
+    if !found {
+        return false;
+    }
+    let text = cols_text(&cols, &sort);
+    free_min_widths(lv);
+    put_widths(&fv, &text, lv);
+    app(|a| {
+        if let Some(p) = a.panes.get_mut(i).and_then(|p| p.as_mut()) {
+            p.user_width = true;
+        }
+    });
+    capture_user_width(i);
+    true
+}
+
+/// Header-click equivalent for whichever list is showing.
+pub(crate) unsafe fn set_shown_sort(i: usize, id: &str, descending: bool) -> bool {
+    if super::native::showing(i) {
+        return super::native::user_sort(i, id, descending);
+    }
+    let key = match id {
+        "name" => crate::folderview::PKEY_ItemNameDisplay,
+        "date" => crate::folderview::PKEY_DateModified,
+        "type" => crate::folderview::PKEY_ItemTypeText,
+        "size" => crate::folderview::PKEY_Size,
+        _ => return false,
+    };
+    let Some(fv) = view_of::<IFolderView2>(i) else { return false };
+    let dir = if descending { -1 } else { 1 };
+    let text = cols_text(&[], &[(key, dir)]);
+    apply_sort(&fv, &text);
+    save_view(i);
+    true
+}
+
+/// Group the folder the way the view menu does, on whichever list is showing.
+pub(crate) unsafe fn set_shown_group(i: usize, text: &str) -> bool {
+    let Some(spec) = super::native::group::parse_spec(text) else { return false };
+    if super::native::showing(i) {
+        return super::native::set_pane_group(i, spec);
+    }
+    let Some(fv) = view_of::<IFolderView2>(i) else { return false };
+    apply_group(&fv, &super::native::group::to_group_text(spec));
+    save_view(i);
+    true
+}
+
 unsafe fn remember_view(i: usize, touch_list: bool) {
     if KEEP_VIEWS.with(|c| c.get()) {
+        return;
+    }
+    if super::native::showing(i) {
+        remember_native(i);
         return;
     }
     let (pending, settling, user_width) = match app(|a| {
@@ -3069,6 +3270,9 @@ pub(crate) unsafe fn clear_remembered_folder_views() {
 }
 
 pub(crate) unsafe fn read_snap(i: usize) -> Option<crate::folderview::ViewSnap> {
+    if super::native::showing(i) {
+        return super::native::live_snap(i);
+    }
     let fv = view_of::<IFolderView2>(i)?;
     let (mut m, mut z) = (FOLDERVIEWMODE(0), 0);
     fv.GetViewModeAndIconSize(&mut m, &mut z).ok()?;
@@ -3080,6 +3284,21 @@ unsafe fn apply_snap_to_pane(i: usize, snap: &crate::folderview::ViewSnap, key: 
     let mut snap = snap.clone();
     if snap.columns.is_empty() && (snap.mode == 0 || snap.mode == 4) && is_fs(key) {
         snap.columns = crate::folderview::default_details_columns();
+    }
+    if super::native::showing(i) {
+        let columns = (!snap.columns.is_empty()).then_some(snap.columns.as_str());
+        super::native::apply_folder_view(i, snap.mode, snap.icon, columns, snap.group.as_deref());
+        app(|a| {
+            if let Some(p) = a.panes.get_mut(i).and_then(|p| p.as_mut()) {
+                p.view_watch = Some(crate::folderview::ViewWatch {
+                    key: key.to_string(),
+                    applied: snap.clone(),
+                    baseline: None,
+                    quiet: crate::folderview::watch_quiet(&snap.columns),
+                });
+            }
+        });
+        return;
     }
     let Some(fv) = view_of::<IFolderView2>(i) else { return };
     free_min_widths(view_list(&fv));
@@ -3600,7 +3819,6 @@ unsafe fn on_nav_impl(i: usize, pidl: *const ITEMIDLIST) {
     }
     let mut forked = false;
     let landed = app(|a| {
-        let fs = is_fs(&parse);
         // A pane-tab click stores the destination in `paths` before this browse.
         // The folder that was on screen is `tab_left`; visiting from `paths` would
         // see the destination twice and record nothing.
@@ -3627,59 +3845,19 @@ unsafe fn on_nav_impl(i: usize, pidl: *const ITEMIDLIST) {
         if !theme_same && left.is_none() && !super::recent::same_dir(&old, &parse) {
             forked = a.s.fork_locked_nav(i, &old, &parse);
         }
-        let remember = a.s.remember_views;
-        let view_key = crate::archive::display_path(&path);
-        let choice = if remember { crate::folderview::choose(&view_key) } else { crate::folderview::Choice::None };
-        let (pane_view, own) = (a.s.views[i], a.s.cols[i].clone());
-        let folder = match choice {
-            crate::folderview::Choice::Saved(v) | crate::folderview::Choice::Default(v) => Some(v),
-            crate::folderview::Choice::None => None,
-        };
-        a.panes[i].as_mut().map(|p| {
+        let packed = a.panes[i].as_mut().map(|p| {
             p.disp = disp.clone();
             let refreshing = p.theme_keep.as_ref().is_some_and(|k| k.path.eq_ignore_ascii_case(&path));
             // The previous folder's icon goes as soon as the browse starts. A new lookup replaces it.
             // A theme rebuild is still the same folder: keep the icon, the pending columns, and the watch.
-            let pending = if refreshing {
-                None
-            } else {
+            if !refreshing {
                 (p.icon, p.ticket) = (-1, next_ticket(&ICON_TICKET));
-                p.pending.take().filter(|c| !c.is_empty())
-            };
-            // A saved folder view, else the user default, else this pane's own columns.
-            // A filesystem folder with no remembered columns gets Name, Date modified, Size
-            // (IColumnManager::SetColumns of PKEY_ItemNameDisplay, PKEY_DateModified, PKEY_Size).
-            // Shell places still refuse the pane's filesystem columns when nothing was saved for them.
-            let saved = folder.as_ref().map(|v| v.columns.as_str());
-            let mode = folder.as_ref().map(|v| v.mode).unwrap_or(pane_view.0);
-            let details = mode == 0 || mode == 4;
-            let fallback = if folder.is_some() || !fs { String::new() } else { pending.or_else(|| (!own.is_empty()).then_some(own)).unwrap_or_default() };
-            let cols = crate::folderview::pick_folder_columns(saved, &fallback, details, fs);
-            let view = folder.as_ref().map(|v| (v.mode, v.icon)).unwrap_or(pane_view);
-            let group = folder.as_ref().and_then(|v| v.group.clone());
-            // A theme rebuild keeps the watch taken before the browse. A new baseline here would
-            // store the shell's rebuilt columns as a user edit.
-            if !refreshing && remember {
-                p.view_watch = crate::folderview::normalize_folder_key(&view_key).map(|key| {
-                    let mut applied = folder.clone().unwrap_or(crate::folderview::ViewSnap {
-                        mode: view.0,
-                        icon: view.1,
-                        columns: String::new(),
-                        group: None,
-                    });
-                    if applied.columns.is_empty() {
-                        if let Some(c) = &cols {
-                            applied.columns = c.clone();
-                        }
-                    }
-                    let quiet = crate::folderview::watch_quiet(&applied.columns);
-                    crate::folderview::ViewWatch { key, applied, baseline: None, quiet }
-                });
-            } else if !refreshing {
-                p.view_watch = None;
             }
-            (p.hwnd, p.list.browser().clone(), view, cols, group, p.ticket)
-        })
+            (p.hwnd, p.list.browser().clone(), p.ticket, refreshing)
+        });
+        let refreshing = packed.as_ref().map(|item| item.3).unwrap_or(false);
+        let chosen = bind_open_view(a, i, &path, refreshing);
+        packed.map(|(hwnd, browser, ticket, _)| (hwnd, browser, (chosen.mode, chosen.icon), chosen.columns, chosen.group, ticket))
     });
     if forked {
         repaint_pane_tabs(i);

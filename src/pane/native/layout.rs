@@ -292,6 +292,22 @@ pub(crate) fn content_width(widths: &[i32; 4]) -> i32 {
     widths.iter().sum()
 }
 
+/// Width of the columns actually on screen, in display order.
+pub(crate) fn shown_width(widths: &[i32; 4], shown: &[Column]) -> i32 {
+    if shown == COLUMNS.as_slice() {
+        return content_width(widths);
+    }
+    shown.iter().map(|column| widths[col_index(*column)]).sum()
+}
+
+/// Left edge of display slot `index`. `index` is not a [`Column`] slot.
+pub(crate) fn shown_left(widths: &[i32; 4], shown: &[Column], index: usize) -> i32 {
+    if shown == COLUMNS.as_slice() {
+        return col_left(widths, index);
+    }
+    shown[..index.min(shown.len())].iter().map(|column| widths[col_index(*column)]).sum()
+}
+
 /// Rows `[start, end)` to paint. `end` is one past the last painted row,
 /// including the extra row past the visible ones.
 pub(crate) fn visible_band(top: usize, body_h: i32, row_h: i32, count: usize) -> (usize, usize) {
@@ -344,12 +360,18 @@ pub(crate) enum Hit {
 }
 
 pub(crate) fn hit_test(x: i32, y: i32, scroll_x: i32, top: usize, m: &Metrics, widths: &[i32; 4], count: usize) -> Hit {
+    hit_shown(x, y, scroll_x, top, m, widths, &COLUMNS, count)
+}
+
+/// Header hit for a visible column list. A divider is the [`Column`] slot, so a drag
+/// writes `widths[slot]` even when the on-screen order is not Name, Date, Type, Size.
+pub(crate) fn hit_shown(x: i32, y: i32, scroll_x: i32, top: usize, m: &Metrics, widths: &[i32; 4], shown: &[Column], count: usize) -> Hit {
     if x < 0 || y < 0 {
         return Hit::None;
     }
     let content_x = x.saturating_add(scroll_x);
     if y < m.header_h {
-        return header_hit(content_x, m, widths);
+        return header_shown(content_x, m, widths, shown);
     }
     if m.row_h <= 0 || count == 0 {
         return Hit::None;
@@ -358,19 +380,21 @@ pub(crate) fn hit_test(x: i32, y: i32, scroll_x: i32, top: usize, m: &Metrics, w
     if row < count { Hit::Row(row) } else { Hit::None }
 }
 
-fn header_hit(content_x: i32, m: &Metrics, widths: &[i32; 4]) -> Hit {
+fn header_shown(content_x: i32, m: &Metrics, widths: &[i32; 4], shown: &[Column]) -> Hit {
     if content_x < 0 {
         return Hit::None;
     }
     let slop = (m.divider / 2).max(1);
     let mut x = 0i32;
-    for (i, width) in widths.iter().copied().enumerate() {
+    for column in shown {
+        let slot = col_index(*column);
+        let width = widths[slot];
         let right = x.saturating_add(width);
         if content_x >= right.saturating_sub(slop) && content_x < right.saturating_add(slop) {
-            return Hit::Divider(i);
+            return Hit::Divider(slot);
         }
         if content_x >= x && content_x < right {
-            return Hit::Header(COLUMNS[i]);
+            return Hit::Header(*column);
         }
         x = right;
     }
@@ -709,6 +733,17 @@ mod tests {
         let w144 = default_widths(144);
         assert_eq!(hit_test(12, 6, 0, 0, &m144, &w144, 10), Hit::Header(Column::Name));
         assert_eq!(hit_test(420, 6, 0, 0, &m144, &w144, 10), Hit::Divider(0));
+        let shown = [Column::Size, Column::Name];
+        let mut narrow = w;
+        narrow[col_index(Column::Size)] = 90;
+        narrow[col_index(Column::Name)] = 280;
+        assert_eq!(hit_shown(20, 4, 0, 0, &m, &narrow, &shown, 10), Hit::Header(Column::Size));
+        assert_eq!(hit_shown(90, 4, 0, 0, &m, &narrow, &shown, 10), Hit::Divider(col_index(Column::Size)));
+        assert_eq!(hit_shown(100, 4, 0, 0, &m, &narrow, &shown, 10), Hit::Header(Column::Name));
+        assert_eq!(shown_width(&narrow, &shown), 370);
+        assert_eq!(content_width(&w), shown_width(&w, &COLUMNS));
+        assert_eq!(col_left(&w, 2), shown_left(&w, &COLUMNS, 2));
+        assert_eq!(col_left(&w, 0), 0);
         assert_eq!(hit_test(8, m144.header_h + 2, 0, 7, &m144, &w144, 20), Hit::Row(7));
     }
 

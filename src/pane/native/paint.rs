@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, Delete
 use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHSTOCKICONINFO, SHGSI_ICON, SHGSI_SMALLICON, SIID_DOCNOASSOC, SIID_FOLDER};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
 
-use super::layout::{col_left, content_width, detail_row_fill, explorer_font_px, ListColors, PxRect, RowLook, COLUMNS};
+use super::layout::{col_index, detail_row_fill, explorer_font_px, shown_left, shown_width, ListColors, PxRect, RowLook};
 use crate::{LIST_FONT_BODY, LIST_FONT_META};
 use super::model::{Column, Direction, SortSpec};
 use crate::ui_face;
@@ -79,6 +79,8 @@ pub(crate) struct Frame {
     /// Listing row at the top of the body. A partial paint may start later than this.
     pub view_top: usize,
     pub widths: [i32; 4],
+    /// Visible columns in on-screen order. Widths stay indexed by the fixed column slot.
+    pub shown: Vec<super::model::Column>,
     pub scroll_x: i32,
     pub header_h: i32,
     pub row_h: i32,
@@ -722,17 +724,18 @@ impl Renderer {
     fn header_bar(&mut self, frame: &Frame) {
         let text_brush = self.text.clone();
         let accent = self.accent.clone();
-        let width = content_width(&frame.widths).max(frame.client_w.saturating_add(frame.scroll_x)).max(1) as f32;
+        let width = shown_width(&frame.widths, &frame.shown).max(frame.client_w.saturating_add(frame.scroll_x)).max(1) as f32;
         let header = d2rect(-frame.scroll_x as f32, 0.0, -frame.scroll_x as f32 + width, frame.header_h as f32);
         fill(&self.target, &header, &self.header);
         let y1 = frame.header_h as f32 - 1.0;
         line(&self.target, 0.0, y1, width, y1, &self.line);
-        for (i, column) in COLUMNS.iter().copied().enumerate() {
-            let left = col_left(&frame.widths, i) - frame.scroll_x;
-            let right = left + frame.widths[i];
+        for (display, column) in frame.shown.iter().copied().enumerate() {
+            let slot = col_index(column);
+            let left = shown_left(&frame.widths, &frame.shown, display) - frame.scroll_x;
+            let right = left + frame.widths[slot];
             let text_right = right - frame.pad_x - if frame.sort.column == column { frame.pad_x + frame.icon / 2 } else { 0 };
             let rect = d2rect((left + frame.pad_x) as f32, 0.0, text_right as f32, frame.header_h as f32);
-            self.draw_cached(&frame.headers[i], role_for(column, true), rect, &text_brush);
+            self.draw_cached(&frame.headers[slot], role_for(column, true), rect, &text_brush);
             if frame.sort.column == column {
                 let arrow = if frame.sort.direction == Direction::Ascending { "\u{25B2}" } else { "\u{25BC}" };
                 let arect = d2rect((right - frame.pad_x - frame.icon) as f32, 0.0, (right - 2) as f32, frame.header_h as f32);
@@ -766,8 +769,9 @@ impl Renderer {
     }
 
     fn cell(&mut self, frame: &Frame, top: i32, column: Column, row: &RowPaint) {
-        let i = super::layout::col_index(column);
-        let left = col_left(&frame.widths, i) - frame.scroll_x;
+        let Some(display) = frame.shown.iter().position(|item| *item == column) else { return };
+        let i = col_index(column);
+        let left = shown_left(&frame.widths, &frame.shown, display) - frame.scroll_x;
         let mut text_left = left + frame.pad_x;
         if column == Column::Name {
             let px = frame.icon.max(1) as u32;
@@ -808,9 +812,10 @@ impl Renderer {
     }
 
     fn cell_str(&mut self, frame: &Frame, top: i32, column: Column, text: &str) {
-        let i = super::layout::col_index(column);
-        let left = col_left(&frame.widths, i) - frame.scroll_x + frame.pad_x;
-        let right = col_left(&frame.widths, i) - frame.scroll_x + frame.widths[i] - frame.pad_x;
+        let Some(display) = frame.shown.iter().position(|item| *item == column) else { return };
+        let i = col_index(column);
+        let left = shown_left(&frame.widths, &frame.shown, display) - frame.scroll_x + frame.pad_x;
+        let right = left + frame.widths[i] - frame.pad_x - frame.pad_x;
         let rect = d2rect(left as f32, top as f32, right as f32, (top + frame.row_h) as f32);
         let brush = self.sub.clone();
         self.draw_cached(text, role_for(column, false), rect, &brush);
