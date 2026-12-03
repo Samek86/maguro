@@ -29,6 +29,7 @@ use crate::pane::native::model::{request_model, Column, ListModel, ModelRequest,
 use crate::pane::native::paint::{Frame, GroupHeaderPaint, Renderer, RowPaint};
 use crate::pane::native::open;
 use crate::pane::native::route::{self, shown_rows, Gesture, Route};
+use crate::pane::native::select::{self, Effect, Mods};
 use crate::pane::native::counters;
 use crate::pane::native::delta;
 use crate::pane::native::timing;
@@ -50,10 +51,9 @@ struct ColDrag {
     origin_w: i32,
 }
 
-struct RowPress {
-    x: i32,
-    y: i32,
-}
+/// Rubber-band autoscroll. One-shot: killed in the timer, armed again only
+/// while the button is still down.
+const BAND_TIMER: usize = 0x5E1;
 
 struct State {
     pane: usize,
@@ -73,8 +73,15 @@ struct State {
     scroll_x: i32,
     widths: [i32; 4],
     drag: Option<ColDrag>,
-    press: Option<RowPress>,
     wheel: i32,
+    /// Selected listing indexes. Focus stays in `focus` (a view index).
+    sel: select::Selection,
+    pointer: select::Pointer,
+    /// Selection at mouse-down, so a Ctrl marquee can toggle back.
+    band_base: select::Selection,
+    band_at: Option<std::time::Instant>,
+    /// Last marquee rectangle, so the next move can invalidate the union.
+    band_drawn: Option<select::Rect>,
     failed: bool,
     complete: bool,
     /// A complete snapshot has arrived. `complete` waits until that snapshot is applied.
@@ -153,8 +160,12 @@ impl State {
             scroll_x: 0,
             widths: layout::default_widths(dpi),
             drag: None,
-            press: None,
             wheel: 0,
+            sel: select::Selection::new(),
+            pointer: select::Pointer::new(),
+            band_base: select::Selection::new(),
+            band_at: None,
+            band_drawn: None,
             failed: false,
             complete: false,
             listing_done: false,
@@ -305,6 +316,144 @@ pub(crate) fn showing(pane: usize) -> bool {
 pub(crate) fn row_count(pane: usize) -> i32 {
     let hwnd = native_hwnd(pane);
     with_state(hwnd, |st| st.rows.len() as i32).unwrap_or(0)
+}
+
+/// Selected rows in the current view. `None` when this pane has no drawn list.
+pub(crate) fn selected_count(pane: usize) -> Option<i32> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| st.sel.count_order(&st.rows) as i32)
+}
+
+pub(crate) fn selected_focus(pane: usize) -> Option<i32> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| if st.rows.is_empty() { -1 } else { st.focus as i32 })
+}
+
+pub(crate) fn selected_total(pane: usize) -> Option<i32> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| st.rows.len() as i32)
+}
+
+pub(crate) fn selected_folder(pane: usize) -> Option<String> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| st.path.clone())
+}
+
+/// `(path, is_dir)` for the selected rows, in display order, up to `limit`.
+pub(crate) fn selected_paths(pane: usize, limit: usize) -> Option<Vec<(String, bool)>> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| {
+        let mut out = Vec::new();
+        for (view, id) in st.rows.iter().copied().enumerate() {
+            if out.len() >= limit {
+                break;
+            }
+            if st.sel.contains(id) {
+                if let Some(item) = child_path(st, view) {
+                    out.push(item);
+                }
+            }
+        }
+        out
+    })
+}
+
+pub(crate) fn selected_child(pane: usize, index: i32) -> Option<(String, bool)> {
+    if index < 0 {
+        return None;
+    }
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| child_path(st, index as usize))?
+}
+
+pub(crate) fn selected_neighbour(pane: usize, cur: i32, prev: bool) -> Option<i32> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| {
+        let count = st.rows.len() as i32;
+        if count == 0 {
+            return -1;
+        }
+        let cur = if cur < 0 { if prev { count } else { -1 } } else { cur };
+        if prev { (cur - 1).max(0) } else { (cur + 1).min(count - 1) }
+    })
+}
+
+/// `SelectItem` flags. See [`select::F_SELECT`].
+pub(crate) fn select_view_flags(pane: usize, index: i32, flags: u32) -> bool {
+    let hwnd = native_hwnd(pane);
+    let rows = with_state(hwnd, |st| {
+        if index < 0 || index as usize >= st.rows.len() {
+            return None;
+        }
+        let view = index as usize;
+        let id = st.rows[view];
+        let before = st.sel.clone();
+        let len = listing_len(st);
+        if flags & select::F_OTHERS != 0 {
+            st.sel.clear();
+        }
+        if flags & select::F_SELECT != 0 {
+            st.sel.set_on(len, id);
+        } else if flags == 0 {
+            st.sel.set_off(id);
+        }
+        if flags & select::F_FOCUS != 0 {
+            st.focus = view;
+        }
+        if flags & select::F_VISIBLE != 0 {
+            reveal_view(hwnd, st, view);
+        }
+        Some(diff_tokens(hwnd, st, &before))
+    });
+    let Some(Some(rows)) = rows else { return false };
+    invalidate_rows(hwnd, &rows, "select");
+    true
+}
+
+fn reveal_view(hwnd: HWND, st: &mut State, view: usize) {
+    let page = body_page(hwnd, st.dpi);
+    if st.grouped() {
+        ensure_flow(hwnd, st);
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            st.scroll_y = st.flow.reveal_scroll(view, st.scroll_y, g.body_h);
+        } else {
+            let visual = st.flow.detail_row_of_item(view).unwrap_or(0);
+            st.top = layout::reveal(visual, st.top, page, st.flow.detail_len());
+        }
+    } else if st.icon() {
+        let g = icon_geom(hwnd, st);
+        st.top = grid::reveal_top(view, st.top, st.rows.len(), g.grid.columns, g.page_rows);
+    } else {
+        st.top = layout::reveal(view, st.top, page, st.rows.len());
+    }
+}
+
+fn selected_names(st: &State, limit: usize) -> Vec<String> {
+    let Some(model) = st.model.as_ref() else { return Vec::new() };
+    let listing = model.listing();
+    let mut out = Vec::new();
+    for id in &st.rows {
+        if out.len() >= limit {
+            break;
+        }
+        if st.sel.contains(*id) {
+            if let Some(name) = listing.name(*id as usize) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+fn anchor_view(st: &State) -> Option<usize> {
+    let id = st.sel.anchor()?;
+    st.rows.iter().position(|row| *row == id)
+}
+
+fn anchor_name(st: &State) -> Option<String> {
+    let id = st.sel.anchor()?;
+    st.model.as_ref()?.listing().name(id as usize)
 }
 
 fn native_hwnd(pane: usize) -> HWND {
@@ -607,6 +756,12 @@ fn start_listing(hwnd: HWND, path: &str) {
             st.scroll_y = 0;
             st.hot_group = None;
             st.model = None;
+            st.sel = select::Selection::new();
+            st.pointer = select::Pointer::new();
+            st.band_base = select::Selection::new();
+            st.band_at = None;
+            st.band_drawn = None;
+            kill_band_timer(hwnd);
         }
         st.path = path.to_string();
         st.failed = false;
@@ -763,15 +918,31 @@ pub(crate) unsafe fn restyle_all() {
     }
 }
 
+thread_local! {
+    /// Posted harness keys do not update `GetKeyState`. The key messages themselves do.
+    static KEY_CTRL: Cell<bool> = const { Cell::new(false) };
+    static KEY_SHIFT: Cell<bool> = const { Cell::new(false) };
+}
+
+fn note_mod(vk: u16, down: bool) {
+    if matches!(vk, x if x == VK_CONTROL.0 || x == VK_LCONTROL.0 || x == VK_RCONTROL.0) {
+        KEY_CTRL.with(|cell| cell.set(down));
+    }
+    if matches!(vk, x if x == VK_SHIFT.0 || x == VK_LSHIFT.0 || x == VK_RSHIFT.0) {
+        KEY_SHIFT.with(|cell| cell.set(down));
+    }
+}
+
 pub(crate) unsafe fn on_key(msg: &crate::imports::MSG) -> bool {
     if !captures(msg.hwnd) {
         return false;
     }
     let vk = msg.wParam.0 as u16;
+    note_mod(vk, true);
     let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
-    let ctrl = down(VK_CONTROL.0);
+    let ctrl = down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get());
     let alt = down(VK_MENU.0);
-    let shift = down(VK_SHIFT.0);
+    let shift = down(VK_SHIFT.0) || KEY_SHIFT.with(|cell| cell.get());
     let repeat = msg.lParam.0 & (1 << 30) != 0;
     dispatch_key(msg.hwnd, vk, ctrl, alt, shift, repeat)
 }
@@ -785,6 +956,13 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
         if let Some(pane) = with_state(hwnd, |st| st.pane) {
             unsafe { go_parent(pane) };
         }
+        return true;
+    }
+    if !ctrl && !alt && !shift && key == VK_ESCAPE && cancel_band(hwnd) {
+        return true;
+    }
+    if ctrl && !alt && !shift && key == VK_SPACE {
+        toggle_focus(hwnd);
         return true;
     }
     if !ctrl && !alt {
@@ -828,12 +1006,17 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
             return fallback_key(hwnd, Gesture::TypeToFind, repeat);
         }
     }
+    if ctrl && !alt && !shift && key == VK_A {
+        if route::route(Gesture::SelectAll) == Route::Handle && !repeat {
+            select_all(hwnd);
+        }
+        return true;
+    }
     if ctrl && !alt {
         let gesture = match key {
             VK_C => Some(Gesture::Copy),
             VK_X => Some(Gesture::Cut),
             VK_V => Some(Gesture::Paste),
-            VK_A => Some(Gesture::SelectAll),
             _ => None,
         };
         if let Some(gesture) = gesture {
@@ -1216,15 +1399,17 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_LBUTTONDOWN => {
             let _ = SetFocus(Some(hwnd));
-            on_down(hwnd, xy(lp));
+            on_down(hwnd, xy(lp), mods_of(wp.0 as u32));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            with_state(hwnd, |st| {
-                st.drag = None;
-                st.press = None;
-            });
-            let _ = ReleaseCapture();
+            on_up(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == BAND_TIMER => {
+            // One-shot. Armed again only when the band is still active.
+            kill_band_timer(hwnd);
+            on_band_tick(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -1260,18 +1445,22 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_KEYDOWN => {
             let vk = wp.0 as u16;
+            note_mod(vk, true);
             let down = |key: u16| GetKeyState(key as i32) < 0;
             let repeat = lp.0 & (1 << 30) != 0;
-            if !dispatch_key(hwnd, vk, down(VK_CONTROL.0), down(VK_MENU.0), down(VK_SHIFT.0), repeat) {
+            let ctrl = down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get());
+            let shift = down(VK_SHIFT.0) || KEY_SHIFT.with(|cell| cell.get());
+            if !dispatch_key(hwnd, vk, ctrl, down(VK_MENU.0), shift, repeat) {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             LRESULT(0)
         }
+        WM_KEYUP | WM_SYSKEYUP => {
+            note_mod(wp.0 as u16, false);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_SETFOCUS | WM_KILLFOCUS => {
-            let row = with_state(hwnd, |st| if st.rows.is_empty() { None } else { Some(st.focus) }).flatten();
-            if let Some(row) = row {
-                invalidate_rows(hwnd, &[Some(row)], "focus");
-            }
+            invalidate_chrome(hwnd);
             LRESULT(0)
         }
         WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
@@ -1288,7 +1477,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_CAPTURECHANGED => {
-            with_state(hwnd, |st| st.drag = None);
+            on_capture_lost(hwnd);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -1707,7 +1896,14 @@ fn apply_model(hwnd: HWND, st: &mut State, model: ListModel) {
     if st.listing_done && st.queued.is_none() {
         st.complete = true;
     }
+    let old_names = listing_names(st);
+    let old_ptr = st.model.as_ref().map(|model| std::sync::Arc::as_ptr(model.listing()) as usize);
     st.model = Some(model);
+    let new_ptr = st.model.as_ref().map(|model| std::sync::Arc::as_ptr(model.listing()) as usize);
+    if old_ptr != new_ptr {
+        let new_names = listing_names(st);
+        st.sel = st.sel.remap(&old_names, &new_names, &[]);
+    }
     rebuild_rows(st);
     let mut rc = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
@@ -1937,11 +2133,339 @@ fn kick_model(hwnd: HWND) {
     }
 }
 
+fn mods_of(wp: u32) -> Mods {
+    let ctrl = wp & MK_CONTROL.0 != 0 || unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let shift = wp & MK_SHIFT.0 != 0 || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    match (ctrl, shift) {
+        (true, true) => Mods::CtrlShift,
+        (true, false) => Mods::Ctrl,
+        (false, true) => Mods::Shift,
+        (false, false) => Mods::Plain,
+    }
+}
+
+fn listing_len(st: &State) -> usize {
+    st.model.as_ref().map(|model| model.listing().len()).unwrap_or(0)
+}
+
+fn listing_names(st: &State) -> Vec<String> {
+    let Some(model) = st.model.as_ref() else { return Vec::new() };
+    let listing = model.listing();
+    (0..listing.len()).filter_map(|index| listing.name(index)).collect()
+}
+
+fn row_selected(st: &State, view: usize) -> bool {
+    st.rows.get(view).is_some_and(|id| st.sel.contains(*id))
+}
+
+fn paint_token(st: &State, view: usize) -> usize {
+    if st.grouped() && !st.icon() { st.flow.detail_row_of_item(view).unwrap_or(view) } else { view }
+}
+
+fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    (rc.right, rc.bottom)
+}
+
+fn visible_views(hwnd: HWND, st: &State) -> Vec<usize> {
+    if st.rows.is_empty() {
+        return Vec::new();
+    }
+    let (width, height) = client_size(hwnd);
+    if st.grouped() && st.icon() {
+        return st.flow.items_in_y(st.scroll_y, st.scroll_y.saturating_add(height));
+    }
+    if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, st.rows.len());
+        return (range.start..range.end).collect();
+    }
+    let m = metrics(st.dpi);
+    let body = (height - if st.grouped() { m.header_h } else { m.header_h }).max(0);
+    let _ = width;
+    if st.grouped() {
+        let (start, end) = visible_band(st.top, body, m.row_h, st.flow.detail_len());
+        let mut out = Vec::new();
+        for visual in start..end {
+            if let Place::Item(index) = st.flow.place_details(visual) {
+                out.push(index);
+            }
+        }
+        return out;
+    }
+    let (start, end) = visible_band(st.top, body, m.row_h, st.rows.len());
+    (start..end).collect()
+}
+
+fn diff_tokens(hwnd: HWND, st: &State, before: &select::Selection) -> Vec<Option<usize>> {
+    select::changed_views(&st.rows, before, &st.sel, visible_views(hwnd, st)).into_iter().map(|view| Some(paint_token(st, view))).collect()
+}
+
+fn click_row(hwnd: HWND, st: &mut State, view: usize, mods: Mods) -> Vec<Option<usize>> {
+    let Some(id) = st.rows.get(view).copied() else { return Vec::new() };
+    let before = st.sel.clone();
+    let len = listing_len(st);
+    match mods {
+        Mods::Plain => st.sel.click_one(len, id),
+        Mods::Ctrl => st.sel.toggle(len, id),
+        Mods::Shift | Mods::CtrlShift => {
+            let order = st.rows.clone();
+            st.sel.shift_range(len, &order, id, mods == Mods::CtrlShift);
+        }
+    }
+    diff_tokens(hwnd, st, &before)
+}
+
+fn clear_selection(hwnd: HWND, st: &mut State, keep: bool) -> Vec<Option<usize>> {
+    if keep {
+        return Vec::new();
+    }
+    let before = st.sel.clone();
+    st.sel.clear();
+    if let Some(&id) = st.rows.get(st.focus) {
+        st.sel.set_anchor(Some(id));
+    }
+    diff_tokens(hwnd, st, &before)
+}
+
+fn body_edges(hwnd: HWND, st: &State) -> (i32, i32) {
+    let (_w, h) = client_size(hwnd);
+    let top = if st.icon() { 0 } else { metrics(st.dpi).header_h };
+    (top, h)
+}
+
+fn band_outside(hwnd: HWND, st: &State) -> bool {
+    let Some((_, y)) = st.pointer.cursor() else { return false };
+    let (top, bottom) = body_edges(hwnd, st);
+    select::edge_over(y, top, bottom) != 0
+}
+
+fn grouped_icon_hits(hwnd: HWND, st: &State, rect: select::Rect) -> Vec<usize> {
+    let g = icon_geom(hwnd, st);
+    let y0 = st.scroll_y.saturating_add(rect.top);
+    let y1 = st.scroll_y.saturating_add(rect.bottom.max(rect.top.saturating_add(1)));
+    let mut out = Vec::new();
+    for index in st.flow.items_in_y(y0, y1) {
+        let Some((x, y)) = st.flow.item_origin(index) else { continue };
+        let top = y.saturating_sub(st.scroll_y);
+        let cell = select::Rect { left: x, top, right: x.saturating_add(g.grid.cell_w), bottom: top.saturating_add(g.grid.cell_h) };
+        if rect.intersects(cell) {
+            out.push(index);
+        }
+    }
+    out
+}
+
+fn band_ids(hwnd: HWND, st: &State, rect: select::Rect) -> Vec<u32> {
+    let (width, _height) = client_size(hwnd);
+    let views = if st.grouped() && st.icon() {
+        grouped_icon_hits(hwnd, st, rect)
+    } else if st.grouped() {
+        let m = metrics(st.dpi);
+        select::visual_hits(st.top, st.flow.detail_len(), m.header_h, m.row_h, width, rect, |visual| match st.flow.place_details(visual) {
+            Place::Item(index) => Some(index),
+            _ => None,
+        })
+    } else if st.icon() {
+        let g = icon_geom(hwnd, st);
+        select::icon_hits(st.top, g.grid.columns, g.grid.cell_w, g.grid.cell_h, st.rows.len(), rect)
+    } else {
+        let m = metrics(st.dpi);
+        select::details_hits(st.top, st.rows.len(), m.header_h, m.row_h, width, rect)
+    };
+    views.into_iter().filter_map(|view| st.rows.get(view).copied()).collect()
+}
+
+fn refresh_band(hwnd: HWND, st: &mut State) -> (Vec<Option<usize>>, Option<select::Rect>) {
+    let now = st.pointer.band_rect();
+    let dirty_rect = match (st.band_drawn, now) {
+        (Some(old), Some(new)) => Some(old.union(new)),
+        (None, Some(new)) => Some(new),
+        (Some(old), None) => Some(old),
+        (None, None) => None,
+    };
+    st.band_drawn = now;
+    let Some(rect) = now else { return (Vec::new(), dirty_rect) };
+    let before = st.sel.clone();
+    let hits = band_ids(hwnd, st, rect);
+    let base = st.band_base.clone();
+    let ctrl = st.pointer.band_ctrl();
+    st.sel.apply_hits(listing_len(st), &base, &hits, ctrl);
+    (diff_tokens(hwnd, st, &before), dirty_rect)
+}
+
+fn invalidate_band(hwnd: HWND, rect: select::Rect) {
+    with_state(hwnd, |st| mark_paint(st, "band", false));
+    let band = RECT { left: rect.left, top: rect.top, right: rect.right.max(rect.left + 1), bottom: rect.bottom.max(rect.top + 1) };
+    counters::note_invalidate();
+    unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+}
+
+fn invalidate_chrome(hwnd: HWND) {
+    let rows = with_state(hwnd, |st| {
+        let mut views = visible_views(hwnd, st);
+        views.retain(|&view| row_selected(st, view) || view == st.focus);
+        views.into_iter().map(|view| Some(paint_token(st, view))).collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    invalidate_rows(hwnd, &rows, "focus");
+}
+
+fn arm_band_timer(hwnd: HWND) {
+    // BAND_TIMER is the rubber-band autoscroll one-shot. The handler kills it
+    // and calls this again only while the button is still down.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), BAND_TIMER, 30, None) };
+}
+
+fn kill_band_timer(hwnd: HWND) {
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), BAND_TIMER) };
+}
+
+fn on_up(hwnd: HWND) {
+    let acted = with_state(hwnd, |st| {
+        st.drag = None;
+        let effect = st.pointer.up();
+        let rect = st.band_drawn.take();
+        let rows = match effect {
+            Effect::Click { view, mods } => {
+                st.focus = view;
+                click_row(hwnd, st, view, mods)
+            }
+            _ => Vec::new(),
+        };
+        (rows, rect)
+    });
+    kill_band_timer(hwnd);
+    unsafe { let _ = ReleaseCapture(); }
+    let Some((rows, rect)) = acted else { return };
+    if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "select");
+    }
+    if let Some(rect) = rect {
+        invalidate_band(hwnd, rect);
+    }
+}
+
+fn on_capture_lost(hwnd: HWND) {
+    let acted = with_state(hwnd, |st| {
+        st.drag = None;
+        if st.pointer.cancel() != Effect::BandCancel {
+            return None;
+        }
+        let before = st.sel.clone();
+        st.sel = st.band_base.clone();
+        let rows = diff_tokens(hwnd, st, &before);
+        let rect = st.band_drawn.take();
+        Some((rows, rect))
+    });
+    kill_band_timer(hwnd);
+    let Some(Some((rows, rect))) = acted else { return };
+    if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "select");
+    }
+    if let Some(rect) = rect {
+        invalidate_band(hwnd, rect);
+    }
+}
+
+fn on_band_tick(hwnd: HWND) {
+    let acted = with_state(hwnd, |st| {
+        if !st.pointer.banding() {
+            return None;
+        }
+        let Some((_, y)) = st.pointer.cursor() else { return None };
+        let (top, bottom) = body_edges(hwnd, st);
+        let over = select::edge_over(y, top, bottom);
+        let elapsed = st.band_at.map(|start| start.elapsed().as_millis() as u64).unwrap_or(30);
+        st.band_at = Some(std::time::Instant::now());
+        let delta = select::autoscroll_rows(over, elapsed);
+        let mut scrolled = None;
+        if delta != 0 {
+            let prev = (st.top, st.focus, st.scroll_y);
+            if st.icon() {
+                let g = icon_geom(hwnd, st);
+                scroll_icon(st, delta, &g);
+            } else {
+                scroll_rows(st, delta, body_page(hwnd, st.dpi));
+            }
+            scrolled = Some(prev);
+        }
+        let (rows, rect) = refresh_band(hwnd, st);
+        Some((scrolled, rows, rect, over != 0))
+    });
+    let Some(Some((scrolled, rows, rect, outside))) = acted else { return };
+    if let Some((top, focus, y)) = scrolled {
+        finish_scroll(hwnd, top, focus, y);
+    }
+    if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "select");
+    }
+    if let Some(rect) = rect {
+        invalidate_band(hwnd, rect);
+    }
+    if outside {
+        arm_band_timer(hwnd);
+    }
+}
+
+fn cancel_band(hwnd: HWND) -> bool {
+    let active = with_state(hwnd, |st| st.pointer.banding()).unwrap_or(false);
+    if !active {
+        return false;
+    }
+    on_capture_lost(hwnd);
+    unsafe { let _ = ReleaseCapture(); }
+    true
+}
+
+fn toggle_focus(hwnd: HWND) {
+    let rows = with_state(hwnd, |st| {
+        let view = st.focus;
+        let Some(id) = st.rows.get(view).copied() else { return Vec::new() };
+        let before = st.sel.clone();
+        st.sel.toggle(listing_len(st), id);
+        let mut dirty = diff_tokens(hwnd, st, &before);
+        dirty.push(Some(paint_token(st, view)));
+        dirty
+    })
+    .unwrap_or_default();
+    invalidate_rows(hwnd, &rows, "select");
+}
+
+fn select_all(hwnd: HWND) {
+    let rows = with_state(hwnd, |st| {
+        let before = st.sel.clone();
+        let len = listing_len(st);
+        if st.rows.len() == len {
+            st.sel.select_all(len);
+        } else {
+            let ids = st.rows.clone();
+            st.sel.select_ids(len, &ids);
+        }
+        diff_tokens(hwnd, st, &before)
+    })
+    .unwrap_or_default();
+    invalidate_rows(hwnd, &rows, "select");
+}
+
+fn child_path(st: &State, view: usize) -> Option<(String, bool)> {
+    let model = st.model.as_ref()?;
+    let index = *st.rows.get(view)? as usize;
+    let listing = model.listing();
+    let name = listing.name(index)?;
+    let dir = listing.items().get(index).is_some_and(|item| item.is_dir != 0);
+    let path = if st.path.ends_with(['\\', '/']) { format!("{}{name}", st.path) } else { format!("{}\\{name}", st.path) };
+    Some((path, dir))
+}
+
 fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
     let mut fallback_pane = None;
     let mut resize = false;
     let mut rows = Vec::new();
     let mut groups = Vec::new();
+    let mut groups_band: Option<select::Rect> = None;
+    let mut arm_band = false;
     with_state(hwnd, |st| {
         if let Some(drag) = st.drag.as_ref() {
             let m = metrics(st.dpi);
@@ -1953,13 +2477,33 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
             return;
         }
         if button {
-            if let Some(press) = st.press.as_ref() {
-                let dx = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
-                let dy = unsafe { GetSystemMetrics(SM_CYDRAG) }.max(4);
-                if (x - press.x).abs() >= dx || (y - press.y).abs() >= dy {
+            let slop = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
+            match st.pointer.move_to(x, y, true, slop) {
+                Effect::DragOut => {
                     fallback_pane = Some(st.pane);
                     return;
                 }
+                Effect::BandStart => {
+                    st.band_base = st.sel.clone();
+                    st.band_at = Some(std::time::Instant::now());
+                    let (dirty, rect) = refresh_band(hwnd, st);
+                    rows.extend(dirty);
+                    if let Some(rect) = rect {
+                        groups_band = Some(rect);
+                    }
+                    arm_band = true;
+                }
+                Effect::BandMove => {
+                    let (dirty, rect) = refresh_band(hwnd, st);
+                    rows.extend(dirty);
+                    if let Some(rect) = rect {
+                        groups_band = Some(rect);
+                    }
+                    if band_outside(hwnd, st) {
+                        arm_band = true;
+                    }
+                }
+                _ => {}
             }
         }
         let hit = hit_of(hwnd, st, x, y);
@@ -1992,22 +2536,29 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
         return;
     }
     track_leave(hwnd);
+    if arm_band {
+        arm_band_timer(hwnd);
+    }
     if resize {
         invalidate_full(hwnd, "size");
     } else if !rows.is_empty() {
-        invalidate_rows(hwnd, &rows, "hover");
+        invalidate_rows(hwnd, &rows, "select");
+    }
+    if let Some(rect) = groups_band {
+        invalidate_band(hwnd, rect);
     }
     for band in groups {
         invalidate_group(hwnd, band);
     }
 }
 
-fn on_down(hwnd: HWND, (x, y): (i32, i32)) {
+fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
     let mut pane_active = None;
     let mut rows = Vec::new();
     let mut header = false;
     let mut resize = false;
     let mut collapse_from = None;
+    let mut capture = false;
     with_state(hwnd, |st| {
         pane_active = Some(st.pane);
         let hit = hit_of(hwnd, st, x, y);
@@ -2015,7 +2566,6 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32)) {
             Hit::Divider(index) => {
                 st.down = Some(open::Press::Divider(index));
                 st.drag = Some(ColDrag { index, origin_x: x, origin_w: st.widths[index] });
-                st.press = None;
                 resize = true;
             }
             Hit::Header(column) => {
@@ -2028,21 +2578,27 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32)) {
             }
             Hit::Row(row) => {
                 // Focus moves in this message. There is no rename timer.
+                // A plain click on a selected row waits for mouse up, so a later
+                // drag can take the whole set with it.
                 st.down = Some(open::Press::Item(row));
                 if open::press_act(open::Press::Item(row), false) == open::PressAct::Focus(row) {
+                    let selected = row_selected(st, row);
+                    let effect = st.pointer.down_item(row, selected, mods, x, y);
                     let old = st.focus;
+                    rows.extend(match effect {
+                        Effect::Click { view, mods } => click_row(hwnd, st, view, mods),
+                        _ => Vec::new(),
+                    });
                     st.focus = row;
-                    st.press = Some(RowPress { x, y });
-                    unsafe { let _ = SetCapture(hwnd); }
+                    capture = true;
                     if old != row {
-                        rows.push(Some(old));
-                        rows.push(Some(row));
+                        rows.push(Some(paint_token(st, old)));
+                        rows.push(Some(paint_token(st, row)));
                     }
                 }
             }
             Hit::Group(band) => {
                 st.down = Some(open::Press::Group);
-                st.press = None;
                 if open::press_act(open::Press::Group, false) == open::PressAct::Toggle {
                     if let Some(id) = st.flow.bands.get(band).map(|item| item.id.clone()) {
                         group::toggle_collapsed(&mut st.collapsed, st.group.key, &id);
@@ -2057,10 +2613,18 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32)) {
             }
             Hit::None => {
                 st.down = Some(open::Press::Empty);
-                st.press = None;
+                let keep = matches!(mods, Mods::Ctrl | Mods::CtrlShift);
+                let effect = st.pointer.down_empty(keep, x, y);
+                if matches!(effect, Effect::Clear { .. }) {
+                    rows.extend(clear_selection(hwnd, st, keep));
+                    capture = true;
+                }
             }
         }
     });
+    if capture {
+        unsafe { let _ = SetCapture(hwnd); }
+    }
     if let Some(pane) = pane_active {
         unsafe { crate::set_active(pane) };
     }
@@ -3175,6 +3739,9 @@ fn paint(hwnd: HWND) {
                     }
                 }
             }
+            if let Some(rect) = st.pointer.band_rect() {
+                clips.push(PxRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom });
+            }
         }
         let frame = build_frame(hwnd, st, rc.right, rc.bottom, &rows);
         (frame, clips, all, header, why, rows.len())
@@ -3320,7 +3887,8 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
                 ThumbState::Ready { w, h } => (w, h),
                 _ => (0, 0),
             };
-            let selected = st.focus == list_index && !st.rows.is_empty();
+            let selected = st.rows.get(list_index).is_some_and(|id| st.sel.contains(*id));
+            let is_focus = st.focus == list_index && !st.rows.is_empty();
             let look = row_look(selected, focused, st.hover == Some(list_index));
             // The paint brushes use this same look. The call keeps the colour table live.
             let _ = row_style(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed), look);
@@ -3341,6 +3909,8 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
                 thumb_w,
                 thumb_h,
                 look,
+                focused: is_focus,
+                focus_live: focused,
                 slot,
                 placed,
                 origin_x,
@@ -3394,6 +3964,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
         folder: st.path.clone(),
         group_headers,
         grouped: st.grouped(),
+        band: st.pointer.band_rect().map(|rect| PxRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }),
     }
 }
 
@@ -3482,6 +4053,53 @@ pub(crate) enum ChannelPick {
 
 pub(crate) fn list_hwnd(pane: usize) -> HWND {
     native_hwnd(pane)
+}
+
+/// Client point for a harness click. `empty` is above the window, which hit-tests as no row.
+pub(crate) fn channel_point(hwnd: HWND, index: Option<i64>, empty: bool) -> std::result::Result<(i32, i32), String> {
+    let found = with_state(hwnd, |st| {
+        if empty {
+            return Ok((4, -1));
+        }
+        let Some(index) = index else { return Err("click needs an index".to_string()) };
+        if index < 0 || index as usize >= st.rows.len() {
+            return Err(format!("row {index} is outside 0..{}", st.rows.len()));
+        }
+        let view = index as usize;
+        reveal_view(hwnd, st, view);
+        item_center(hwnd, st, view).ok_or_else(|| "the row has no cell".to_string())
+    });
+    found.ok_or_else(|| "native list is not showing".to_string())?
+}
+
+fn item_center(hwnd: HWND, st: &State, index: usize) -> Option<(i32, i32)> {
+    let (width, height) = client_size(hwnd);
+    if st.grouped() && st.icon() {
+        let (x, y) = st.flow.item_origin(index)?;
+        let g = icon_geom(hwnd, st);
+        let top = y.saturating_sub(st.scroll_y);
+        return Some((x + g.grid.cell_w / 2, top + g.grid.cell_h / 2));
+    }
+    if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let rect = grid::cell_rect(index, st.top, &g.grid, width, height)?;
+        return Some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2));
+    }
+    let m = metrics(st.dpi);
+    let visual = if st.grouped() { st.flow.detail_row_of_item(index).unwrap_or(index) } else { index };
+    let y = m.header_h + (visual as i32 - st.top as i32) * m.row_h + m.row_h / 2;
+    Some((m.pad_x + m.icon, y))
+}
+
+pub(crate) fn name_selected(pane: usize, name: &str) -> Option<bool> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| {
+        let model = st.model.as_ref()?;
+        let listing = model.listing();
+        let view = st.rows.iter().position(|id| listing.name(*id as usize).is_some_and(|row| row.eq_ignore_ascii_case(name)))?;
+        Some(row_selected(st, view))
+    })
+    .flatten()
 }
 
 /// Paint anything the list already invalidated, so a query matches the window.
@@ -3658,6 +4276,11 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
             "groups": groups,
             "rows": rows,
             "watch": watch_state(st),
+            "selected": st.sel.count_order(&st.rows),
+            "selected_listing": st.sel.count_listing(),
+            "selected_names": selected_names(st, 50),
+            "anchor": anchor_view(st).map(|index| serde_json::json!(index)).unwrap_or(serde_json::Value::Null),
+            "anchor_name": anchor_name(st).map(|name| serde_json::json!(name)).unwrap_or(serde_json::Value::Null),
         })
     })
 }
@@ -4118,12 +4741,15 @@ fn install_kept(hwnd: HWND, st: &mut State, model: ListModel, carried: Option<de
     let screen = if grouped && icon { item_screen(st, &top_name) } else { 0 };
     let visual_off = if grouped && !icon { visual_offset(st, &top_name) } else { 0 };
     let old_recs = st.model.as_ref().map(|model| watch::records_of(model.listing())).unwrap_or_default();
+    let old_listing = listing_names(st);
     st.model = Some(model);
     let new_recs = st.model.as_ref().map(|model| watch::records_of(model.listing())).unwrap_or_default();
     let (refresh, dropped, renames) = match carried {
         Some(change) => (change.refresh, change.dropped, change.renames),
         None => delta::diff_records(&old_recs, &new_recs),
     };
+    let new_listing = listing_names(st);
+    st.sel = st.sel.remap(&old_listing, &new_listing, &renames);
     rebuild_rows(st);
     let new_names = row_names(st);
     let (focus_i, top_i) = delta::place(&old_names, &new_names, &focus_name, &top_name, &renames);

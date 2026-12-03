@@ -45,7 +45,7 @@ use windows::core::Interface;
 
 use crate::imports::*;
 use crate::pane::native::{
-    arm_counters, armed, channel_focus, channel_group, channel_mode, channel_open, channel_scroll, channel_state, channel_toggle_group, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, showing, ChannelPick, ChannelScroll, ChannelView,
+    arm_counters, armed, channel_focus, channel_group, channel_mode, channel_open, channel_point, channel_scroll, channel_state, channel_toggle_group, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, selected_count, selected_paths, showing, ChannelPick, ChannelScroll, ChannelView,
 };
 
 pub(crate) const WM_HARNESS: u32 = WM_APP + 142;
@@ -299,6 +299,10 @@ fn handle_line(line: &str) -> String {
     let cmd = value.get("cmd").and_then(|item| item.as_str()).unwrap_or("");
     let reply = match cmd {
         "key" => handle_key(&value),
+        "click" => handle_click(&value),
+        "band" => handle_band(&value),
+        "select-all" => handle_select_all(),
+        "clear" => handle_clear(),
         "wait" => handle_wait(&value),
         "wait-quiet" => handle_wait_quiet(&value),
         "counters" => counters_reply(),
@@ -536,6 +540,7 @@ fn dispatch_ui(line: &str) -> String {
         "group" => group_reply(&value),
         "toggle-group" => toggle_group_reply(&value),
         "shot" => shot_reply(&value),
+        "point" => point_reply(&value),
         other => fail(&format!("unknown command: {other}")),
     }
 }
@@ -561,8 +566,138 @@ fn folder_reply() -> String {
 }
 
 fn selection_reply() -> String {
-    // Selection is the next list change. The field is always present.
-    finish(json!({"names": [], "wired": false, "selection": "not_wired"}))
+    let pane = crate::active_pane();
+    if !showing(pane) {
+        return finish(json!({"names": [], "count": 0, "wired": false, "selection": "not_wired"}));
+    }
+    let paths = selected_paths(pane, 50).unwrap_or_default();
+    let names: Vec<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
+    let count = selected_count(pane).unwrap_or(0);
+    finish(json!({"names": names, "count": count, "wired": true, "selection": "native"}))
+}
+
+fn point_reply(value: &Value) -> String {
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    let empty = value.get("empty").and_then(|item| item.as_bool()).unwrap_or(false);
+    let index = value.get("index").and_then(|item| item.as_i64());
+    match channel_point(hwnd, index, empty) {
+        Ok((x, y)) => finish(json!({"x": x, "y": y})),
+        Err(message) => fail(&message),
+    }
+}
+
+fn handle_click(value: &Value) -> String {
+    let Some(index) = value.get("index").and_then(|item| item.as_i64()) else {
+        return fail("click needs an index");
+    };
+    let ctrl = value.get("ctrl").and_then(|item| item.as_bool()).unwrap_or(false);
+    let shift = value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false);
+    let hwnd = match list_from_info() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    let point = call_ui(&json!({"v": 1, "cmd": "point", "index": index}).to_string());
+    let Some((x, y)) = point_xy(&point) else { return point };
+    if !post_click(hwnd, x, y, ctrl, shift) {
+        return fail("the click could not be posted");
+    }
+    settle_state()
+}
+
+fn handle_band(value: &Value) -> String {
+    let num = |key: &str| value.get(key).and_then(|item| item.as_i64()).map(|item| item as i32);
+    let (Some(x1), Some(y1), Some(x2), Some(y2)) = (num("x1"), num("y1"), num("x2"), num("y2")) else {
+        return fail("band needs x1 y1 x2 y2");
+    };
+    let ctrl = value.get("ctrl").and_then(|item| item.as_bool()).unwrap_or(false);
+    let hwnd = match list_from_info() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    if !post_mouse(hwnd, WM_LBUTTONDOWN, x1, y1, ctrl, false, true) {
+        return fail("the band could not be posted");
+    }
+    if !post_mouse(hwnd, WM_MOUSEMOVE, x2, y2, ctrl, false, true) {
+        return fail("the band could not be posted");
+    }
+    if y1 < 0 || y2 < 0 || y1 > 4000 || y2 > 4000 {
+        // Held past the edge so the one-shot autoscroll can run, then released.
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    if !post_mouse(hwnd, WM_LBUTTONUP, x2, y2, ctrl, false, false) {
+        return fail("the band could not be posted");
+    }
+    settle_state()
+}
+
+fn handle_select_all() -> String {
+    let hwnd = match list_from_info() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    if !post_chord(hwnd, VK_A.0, true, false, false, WM_KEYDOWN, WM_KEYUP) {
+        return fail("select-all could not be posted");
+    }
+    settle_state()
+}
+
+fn handle_clear() -> String {
+    let hwnd = match list_from_info() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    let point = call_ui(r#"{"v":1,"cmd":"point","empty":true}"#);
+    let Some((x, y)) = point_xy(&point) else { return point };
+    if !post_click(hwnd, x, y, false, false) {
+        return fail("clear could not be posted");
+    }
+    settle_state()
+}
+
+fn list_from_info() -> std::result::Result<HWND, String> {
+    hwnd_from_info(&call_ui(r#"{"v":1,"cmd":"info"}"#), "list")
+}
+
+fn point_xy(body: &str) -> Option<(i32, i32)> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    if value.get("ok").and_then(|item| item.as_bool()) != Some(true) {
+        return None;
+    }
+    let x = value.get("x").and_then(|item| item.as_i64())? as i32;
+    let y = value.get("y").and_then(|item| item.as_i64())? as i32;
+    Some((x, y))
+}
+
+fn post_click(hwnd: HWND, x: i32, y: i32, ctrl: bool, shift: bool) -> bool {
+    post_mouse(hwnd, WM_LBUTTONDOWN, x, y, ctrl, shift, true)
+        && post_mouse(hwnd, WM_MOUSEMOVE, x, y, ctrl, shift, true)
+        && post_mouse(hwnd, WM_LBUTTONUP, x, y, ctrl, shift, false)
+}
+
+fn post_mouse(hwnd: HWND, msg: u32, x: i32, y: i32, ctrl: bool, shift: bool, button: bool) -> bool {
+    if !hwnd_owned(hwnd) {
+        return false;
+    }
+    let mut flags = 0u32;
+    if button {
+        flags |= MK_LBUTTON.0;
+    }
+    if ctrl {
+        flags |= MK_CONTROL.0;
+    }
+    if shift {
+        flags |= MK_SHIFT.0;
+    }
+    let lp = ((y as u16 as u32) << 16) | (x as u16 as u32);
+    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(flags as usize), LPARAM(lp as isize)).is_ok() }
+}
+
+fn settle_state() -> String {
+    std::thread::sleep(Duration::from_millis(60));
+    call_ui(r#"{"v":1,"cmd":"state"}"#)
 }
 
 fn focus_reply() -> String {

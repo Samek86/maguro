@@ -35,7 +35,10 @@ pub(crate) fn route(gesture: Gesture) -> Route {
     match gesture {
         // Activate is handled here: double-click and Enter call the same
         // navigate and file-open paths as the Explorer list.
-        Gesture::RightClick | Gesture::DragStart | Gesture::Rename | Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste | Gesture::SelectAll | Gesture::TypeToFind => Route::Fallback,
+        // Select-all is handled here. Copy, cut, paste, and the rest still
+        // open the Explorer list for that gesture.
+        Gesture::RightClick | Gesture::DragStart | Gesture::Rename | Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste | Gesture::TypeToFind => Route::Fallback,
+        Gesture::SelectAll => Route::Handle,
         Gesture::Scroll | Gesture::Header | Gesture::Wheel | Gesture::Activate => Route::Handle,
     }
 }
@@ -69,12 +72,12 @@ mod tests {
             Gesture::Copy,
             Gesture::Cut,
             Gesture::Paste,
-            Gesture::SelectAll,
             Gesture::TypeToFind,
         ];
         for gesture in fallback {
             assert_eq!(route(gesture), Route::Fallback, "{gesture:?}");
         }
+        assert_eq!(route(Gesture::SelectAll), Route::Handle);
         assert_eq!(route(Gesture::Scroll), Route::Handle);
         assert_eq!(route(Gesture::Header), Route::Handle);
         assert_eq!(route(Gesture::Wheel), Route::Handle);

@@ -56,7 +56,7 @@ pub(crate) fn list_colors(dark: bool) -> ListColors {
     }
 }
 
-/// How one row is painted. The keyboard focus row is the selection stand-in until selection input lands.
+/// How one row is painted. Selection is a fill. Focus is a 1px outline on top of that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowLook {
     Normal,
@@ -828,8 +828,15 @@ mod tests {
             include_str!("open.rs"),
             include_str!("delta.rs"),
             include_str!("watch.rs"),
+            include_str!("select.rs"),
         );
-        assert!(!src.contains("SetTimer"), "the native list must not arm a timer to repaint");
+        // Rubber-band autoscroll is the only timer. It is a one-shot: the
+        // handler kills it, and arms it again only while the button is still
+        // down. Mouse up and capture loss both kill it, so a repaint never
+        // waits on a clock. Count the calls, not a comment that names the API.
+        let timers: Vec<_> = src.lines().filter(|line| line.contains("SetTimer(")).collect();
+        assert_eq!(timers.len(), 1, "unexpected SetTimer:\n{}", timers.join("\n"));
+        assert!(timers[0].contains("BAND_TIMER"), "the one timer must be the band autoscroll: {}", timers[0]);
     }
 
     fn box_at(dpi: i32, client_w: i32, client_h: i32) -> ScrollBox {

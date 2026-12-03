@@ -29,9 +29,12 @@ use crate::imports::*;
 
 /// The file list of one pane.
 ///
-/// `Native` is the Maguro-drawn details view. It still owns the Explorer
-/// browser so a fallback can show that browser again. Selection and focus
-/// queries are empty while `Native` is showing: [`view_of`] returns `None`.
+/// `Native` is the Maguro-drawn list. It still owns the Explorer browser so a
+/// fallback can show that browser again. [`view_of`] stays `None` while the
+/// drawn list is up: the hidden browser is not kept in sync (a 100,000-row
+/// `SelectItem` cannot meet the select-all budget, and its rows lag the
+/// native filter, group, and watch snapshot). [`rows_at`] is the feature
+/// seam. Its selection methods read the drawn list.
 #[derive(Clone)]
 pub(crate) enum FileList {
     Shell(ShellList),
@@ -75,8 +78,8 @@ impl FileList {
         unsafe { std::ptr::write(self, next) };
     }
 
-    /// Current folder is the pane path. Native selection and focus are empty.
-    /// `rows_at` is what feature code calls; these answers are for the seam tests.
+    /// Current folder is the pane path. These answers are the seam tests' own
+    /// stand-ins. Live selection goes through [`rows_at`], not these methods.
     #[allow(dead_code)]
     pub(crate) fn seam_folder<'a>(&self, pane_path: &'a str) -> &'a str {
         pane_path
@@ -117,7 +120,7 @@ pub(crate) fn eb_of(i: usize) -> Option<IExplorerBrowser> {
 }
 
 pub(crate) unsafe fn view_of<T: Interface>(i: usize) -> Option<T> {
-    // The drawn list has no shell selection yet. Callers see an empty view.
+    // The hidden Explorer view is not the selection source. See `FileList`.
     let native = crate::app::app(|a| a.panes.get(i).and_then(|p| p.as_ref()).is_some_and(|p| p.list.is_native()));
     if native {
         return None;
@@ -125,9 +128,14 @@ pub(crate) unsafe fn view_of<T: Interface>(i: usize) -> Option<T> {
     eb_of(i)?.GetCurrentView::<T>().ok()
 }
 
-/// One `GetCurrentView` as `IFolderView2`. `None` when the pane has no view yet.
+/// One folder view. The drawn list answers selection itself; every other pane
+/// is one `GetCurrentView` as `IFolderView2`. `None` when a shell pane has no
+/// view yet.
 pub(crate) unsafe fn rows_at(pane: usize) -> Option<FolderRows> {
-    Some(FolderRows { fv: view_of::<IFolderView2>(pane)? })
+    if crate::pane::native::showing(pane) {
+        return Some(FolderRows { kind: RowsKind::Native(pane) });
+    }
+    Some(FolderRows { kind: RowsKind::Shell(view_of::<IFolderView2>(pane)?) })
 }
 
 /// One `GetCurrentView` as `IShellView`. `None` when the pane has no view yet.
@@ -141,77 +149,261 @@ pub(crate) unsafe fn run_default(pane: usize) -> bool {
     super::nav::take_default(pane, sv.as_ref())
 }
 
-/// Folder view from a single `GetCurrentView`. Methods are the calls feature code made on it.
+enum RowsKind {
+    Shell(IFolderView2),
+    Native(usize),
+}
+
+/// Folder view from a single `GetCurrentView`, or the drawn list's selection.
+/// Methods are the calls feature code made on the shell view.
 pub(crate) struct FolderRows {
-    fv: IFolderView2,
+    kind: RowsKind,
 }
 
 impl FolderRows {
+    fn shell(&self) -> Result<&IFolderView2> {
+        match &self.kind {
+            RowsKind::Shell(fv) => Ok(fv),
+            RowsKind::Native(_) => Err(E_FAIL.into()),
+        }
+    }
+
+    fn native(&self) -> Option<usize> {
+        match self.kind {
+            RowsKind::Native(pane) => Some(pane),
+            RowsKind::Shell(_) => None,
+        }
+    }
+
     pub(crate) unsafe fn count_all(&self) -> Result<i32> {
-        self.fv.ItemCount(SVGIO_ALLVIEW)
+        if let Some(pane) = self.native() {
+            return crate::pane::native::selected_total(pane).ok_or_else(|| windows::core::Error::from(E_FAIL));
+        }
+        self.shell()?.ItemCount(SVGIO_ALLVIEW)
     }
 
     pub(crate) unsafe fn count_selected(&self) -> Result<i32> {
-        self.fv.ItemCount(SVGIO_SELECTION)
+        if let Some(pane) = self.native() {
+            return crate::pane::native::selected_count(pane).ok_or_else(|| windows::core::Error::from(E_FAIL));
+        }
+        self.shell()?.ItemCount(SVGIO_SELECTION)
     }
 
     pub(crate) unsafe fn focused(&self) -> Result<i32> {
-        self.fv.GetFocusedItem()
+        if let Some(pane) = self.native() {
+            return crate::pane::native::selected_focus(pane).ok_or_else(|| windows::core::Error::from(E_FAIL));
+        }
+        self.shell()?.GetFocusedItem()
     }
 
     pub(crate) unsafe fn parent_folder(&self) -> Result<IShellFolder> {
-        self.fv.GetFolder::<IShellFolder>()
+        if let Some(pane) = self.native() {
+            let item = self.parent_item_native(pane)?;
+            return item.BindToHandler(None, &BHID_SFObject);
+        }
+        self.shell()?.GetFolder::<IShellFolder>()
     }
 
     pub(crate) unsafe fn parent_item(&self) -> Result<IShellItem> {
-        self.fv.GetFolder::<IShellItem>()
+        if let Some(pane) = self.native() {
+            return self.parent_item_native(pane);
+        }
+        self.shell()?.GetFolder::<IShellItem>()
+    }
+
+    unsafe fn parent_item_native(&self, pane: usize) -> Result<IShellItem> {
+        let path = crate::pane::native::selected_folder(pane).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        SHCreateItemFromParsingName(&HSTRING::from(path), None)
     }
 
     pub(crate) unsafe fn selected_items(&self) -> Result<IShellItemArray> {
-        self.fv.GetSelection(false)
+        if let Some(pane) = self.native() {
+            return native_item_array(pane);
+        }
+        self.shell()?.GetSelection(false)
     }
 
     pub(crate) unsafe fn selected_enum(&self) -> Result<IEnumIDList> {
-        self.fv.Items::<IEnumIDList>(SVGIO_SELECTION)
+        if let Some(pane) = self.native() {
+            return native_enum(pane);
+        }
+        self.shell()?.Items::<IEnumIDList>(SVGIO_SELECTION)
     }
 
     pub(crate) unsafe fn child_pidl(&self, index: i32) -> Result<*mut ITEMIDLIST> {
-        self.fv.Item(index)
+        if let Some(pane) = self.native() {
+            let (path, _) = crate::pane::native::selected_child(pane, index).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            return parse_pidl(&path);
+        }
+        self.shell()?.Item(index)
     }
 
     pub(crate) unsafe fn item_at(&self, index: i32) -> Result<IShellItem> {
-        self.fv.GetItem::<IShellItem>(index)
+        if let Some(pane) = self.native() {
+            let (path, _) = crate::pane::native::selected_child(pane, index).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            return SHCreateItemFromParsingName(&HSTRING::from(path), None);
+        }
+        self.shell()?.GetItem::<IShellItem>(index)
     }
 
     pub(crate) unsafe fn selection_state(&self, pidl: *const ITEMIDLIST) -> Result<u32> {
-        self.fv.GetSelectionState(pidl)
+        if let Some(pane) = self.native() {
+            let name = pidl_relative_name(pidl).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let on = crate::pane::native::name_selected(pane, &name).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            return Ok(if on { SVSI_SELECT.0 as u32 } else { 0 });
+        }
+        self.shell()?.GetSelectionState(pidl)
     }
 
     pub(crate) unsafe fn select_index(&self, index: i32, flags: u32) -> Result<()> {
-        self.fv.SelectItem(index, flags)
+        if let Some(pane) = self.native() {
+            return if crate::pane::native::select_view_flags(pane, index, flags) { Ok(()) } else { Err(E_FAIL.into()) };
+        }
+        self.shell()?.SelectItem(index, flags)
     }
 
     pub(crate) unsafe fn rename_focused(&self) -> Result<()> {
-        self.fv.DoRename()
+        self.shell()?.DoRename()
     }
 
     pub(crate) unsafe fn set_redraw(&self, on: bool) -> Result<()> {
-        self.fv.SetRedraw(on)
+        if self.native().is_some() {
+            return Ok(());
+        }
+        self.shell()?.SetRedraw(on)
     }
 
     pub(crate) unsafe fn items_hwnd(&self) -> HWND {
-        super::nav::view_list(&self.fv)
+        if let Some(pane) = self.native() {
+            return crate::pane::native::list_hwnd(pane);
+        }
+        self.shell().map(|fv| super::nav::view_list(fv)).unwrap_or_default()
     }
 
     pub(crate) unsafe fn host_hwnd(&self) -> Result<HWND> {
-        self.fv.cast::<IShellView>()?.GetWindow()
+        if let Some(pane) = self.native() {
+            return Ok(crate::pane::native::list_hwnd(pane));
+        }
+        self.shell()?.cast::<IShellView>()?.GetWindow()
     }
 
     /// Next or previous visible row. The shell call is the vtable slot the peek step used.
     pub(crate) unsafe fn visible_neighbour(&self, cur: i32, prev: bool) -> (HRESULT, i32) {
+        if let Some(pane) = self.native() {
+            let next = crate::pane::native::selected_neighbour(pane, cur, prev).unwrap_or(-1);
+            return (S_OK, next);
+        }
+        let Ok(fv) = self.shell() else { return (E_FAIL, -1) };
         let mut next = -1i32;
-        let hr = (Interface::vtable(&self.fv).GetVisibleItem)(Interface::as_raw(&self.fv), cur, prev.into(), &mut next);
+        let hr = (Interface::vtable(fv).GetVisibleItem)(Interface::as_raw(fv), cur, prev.into(), &mut next);
         (hr, next)
+    }
+}
+
+unsafe fn parse_pidl(path: &str) -> Result<*mut ITEMIDLIST> {
+    let mut pidl = std::ptr::null_mut();
+    SHParseDisplayName(&HSTRING::from(path), None, &mut pidl, 0, None)?;
+    if pidl.is_null() {
+        Err(E_FAIL.into())
+    } else {
+        Ok(pidl)
+    }
+}
+
+unsafe fn pidl_relative_name(pidl: *const ITEMIDLIST) -> Option<String> {
+    if pidl.is_null() {
+        return None;
+    }
+    let raw = SHGetNameFromIDList(pidl, SIGDN_PARENTRELATIVEPARSING).ok()?;
+    let name = crate::pwstr(raw);
+    (!name.is_empty()).then_some(name)
+}
+
+unsafe fn native_item_array(pane: usize) -> Result<IShellItemArray> {
+    let paths = crate::pane::native::selected_paths(pane, 100_000).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+    let mut pidls = Vec::with_capacity(paths.len());
+    for (path, _) in &paths {
+        if let Ok(pidl) = parse_pidl(path) {
+            pidls.push(pidl);
+        }
+    }
+    if pidls.is_empty() {
+        return Err(E_FAIL.into());
+    }
+    let refs: Vec<*const ITEMIDLIST> = pidls.iter().copied().map(|pidl| pidl as *const ITEMIDLIST).collect();
+    let array = SHCreateShellItemArrayFromIDLists(&refs);
+    for pidl in pidls {
+        CoTaskMemFree(Some(pidl as _));
+    }
+    array
+}
+
+unsafe fn native_enum(pane: usize) -> Result<IEnumIDList> {
+    let paths = crate::pane::native::selected_paths(pane, 100_000).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+    let mut pidls = Vec::new();
+    for (path, _) in &paths {
+        if let Ok(pidl) = parse_pidl(path) {
+            pidls.push(pidl);
+        }
+    }
+    if pidls.is_empty() {
+        return Err(E_FAIL.into());
+    }
+    Ok(NativeEnum { pidls: std::sync::Mutex::new(pidls), at: std::sync::Mutex::new(0) }.into())
+}
+
+#[implement(IEnumIDList)]
+struct NativeEnum {
+    pidls: std::sync::Mutex<Vec<*mut ITEMIDLIST>>,
+    at: std::sync::Mutex<usize>,
+}
+
+impl Drop for NativeEnum {
+    fn drop(&mut self) {
+        let Ok(pidls) = self.pidls.lock() else { return };
+        for pidl in pidls.iter().copied() {
+            unsafe { CoTaskMemFree(Some(pidl as _)) };
+        }
+    }
+}
+
+impl IEnumIDList_Impl for NativeEnum_Impl {
+    fn Next(&self, celt: u32, rgelt: *mut *mut ITEMIDLIST, pceltfetched: *mut u32) -> HRESULT {
+        if rgelt.is_null() || celt == 0 {
+            return E_INVALIDARG;
+        }
+        let mut at = self.at.lock().unwrap_or_else(|err| err.into_inner());
+        let pidls = self.pidls.lock().unwrap_or_else(|err| err.into_inner());
+        let mut fetched = 0u32;
+        while fetched < celt && *at < pidls.len() {
+            let cloned = unsafe { ILClone(pidls[*at]) };
+            if cloned.is_null() {
+                break;
+            }
+            unsafe { *rgelt.add(fetched as usize) = cloned };
+            *at += 1;
+            fetched += 1;
+        }
+        if !pceltfetched.is_null() {
+            unsafe { *pceltfetched = fetched };
+        }
+        if fetched == celt { S_OK } else { S_FALSE }
+    }
+
+    fn Skip(&self, celt: u32) -> HRESULT {
+        let mut at = self.at.lock().unwrap_or_else(|err| err.into_inner());
+        let len = self.pidls.lock().unwrap_or_else(|err| err.into_inner()).len();
+        *at = (*at + celt as usize).min(len);
+        if *at < len { S_OK } else { S_FALSE }
+    }
+
+    fn Reset(&self) -> HRESULT {
+        *self.at.lock().unwrap_or_else(|err| err.into_inner()) = 0;
+        S_OK
+    }
+
+    fn Clone(&self, _out: windows::core::OutRef<IEnumIDList>) -> HRESULT {
+        E_NOTIMPL
     }
 }
 
@@ -324,6 +516,16 @@ mod tests {
         assert_eq!(seam_hit_line("fv.GetCurrentViewMode()"), None);
         assert_eq!(seam_hit_line("eb.GetCurrentView::<T>()"), Some("GetCurrentView"));
         assert_eq!(seam_hit("shell/fav.rs", "fv.GetCurrentViewMode()"), None);
+    }
+
+    #[test]
+    fn native_select_flags_match_the_shell_bits() {
+        use windows::Win32::UI::Shell::{SVSI_DESELECT, SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT};
+        assert_eq!(super::super::native::F_SELECT, SVSI_SELECT.0 as u32);
+        assert_eq!(super::super::native::F_OTHERS, SVSI_DESELECTOTHERS.0 as u32);
+        assert_eq!(super::super::native::F_VISIBLE, SVSI_ENSUREVISIBLE.0 as u32);
+        assert_eq!(super::super::native::F_FOCUS, SVSI_FOCUSED.0 as u32);
+        assert_eq!(SVSI_DESELECT.0, 0);
     }
 
     #[test]

@@ -6,6 +6,9 @@
 
 mod counters;
 mod delta;
+mod select;
+#[cfg(test)]
+pub(crate) use select::{F_FOCUS, F_OTHERS, F_SELECT, F_VISIBLE};
 mod textcache;
 pub(crate) mod enumerate;
 pub(crate) mod icons;
@@ -26,8 +29,8 @@ mod win;
 pub(crate) use counters::{arm as arm_counters, armed, reset as reset_counters, snapshot as counter_snapshot};
 pub(crate) use enumerate::mark_ui_thread;
 pub(crate) use win::{
-    captures, channel_focus, channel_mode, channel_open, channel_scroll, channel_up, channel_view, fallback, flush_list, go_back, go_forward, go_parent, list_hwnd, list_proc, mode_pair, note_shell_arrival, on_hidden_changed, on_key, open_folder, paint_if_pending, prime_native,
-    channel_group, channel_state, channel_toggle_group, pane_group, reload, restyle_all, row_count, set_filter, set_pane_group, set_pane_mode, shell_deferred, showing, take_pending_top, wants_native, ChannelPick, ChannelScroll, ChannelView,
+    captures, channel_focus, channel_mode, channel_open, channel_point, channel_scroll, channel_up, channel_view, fallback, flush_list, go_back, go_forward, go_parent, list_hwnd, list_proc, mode_pair, note_shell_arrival, on_hidden_changed, on_key, open_folder, paint_if_pending, prime_native,
+    channel_group, channel_state, channel_toggle_group, pane_group, reload, restyle_all, row_count, select_view_flags, selected_child, selected_count, selected_focus, selected_folder, selected_neighbour, selected_paths, selected_total, name_selected, set_filter, set_pane_group, set_pane_mode, shell_deferred, showing, take_pending_top, wants_native, ChannelPick, ChannelScroll, ChannelView,
 };
 
 /// Direct2D and DirectWrite, once, on the UI thread, before the first folder.
