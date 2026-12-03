@@ -46,7 +46,7 @@ use windows::core::Interface;
 
 use crate::imports::*;
 use crate::pane::native::{
-    arm_counters, armed, channel_focus, channel_group, channel_mode, channel_open, channel_point, channel_scroll, channel_state, channel_toggle_group, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, selected_count, selected_paths, showing, ChannelPick, ChannelScroll, ChannelView,
+    arm_counters, armed, channel_focus, channel_group, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_state, channel_toggle_group, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, selected_count, selected_paths, showing, ChannelPick, ChannelScroll, ChannelView,
 };
 
 pub(crate) const WM_HARNESS: u32 = WM_APP + 142;
@@ -311,6 +311,7 @@ fn handle_line(line: &str) -> String {
         "key" => handle_key(&value),
         "char" => handle_char(&value),
         "click" => handle_click(&value),
+        "menu" => handle_menu(&value),
         "band" => handle_band(&value),
         "select-all" => handle_select_all(),
         "clear" => handle_clear(),
@@ -635,11 +636,268 @@ fn point_reply(value: &Value) -> String {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
     };
+    if value.get("background").and_then(|item| item.as_bool()) == Some(true) {
+        return match channel_menu_point(hwnd) {
+            Some((x, y)) => finish(json!({"x": x, "y": y})),
+            None => fail("native list is not showing"),
+        };
+    }
     let empty = value.get("empty").and_then(|item| item.as_bool()).unwrap_or(false);
     let index = value.get("index").and_then(|item| item.as_i64());
     match channel_point(hwnd, index, empty) {
         Ok((x, y)) => finish(json!({"x": x, "y": y})),
         Err(message) => fail(&message),
+    }
+}
+
+/// Right-click or the Apps / Shift+F10 menu. Reads the open menu, then closes it.
+/// A menu item is never invoked.
+fn handle_menu(value: &Value) -> String {
+    let shift = value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false);
+    let kbd = value.get("kbd").and_then(|item| item.as_bool()).unwrap_or(false);
+    let bg = value.get("bg").and_then(|item| item.as_bool()).unwrap_or(false);
+    let index = value.get("index").and_then(|item| item.as_i64());
+    let shot = value.get("shot").and_then(|item| item.as_str()).filter(|path| !path.is_empty()).map(PathBuf::from);
+    if let Some(path) = &shot {
+        if path_blocked(path) {
+            return fail("that path is not a place the channel may write");
+        }
+    }
+    let hwnd = match list_from_info() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    if !hwnd_owned(hwnd) {
+        return fail("the target window is not part of this process");
+    }
+    if kbd && !bg {
+        if let Some(index) = index {
+            if index < 0 {
+                return fail("menu item index is out of range");
+            }
+            let focused = call_ui(&json!({"v": 1, "cmd": "focus", "index": index}).to_string());
+            if serde_json::from_str::<Value>(&focused).ok().and_then(|body| body.get("ok").and_then(|item| item.as_bool())) != Some(true) {
+                return focused;
+            }
+        }
+    }
+    let before = menu_hwnds();
+    let started = Instant::now();
+    if !post_menu(hwnd, index, bg, shift, kbd) {
+        return fail("the menu gesture could not be posted");
+    }
+    let Some(menu) = wait_menu(&before, Duration::from_secs(45)) else {
+        return fail("the menu did not open");
+    };
+    let open_ms = started.elapsed().as_millis() as u64;
+    let (count, labels) = read_menu(menu);
+    let shot_result = shot.as_ref().map(|path| capture_menu_scene(path, menu));
+    cancel_menu(menu);
+    let _ = wait_menu_gone(menu, Duration::from_secs(3));
+    let mut shot_body = None;
+    if let Some(result) = shot_result {
+        match result {
+            Ok((width, height)) => {
+                let path = shot.as_ref().map(|path| path.display().to_string()).unwrap_or_default();
+                shot_body = Some(json!({"path": path, "width": width, "height": height}));
+            }
+            Err(message) => return fail(&message),
+        }
+    }
+    let mut body = json!({"open_ms": open_ms, "count": count, "labels": labels, "closed": true});
+    if let Some(shot) = shot_body {
+        if let Some(map) = body.as_object_mut() {
+            map.insert("shot".into(), shot);
+        }
+    }
+    finish(body)
+}
+
+fn post_menu(hwnd: HWND, index: Option<i64>, bg: bool, shift: bool, kbd: bool) -> bool {
+    if kbd && bg {
+        let mut ok = true;
+        if shift {
+            ok &= unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_SHIFT.0 as usize), LPARAM(1)).is_ok() };
+        }
+        ok &= unsafe { PostMessageW(Some(hwnd), WM_CONTEXTMENU, WPARAM(1), LPARAM(-1)).is_ok() };
+        if shift {
+            ok &= unsafe { PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_SHIFT.0 as usize), LPARAM(1)).is_ok() };
+        }
+        return ok;
+    }
+    if kbd {
+        let vk = if shift { VK_F10.0 } else { VK_APPS.0 };
+        return post_chord(hwnd, vk, false, false, shift, WM_KEYDOWN, WM_KEYUP);
+    }
+    let point = if bg {
+        call_ui(r#"{"v":1,"cmd":"point","background":true}"#)
+    } else if let Some(index) = index {
+        call_ui(&json!({"v": 1, "cmd": "point", "index": index}).to_string())
+    } else {
+        return false;
+    };
+    let Some((x, y)) = point_xy(&point) else { return false };
+    post_right(hwnd, x, y, shift)
+}
+
+fn post_right(hwnd: HWND, x: i32, y: i32, shift: bool) -> bool {
+    post_right_msg(hwnd, WM_RBUTTONDOWN, x, y, shift, true) && post_right_msg(hwnd, WM_RBUTTONUP, x, y, shift, false)
+}
+
+fn post_right_msg(hwnd: HWND, msg: u32, x: i32, y: i32, shift: bool, down: bool) -> bool {
+    if !hwnd_owned(hwnd) {
+        return false;
+    }
+    let mut flags = 0u32;
+    if down {
+        flags |= MK_RBUTTON.0;
+    }
+    if shift {
+        flags |= MK_SHIFT.0;
+    }
+    let lp = ((y as u16 as u32) << 16) | (x as u16 as u32);
+    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(flags as usize), LPARAM(lp as isize)).is_ok() }
+}
+
+fn menu_hwnds() -> Vec<isize> {
+    let mut found = Vec::new();
+    unsafe { let _ = EnumWindows(Some(enum_menu), LPARAM(&mut found as *mut Vec<isize> as isize)); }
+    found
+}
+
+unsafe extern "system" fn enum_menu(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let found = &mut *(lp.0 as *mut Vec<isize>);
+    if menu_window(hwnd) {
+        found.push(hwnd.0 as isize);
+    }
+    BOOL(1)
+}
+
+fn menu_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() || !hwnd_owned(hwnd) || unsafe { !IsWindowVisible(hwnd).as_bool() } {
+        return false;
+    }
+    let mut buf = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    n > 0 && String::from_utf16_lossy(&buf[..n]) == "#32768"
+}
+
+fn wait_menu(before: &[isize], limit: Duration) -> Option<HWND> {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if let Some(hwnd) = menu_hwnds().into_iter().find(|hwnd| !before.contains(hwnd)) {
+            return Some(HWND(hwnd as *mut c_void));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+fn wait_menu_gone(menu: HWND, limit: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if unsafe { !IsWindow(Some(menu)).as_bool() } {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    unsafe { !IsWindow(Some(menu)).as_bool() }
+}
+
+fn cancel_menu(menu: HWND) {
+    if !hwnd_owned(menu) {
+        return;
+    }
+    unsafe { let _ = PostMessageW(Some(menu), WM_CANCELMODE, WPARAM(0), LPARAM(0)); }
+    if wait_menu_gone(menu, Duration::from_millis(400)) {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(menu), WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(1));
+        let _ = PostMessageW(Some(menu), WM_KEYUP, WPARAM(VK_ESCAPE.0 as usize), LPARAM(1));
+    }
+}
+
+const MN_GETHMENU: u32 = 0x01E1;
+
+fn read_menu(menu: HWND) -> (usize, Vec<String>) {
+    if !hwnd_owned(menu) {
+        return (0, Vec::new());
+    }
+    let raw = unsafe { SendMessageW(menu, MN_GETHMENU, None, None) };
+    let hmenu = HMENU(raw.0 as *mut c_void);
+    if hmenu.0.is_null() {
+        return (0, Vec::new());
+    }
+    let n = unsafe { GetMenuItemCount(Some(hmenu)).max(0) } as usize;
+    let mut labels = Vec::with_capacity(n);
+    for index in 0..n {
+        if unsafe { crate::menu_sep(hmenu, index as u32) } {
+            labels.push("---".to_string());
+        } else {
+            labels.push(crate::shell::ctxmenu::item_text(hmenu, index as u32));
+        }
+    }
+    (n, labels)
+}
+
+fn capture_menu_scene(path: &Path, menu: HWND) -> std::result::Result<(i32, i32), String> {
+    let main = main_hwnd();
+    if !hwnd_owned(main) {
+        return Err("main window is not part of this process".to_string());
+    }
+    let main_shot = unsafe { capture_window(main) }.map_err(|err| err.message().to_string())?;
+    let menu_shot = unsafe { capture_window(menu) }.map_err(|err| err.message().to_string())?;
+    let mut main_rc = RECT::default();
+    let mut menu_rc = RECT::default();
+    unsafe {
+        GetWindowRect(main, &mut main_rc).map_err(|err| err.message().to_string())?;
+        GetWindowRect(menu, &mut menu_rc).map_err(|err| err.message().to_string())?;
+    }
+    let left = main_rc.left.min(menu_rc.left);
+    let top = main_rc.top.min(menu_rc.top);
+    let right = main_rc.right.max(menu_rc.right);
+    let bottom = main_rc.bottom.max(menu_rc.bottom);
+    let width = right - left;
+    let height = bottom - top;
+    if width <= 0 || height <= 0 || width > 8192 || height > 8192 {
+        return Err("the menu scene is too large".to_string());
+    }
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let sample = main_shot.pixels.get(main_shot.pixels.len() / 2..).and_then(|rest| rest.get(..4)).unwrap_or(&[255, 255, 255, 255]);
+    for chunk in pixels.chunks_mut(4) {
+        chunk.copy_from_slice(sample);
+    }
+    blit_shot(&mut pixels, width, &main_shot, main_rc.left - left, main_rc.top - top);
+    blit_shot(&mut pixels, width, &menu_shot, menu_rc.left - left, menu_rc.top - top);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+    }
+    let png = unsafe { png_bytes(width as u32, height as u32, &pixels) }.map_err(|err| err.message().to_string())?;
+    let mut file = std::fs::File::create(path).map_err(|err| err.to_string())?;
+    file.write_all(&png).map_err(|err| err.to_string())?;
+    Ok((width, height))
+}
+
+fn blit_shot(dest: &mut [u8], dest_w: i32, shot: &Shot, x: i32, y: i32) {
+    for row in 0..shot.height {
+        let dy = y + row;
+        if dy < 0 {
+            continue;
+        }
+        for col in 0..shot.width {
+            let dx = x + col;
+            if dx < 0 || dx >= dest_w {
+                continue;
+            }
+            let from = ((row as usize * shot.width as usize) + col as usize) * 4;
+            let to = ((dy as usize * dest_w as usize) + dx as usize) * 4;
+            if to + 4 <= dest.len() && from + 4 <= shot.pixels.len() {
+                dest[to..to + 4].copy_from_slice(&shot.pixels[from..from + 4]);
+            }
+        }
     }
 }
 

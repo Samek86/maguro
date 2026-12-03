@@ -948,6 +948,59 @@ thread_local! {
     static CTX_BACKGROUND: Cell<bool> = const { Cell::new(false) };
     static CTX_FOLDER: Cell<bool> = const { Cell::new(false) };
     static WHO_PATH: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Posted Shift (a harness button) does not update `GetKeyState`.
+    static MENU_SHIFT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Last menu the drawn list opened. `open` in the harness is [`CTX_OPEN`].
+static LAST_MENU: Mutex<(usize, Vec<String>)> = Mutex::new((0, Vec::new()));
+
+struct ClearShift;
+impl Drop for ClearShift {
+    fn drop(&mut self) {
+        MENU_SHIFT.with(|cell| cell.set(false));
+    }
+}
+
+pub(crate) fn menu_is_open() -> bool {
+    CTX_OPEN.load(Ordering::Acquire)
+}
+
+/// Shift for `CMF_EXTENDEDVERBS`. A real key and a posted click both count.
+fn menu_shift() -> bool {
+    (unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0) || MENU_SHIFT.with(|cell| cell.get())
+}
+
+pub(crate) fn context_menu_state() -> serde_json::Value {
+    let menu = CTX_MENU.with(|cell| HMENU(cell.get() as *mut _));
+    let live = unsafe { menu_texts(menu) };
+    // `CTX_OPEN` stays set while the slow label probe runs after the popup is gone.
+    let open = menu_is_open() && !menu.0.is_null() && live.0 > 0;
+    let (count, labels) = if open { live } else { LAST_MENU.lock().unwrap_or_else(|err| err.into_inner()).clone() };
+    let shown: Vec<String> = labels.into_iter().take(20).collect();
+    serde_json::json!({"open": open, "count": count, "labels": shown})
+}
+
+unsafe fn menu_texts(menu: HMENU) -> (usize, Vec<String>) {
+    if menu.0.is_null() {
+        return (0, Vec::new());
+    }
+    let n = GetMenuItemCount(Some(menu)).max(0) as usize;
+    let mut labels = Vec::with_capacity(n);
+    for i in 0..n {
+        if menu_sep(menu, i as u32) {
+            labels.push("---".to_string());
+        } else {
+            labels.push(super::ctxmenu::item_text(menu, i as u32));
+        }
+    }
+    (n, labels)
+}
+
+unsafe fn remember_menu(menu: HMENU) {
+    let (count, labels) = menu_texts(menu);
+    let labels: Vec<String> = labels.into_iter().take(20).collect();
+    *LAST_MENU.lock().unwrap_or_else(|err| err.into_inner()) = (count, labels);
 }
 
 pub(crate) static CTX_OPEN: AtomicBool = AtomicBool::new(false);
@@ -1140,6 +1193,81 @@ pub(crate) unsafe fn show_ctx(i: usize, pt: POINT) -> bool {
         return false;
     };
     popup_ctx(owner, cm, &paths, &items, background, true, &props, pt, i, t_pre)
+}
+
+/// Shell menu for the drawn list. Same `popup_ctx` as the Explorer list: the folder's
+/// own `IContextMenu`, the same hiding pass, and the same Maguro rows. `background`
+/// is the empty-space hit. The selection is whatever the list already applied.
+pub(crate) unsafe fn show_native_ctx(pane: usize, pt: POINT, background: bool, shift: bool) -> bool {
+    if CTX_OPEN.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    crate::pane::marks_overlay::note_menu(true);
+    let t_pre = std::time::Instant::now();
+    let _open = ClearBridge;
+    MENU_SHIFT.with(|cell| cell.set(shift));
+    let _shift = ClearShift;
+    let owner = {
+        let list = crate::pane::native::list_hwnd(pane);
+        if list.0.is_null() { app(|a| a.main) } else { list }
+    };
+    if owner.0.is_null() {
+        return false;
+    }
+    let _ = SetFocus(Some(owner));
+    let items = if background { Vec::new() } else { selected_items(pane) };
+    if !background && items.is_empty() {
+        return false;
+    }
+    let paths: Vec<String> = items.iter().map(|(path, _)| path.clone()).collect();
+    let Some(fv) = rows_at(pane) else { return false };
+    let Ok(folder) = fv.parent_folder() else { return false };
+    let props = if background { fv_folder(pane) } else { String::new() };
+    let pidls = if background { Vec::new() } else { child_pidls(&folder, &paths) };
+    let refs: Vec<*const ITEMIDLIST> = pidls.iter().copied().map(|pidl| pidl as *const ITEMIDLIST).collect();
+    let t_arm = std::time::Instant::now();
+    let _probe = super::ctxmenu::arm_probe(owner, &folder, &refs);
+    let targets = super::ctxmenu::click_targets(background, &items);
+    if super::ctxmenu::needs_filter(targets) {
+        super::ctxmenu::arm_strip(targets);
+    }
+    super::ctxmenu::log_phase("probe-arm", t_arm);
+    let t_cm = std::time::Instant::now();
+    let cm = if background {
+        folder.CreateViewObject::<IContextMenu>(owner).ok()
+    } else {
+        folder.GetUIObjectOf::<IContextMenu>(owner, &refs, None).ok().or_else(|| menu_for_paths(&paths))
+    };
+    super::ctxmenu::log_phase("get-cm", t_cm);
+    for pidl in pidls {
+        CoTaskMemFree(Some(pidl as _));
+    }
+    let Some(cm) = cm else {
+        let _ = super::ctxmenu::take_strip();
+        return false;
+    };
+    popup_ctx(owner, cm, &paths, &items, background, true, &props, pt, pane, t_pre)
+}
+
+fn fv_folder(pane: usize) -> String {
+    crate::pane::native::selected_folder(pane).unwrap_or_else(|| app(|a| a.s.paths.get(pane).cloned().unwrap_or_default()))
+}
+
+/// Relative child pidls. `GetUIObjectOf` does not take absolute pidls.
+unsafe fn child_pidls(folder: &IShellFolder, paths: &[String]) -> Vec<*mut ITEMIDLIST> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(path);
+        if name.is_empty() {
+            continue;
+        }
+        let mut child = std::ptr::null_mut();
+        let wide = HSTRING::from(name);
+        if folder.ParseDisplayName(HWND::default(), None, &wide, None, &mut child, std::ptr::null_mut()).is_ok() && !child.is_null() {
+            out.push(child);
+        }
+    }
+    out
 }
 
 /// Explorer menu for files that are not the pane's current selection (search results, by full path).
@@ -1353,7 +1481,7 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
     if !background {
         flags |= CMF_ITEMMENU;
     }
-    if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+    if menu_shift() {
         flags |= CMF_EXTENDEDVERBS;
     }
     let t_query = std::time::Instant::now();
@@ -1460,6 +1588,7 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
     CTX_MENU.with(|m| m.set(menu.0 as isize));
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, None, owner, None).0;
     let mut start_rename = false;
+    let mut start_native_rename = false;
     let mut search_rename: Option<String> = None;
     super::ctxmenu::observe_menu(menu, &cm, targets);
     MENU_BRIDGE.with(|b| *b.borrow_mut() = None);
@@ -1519,6 +1648,7 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
         // A file-pane click uses the view's own F2. A search hit is not that selection.
         let rename_verb = if is_rename_verb(&verb) { true } else { verb.is_empty() && is_rename_verb(&cmd_verb_ansi(&cm, offset)) };
         match ctx_rename_target(background, pane_selection, rename_verb, items.len() == 1) {
+            Some(CtxRename::ShellView) if crate::pane::native::showing(pane) => start_native_rename = true,
             Some(CtxRename::ShellView) => start_rename = true,
             Some(CtxRename::SearchHit) => search_rename = Some(items[0].0.clone()),
             None if !claim_folder_open(pane, &verb, items, default_item) => {
@@ -1572,6 +1702,7 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
         }
         }
     }
+    remember_menu(menu);
     _ = DestroyMenu(menu);
     // Label probes CoCreate handlers. The popup is already gone, so this is not the wait to open it.
     super::ctxmenu::learn_pending(targets);
@@ -1587,6 +1718,9 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
     // TrackPopupMenu deactivates the list. Restore it unless the user moved
     // to a field or another window while the menu was up.
     refocus_after_modal(pane);
+    if start_native_rename {
+        crate::pane::native::begin_rename(pane);
+    }
     true
 }
 
@@ -1612,17 +1746,8 @@ unsafe fn dblclick_on_background(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> b
     on_background(&probe)
 }
 
-pub(crate) unsafe extern "system" fn ctx_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _a1: usize, data: usize) -> LRESULT {
-    crate::crash::catch_wnd(std::panic::AssertUnwindSafe(|| unsafe { ctx_proc_inner(h, msg, wp, lp, _a1, data) }))
-}
-unsafe fn ctx_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _a1: usize, data: usize) -> LRESULT {
-    if msg == WM_CTX_RENAME {
-        let pane = if shell_at(wp.0).is_some() { wp.0 } else { pane_of(h).unwrap_or(data) };
-        if !begin_shell_rename(pane) {
-            _ = MessageBeep(MB_ICONWARNING);
-        }
-        return LRESULT(0);
-    }
+/// Menu messages for the shell view and for the drawn list, which owns its popup.
+pub(crate) unsafe fn on_menu_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     if msg == WM_INITMENUPOPUP {
         // The shell may insert its own separator, or a second New folder, while the menu opens.
         let lr = forward_menu(msg, wp, lp);
@@ -1653,14 +1778,29 @@ unsafe fn ctx_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _a1: usize, 
             if CTX_FOLDER.with(|c| c.get()) {
                 super::ctxmenu::pin_folder_open(popup);
             }
+            remember_menu(popup);
         }
-        if let Some(lr) = lr {
-            return lr;
+        return lr;
+    }
+    if matches!(msg, WM_UNINITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
+        return forward_menu(msg, wp, lp);
+    }
+    None
+}
+
+pub(crate) unsafe extern "system" fn ctx_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _a1: usize, data: usize) -> LRESULT {
+    crate::crash::catch_wnd(std::panic::AssertUnwindSafe(|| unsafe { ctx_proc_inner(h, msg, wp, lp, _a1, data) }))
+}
+unsafe fn ctx_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _a1: usize, data: usize) -> LRESULT {
+    if msg == WM_CTX_RENAME {
+        let pane = if shell_at(wp.0).is_some() { wp.0 } else { pane_of(h).unwrap_or(data) };
+        if !begin_shell_rename(pane) {
+            _ = MessageBeep(MB_ICONWARNING);
         }
-    } else if matches!(msg, WM_UNINITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
-        if let Some(lr) = forward_menu(msg, wp, lp) {
-            return lr;
-        }
+        return LRESULT(0);
+    }
+    if let Some(lr) = on_menu_message(msg, wp, lp) {
+        return lr;
     }
     if msg == WM_PARENTNOTIFY && (wp.0 & 0xFFFF) == WM_CREATE as usize {
         hook_ctx_hwnd(HWND(lp.0 as _), data);

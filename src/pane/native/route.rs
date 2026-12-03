@@ -42,10 +42,12 @@ pub(crate) fn route(gesture: Gesture) -> Route {
     match gesture {
         // Activate is handled here: double-click and Enter call the same
         // navigate and file-open paths as the Explorer list.
-        // Select-all and type-to-find are handled here. Copy, cut, paste,
-        // rename, and delete stay with the app key handler; the keyboard does
-        // not open the Explorer list for them.
-        Gesture::RightClick | Gesture::DragStart | Gesture::Rename | Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste => Route::Fallback,
+        // Right-click opens the shell menu from this selection. Select-all and
+        // type-to-find are handled here. Copy, cut, paste, rename, and delete
+        // stay with the app key handler; the keyboard does not open the
+        // Explorer list for them.
+        Gesture::DragStart | Gesture::Rename | Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste => Route::Fallback,
+        Gesture::RightClick => Route::Handle,
         Gesture::SelectAll | Gesture::TypeToFind => Route::Handle,
         Gesture::Scroll | Gesture::Header | Gesture::Wheel | Gesture::Activate => Route::Handle,
     }
@@ -73,7 +75,6 @@ mod tests {
     #[test]
     fn fallback_routing_matches_the_unsupported_set() {
         let fallback = [
-            Gesture::RightClick,
             Gesture::DragStart,
             Gesture::Rename,
             Gesture::Delete,
@@ -90,6 +91,7 @@ mod tests {
         assert_eq!(route(Gesture::Header), Route::Handle);
         assert_eq!(route(Gesture::Wheel), Route::Handle);
         assert_eq!(route(Gesture::Activate), Route::Handle);
+        assert_eq!(route(Gesture::RightClick), Route::Handle);
     }
 
     #[test]

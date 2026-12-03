@@ -137,6 +137,8 @@ struct State {
     recall: Option<open::Recall>,
     /// What the last button-down hit, so a header double-click cannot open a row.
     down: Option<open::Press>,
+    /// Right button is down. Mouse up opens the shell menu unless the pointer dragged.
+    right: Option<RightPress>,
     /// This listing is the undo of a failed open. A second failure stays put.
     no_revert: bool,
     /// Directory watch for the folder this pane is showing.
@@ -203,6 +205,7 @@ impl State {
             pending_partials: Vec::new(),
             recall: None,
             down: None,
+            right: None,
             no_revert: false,
             watch: watch::PaneWatch::new(),
         }
@@ -956,6 +959,9 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
     let banding = with_state(hwnd, |st| st.pointer.banding()).unwrap_or(false);
     // Letters, F2, Del, and the clipboard chords return false so the app
     // shortcut table sees them. A plain letter then arrives as WM_CHAR.
+    if crate::menu_is_open() {
+        return true;
+    }
     if !super::keys::eat_keydown(vk, ctrl, alt, shift, icon, banding) {
         if let Some(gesture) = app_gesture(vk, ctrl, alt, shift) {
             let _ = route::leaves_to_app(gesture);
@@ -990,6 +996,13 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
     if !ctrl && !alt && key == VK_RETURN {
         if !repeat {
             activate_focused(hwnd, false);
+        }
+        return true;
+    }
+    if context_chord(vk, ctrl, alt, shift) {
+        if !repeat {
+            let _ = cancel_band(hwnd);
+            open_key_menu(hwnd, shift, false);
         }
         return true;
     }
@@ -1100,6 +1113,9 @@ fn nudge(hwnd: HWND, step: super::keys::Step, mods: super::keys::Mods, times: u3
     finish_scroll(hwnd, old.0, old.1, old.2);
     invalidate_rows(hwnd, &dirty, "focus");
     let _ = unsafe { UpdateWindow(hwnd) };
+    if let Some(path) = with_state(hwnd, |st| st.path.clone()) {
+        crate::shell::warmup::note_list_folder(&path);
+    }
 }
 
 fn select_focus(st: &mut State, id: u32, mods: super::keys::Mods) {
@@ -1425,6 +1441,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_DESTROY => {
+            dismiss_rename(false);
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut State;
             if !ptr.is_null() {
                 (*ptr).generation.bump();
@@ -1499,6 +1516,11 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             on_down(hwnd, xy(lp), mods_of(wp.0 as u32));
             LRESULT(0)
         }
+        WM_RBUTTONDOWN => {
+            let _ = SetFocus(Some(hwnd));
+            on_right_down(hwnd, xy(lp), wp.0 as u32);
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             on_up(hwnd);
             LRESULT(0)
@@ -1514,11 +1536,19 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            if route::route(Gesture::RightClick) == Route::Fallback {
-                let pane = with_state(hwnd, |st| st.pane);
-                if let Some(pane) = pane {
-                    fallback(pane);
-                }
+            if route::route(Gesture::RightClick) == Route::Handle {
+                on_right_up(hwnd, xy(lp));
+            } else if let Some(pane) = with_state(hwnd, |st| st.pane) {
+                fallback(pane);
+            }
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU => {
+            if route::route(Gesture::RightClick) == Route::Handle && lp.0 == -1 {
+                let force_background = wp.0 == 1;
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 || KEY_SHIFT.with(|cell| cell.get());
+                open_key_menu(hwnd, shift, force_background);
+                return LRESULT(0);
             }
             LRESULT(0)
         }
@@ -1544,6 +1574,10 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             IME_SKIP.with(|cell| cell.set(0));
             let vk = wp.0 as u16;
             note_mod(vk, true);
+            // TrackPopupMenu has its own loop. Keys that land here are not menu keys.
+            if crate::menu_is_open() {
+                return LRESULT(0);
+            }
             let down = |key: u16| GetKeyState(key as i32) < 0;
             let repeat = lp.0 & (1 << 30) != 0;
             let ctrl = down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get());
@@ -1587,6 +1621,12 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_CAPTURECHANGED => {
             on_capture_lost(hwnd);
             LRESULT(0)
+        }
+        WM_INITMENUPOPUP | WM_UNINITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
+            if let Some(lr) = unsafe { crate::on_menu_message(msg, wp, lp) } {
+                return lr;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -2570,6 +2610,7 @@ fn child_path(st: &State, view: usize) -> Option<(String, bool)> {
 fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
     let mut fallback_pane = None;
     let mut resize = false;
+    let mut warm_path = None;
     let mut rows = Vec::new();
     let mut groups = Vec::new();
     let mut groups_band: Option<select::Rect> = None;
@@ -2635,6 +2676,9 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
         if let Some(changed) = hover_rows(st.hover, hover) {
             st.hover = hover;
             rows.extend(changed);
+            if hover.is_some() {
+                warm_path = Some(st.path.clone());
+            }
         }
     });
     if let Some(pane) = fallback_pane {
@@ -2657,6 +2701,275 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
     }
     for band in groups {
         invalidate_group(hwnd, band);
+    }
+    if let Some(path) = warm_path {
+        // Background warm of this folder. The menu does not wait for it.
+        crate::shell::warmup::note_list_folder(&path);
+    }
+}
+
+struct RightPress {
+    x: i32,
+    y: i32,
+    shift: bool,
+    place: select::ClickPlace,
+}
+
+fn context_chord(vk: u16, ctrl: bool, alt: bool, shift: bool) -> bool {
+    if ctrl || alt {
+        return false;
+    }
+    vk == VK_APPS.0 || (shift && vk == VK_F10.0)
+}
+
+fn shift_click(wp: u32) -> bool {
+    let posted = wp & MK_SHIFT.0 != 0 || KEY_SHIFT.with(|cell| cell.get());
+    let key = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    select::extended_verbs(key, posted)
+}
+
+fn place_of(st: &State, hit: Hit) -> (select::ClickPlace, Option<usize>) {
+    match hit {
+        Hit::Row(view) => (select::ClickPlace::Item { selected: row_selected(st, view) }, Some(view)),
+        Hit::None => (select::ClickPlace::Background, None),
+        _ => (select::ClickPlace::Ignore, None),
+    }
+}
+
+fn apply_menu_select(hwnd: HWND, st: &mut State, effect: select::ClickMenu, view: Option<usize>) -> Vec<Option<usize>> {
+    let select::ClickMenu::SelectOnly = effect else { return Vec::new() };
+    let Some(view) = view else { return Vec::new() };
+    let mut rows = click_row(hwnd, st, view, Mods::Plain);
+    let old = st.focus;
+    st.focus = view;
+    if old != view {
+        rows.push(Some(paint_token(st, old)));
+        rows.push(Some(paint_token(st, view)));
+    }
+    rows
+}
+
+fn screen_of(hwnd: HWND, x: i32, y: i32) -> POINT {
+    let mut pt = POINT { x, y };
+    unsafe { let _ = ClientToScreen(hwnd, &mut pt); }
+    pt
+}
+
+fn on_right_down(hwnd: HWND, (x, y): (i32, i32), wp: u32) {
+    let shift = shift_click(wp);
+    let mut rows = Vec::new();
+    with_state(hwnd, |st| {
+        let hit = hit_of(hwnd, st, x, y);
+        let (place, view) = place_of(st, hit);
+        let effect = select::click_menu(place);
+        rows = apply_menu_select(hwnd, st, effect, view);
+        st.right = Some(RightPress { x, y, shift, place });
+    });
+    if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "select");
+        let _ = unsafe { UpdateWindow(hwnd) };
+    }
+}
+
+fn on_right_up(hwnd: HWND, (x, y): (i32, i32)) {
+    let press = with_state(hwnd, |st| st.right.take()).flatten();
+    let Some(press) = press else { return };
+    let slop = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
+    if (x - press.x).abs() > slop || (y - press.y).abs() > slop {
+        return;
+    }
+    let effect = select::click_menu(press.place);
+    if matches!(effect, select::ClickMenu::None) {
+        return;
+    }
+    let background = matches!(effect, select::ClickMenu::Background);
+    let point = screen_of(hwnd, press.x, press.y);
+    open_shell_menu(hwnd, point, background, press.shift);
+}
+
+fn open_key_menu(hwnd: HWND, shift: bool, force_background: bool) {
+    let _ = unsafe { SetFocus(Some(hwnd)) };
+    let plan = with_state(hwnd, |st| {
+        let effect = select::key_menu(st.rows.len(), st.rows.get(st.focus).is_some_and(|_| row_selected(st, st.focus)), force_background);
+        let view = if st.rows.is_empty() || matches!(effect, select::ClickMenu::Background) { None } else { Some(st.focus.min(st.rows.len() - 1)) };
+        if let Some(view) = view {
+            reveal_view(hwnd, st, view);
+        }
+        let rows = apply_menu_select(hwnd, st, effect, view);
+        let point = if matches!(effect, select::ClickMenu::Background) {
+            background_client(hwnd, st)
+        } else if let Some(view) = view {
+            item_center(hwnd, st, view).unwrap_or_else(|| background_client(hwnd, st))
+        } else {
+            background_client(hwnd, st)
+        };
+        (rows, point, matches!(effect, select::ClickMenu::Background))
+    });
+    let Some((rows, (x, y), background)) = plan else { return };
+    if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "select");
+        let _ = unsafe { UpdateWindow(hwnd) };
+    }
+    open_shell_menu(hwnd, screen_of(hwnd, x, y), background, shift);
+}
+
+fn open_shell_menu(hwnd: HWND, pt: POINT, background: bool, shift: bool) {
+    let Some(pane) = with_state(hwnd, |st| st.pane) else { return };
+    unsafe { crate::show_native_ctx(pane, pt, background, shift) };
+}
+
+fn background_client(hwnd: HWND, st: &State) -> (i32, i32) {
+    let (w, h) = client_size(hwnd);
+    let m = metrics(st.dpi);
+    let below = if st.rows.is_empty() {
+        (8, m.header_h + 8)
+    } else if st.icon() {
+        (8, h.saturating_sub(4))
+    } else {
+        let visual = if st.grouped() { st.flow.detail_len() } else { st.rows.len() };
+        let y = m.header_h + (visual as i32 - st.top as i32) * m.row_h + 4;
+        (8, y)
+    };
+    let miss = |x, y| matches!(hit_of(hwnd, st, x, y), Hit::None);
+    if miss(below.0, below.1) {
+        below
+    } else if miss(w.saturating_sub(4), h.saturating_sub(4)) {
+        (w.saturating_sub(4), h.saturating_sub(4))
+    } else {
+        (4, -1)
+    }
+}
+
+struct RenameEdit {
+    edit: isize,
+    list: isize,
+    path: String,
+    closing: bool,
+}
+
+static RENAME: Mutex<Option<RenameEdit>> = Mutex::new(None);
+const RENAME_SUB: usize = 0x4E52;
+
+pub(crate) fn rename_capture(hwnd: HWND) -> bool {
+    RENAME.lock().unwrap_or_else(|err| err.into_inner()).as_ref().is_some_and(|rename| rename.edit == hwnd.0 as isize)
+}
+
+pub(crate) fn begin_rename(pane: usize) {
+    let hwnd = list_hwnd(pane);
+    if hwnd.0.is_null() {
+        return;
+    }
+    dismiss_rename(false);
+    let Some((path, name, rect)) = with_state(hwnd, |st| {
+        if st.sel.count_order(&st.rows) != 1 {
+            return None;
+        }
+        let view = (0..st.rows.len()).find(|view| row_selected(st, *view))?;
+        let (path, _) = child_path(st, view)?;
+        let name = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let rect = name_edit_rect(hwnd, st, view)?;
+        Some((path, name, rect))
+    })
+    .flatten()
+    else {
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    };
+    let (x, y, w, h) = rect;
+    unsafe {
+        let edit = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            &HSTRING::from(&name),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            x,
+            y,
+            w.max(40),
+            h.max(16),
+            Some(hwnd),
+            None,
+            None,
+            None,
+        );
+        let Ok(edit) = edit else { return };
+        let font = GetStockObject(DEFAULT_GUI_FONT);
+        if !font.0.is_null() {
+            let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        }
+        let _ = SetWindowSubclass(edit, Some(rename_proc), RENAME_SUB, 0);
+        let (start, end) = select::rename_selection(&name);
+        let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(start as usize)), Some(LPARAM(end as isize)));
+        *RENAME.lock().unwrap_or_else(|err| err.into_inner()) = Some(RenameEdit { edit: edit.0 as isize, list: hwnd.0 as isize, path, closing: false });
+        let _ = SetFocus(Some(edit));
+    }
+}
+
+fn name_edit_rect(hwnd: HWND, st: &State, view: usize) -> Option<(i32, i32, i32, i32)> {
+    let m = metrics(st.dpi);
+    if st.icon() {
+        let (x, y) = item_center(hwnd, st, view)?;
+        return Some((x - 70, y, 140, m.row_h));
+    }
+    let visual = if st.grouped() { st.flow.detail_row_of_item(view).unwrap_or(view) } else { view };
+    let top = m.header_h + (visual as i32 - st.top as i32) * m.row_h;
+    let x = m.pad_x + m.icon + m.icon_gap - st.scroll_x;
+    let w = st.widths[0] - m.pad_x - m.icon - m.icon_gap;
+    Some((x.max(0), top + 1, w.max(40), (m.row_h - 2).max(16)))
+}
+
+fn dismiss_rename(commit: bool) {
+    let edit = {
+        let mut guard = RENAME.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(rename) = guard.as_mut() else { return };
+        if rename.closing {
+            return;
+        }
+        rename.closing = true;
+        HWND(rename.edit as *mut _)
+    };
+    let text = if commit { edit_text(edit) } else { String::new() };
+    let owned = RENAME.lock().unwrap_or_else(|err| err.into_inner()).take();
+    unsafe {
+        let _ = RemoveWindowSubclass(edit, Some(rename_proc), RENAME_SUB);
+        let _ = DestroyWindow(edit);
+    }
+    let Some(rename) = owned else { return };
+    unsafe { let _ = SetFocus(Some(HWND(rename.list as *mut _))); }
+    if !commit {
+        return;
+    }
+    let name = text.trim();
+    let current = std::path::Path::new(&rename.path).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.is_empty() || name == current || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        if !name.is_empty() && name != current {
+            unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        }
+        return;
+    }
+    unsafe { let _ = crate::run_rename_one(&rename.path, name, HWND(rename.list as *mut _)); }
+}
+
+fn edit_text(edit: HWND) -> String {
+    let mut buf = [0u16; 1024];
+    let n = unsafe { GetWindowTextW(edit, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
+}
+
+unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    match msg {
+        WM_KEYDOWN if wp.0 as u16 == VK_RETURN.0 => {
+            dismiss_rename(true);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+            dismiss_rename(false);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            dismiss_rename(true);
+            LRESULT(0)
+        }
+        _ => DefSubclassProc(hwnd, msg, wp, lp),
     }
 }
 
@@ -4164,6 +4477,11 @@ pub(crate) fn list_hwnd(pane: usize) -> HWND {
 }
 
 /// Client point for a harness click. `empty` is above the window, which hit-tests as no row.
+/// A client point that hit-tests as empty space, for the folder background menu.
+pub(crate) fn channel_menu_point(hwnd: HWND) -> Option<(i32, i32)> {
+    with_state(hwnd, |st| background_client(hwnd, st))
+}
+
 pub(crate) fn channel_point(hwnd: HWND, index: Option<i64>, empty: bool) -> std::result::Result<(i32, i32), String> {
     let found = with_state(hwnd, |st| {
         if empty {
@@ -4389,6 +4707,7 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
             "selected_names": selected_names(st, 50),
             "anchor": anchor_view(st).map(|index| serde_json::json!(index)).unwrap_or(serde_json::Value::Null),
             "anchor_name": anchor_name(st).map(|name| serde_json::json!(name)).unwrap_or(serde_json::Value::Null),
+            "menu": crate::context_menu_state(),
         })
     })
 }

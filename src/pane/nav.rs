@@ -1857,6 +1857,12 @@ pub(crate) unsafe fn modal_focus(pane: usize) -> ModalFocus {
             return ModalFocus::List;
         }
     }
+    if super::native::showing(pane) {
+        let list = super::native::list_hwnd(pane);
+        if !list.0.is_null() && (focus == list || IsChild(list, focus).as_bool()) {
+            return ModalFocus::List;
+        }
+    }
     ModalFocus::Elsewhere
 }
 

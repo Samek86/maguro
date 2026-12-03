@@ -1307,6 +1307,10 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             if take_browser_key(m) {
                 return true;
             }
+            // The drawn list's rename edit owns Enter, Esc, and the typed name.
+            if crate::pane::native::rename_capture(m.hwnd) {
+                return false;
+            }
             // Cleared before key() so a selection the tree reports while we handle Ctrl+Tab or F6
             // is not taken for a click in the tree (that would reload the pane and drop Forward).
             let tree = m.message == WM_KEYDOWN && in_tree();

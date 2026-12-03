@@ -117,6 +117,18 @@ function Convert-Command([string]$CommandName, [string]$RawJson, [string]$ShotPa
         $body.cmd = 'char'
         $body.text = $CommandName.Substring(5)
     }
+    if ($CommandName -like 'menu*') {
+        $parts = @($CommandName.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
+        $body.cmd = 'menu'
+        $body.shift = $parts -contains 'shift'
+        $body.kbd = $parts -contains 'kbd'
+        $body.bg = $parts -contains 'bg'
+        $itemAt = [array]::IndexOf($parts, 'item')
+        if ($itemAt -ge 0 -and ($itemAt + 1) -lt $parts.Count) {
+            $body.index = [int]$parts[$itemAt + 1]
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ShotPath)) { $body.shot = $ShotPath }
+    }
     if ($CommandName -like 'click *') {
         $parts = @($CommandName.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
         $body.cmd = 'click'
@@ -391,7 +403,7 @@ try {
         Write-Line $reply
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($Shot) -and $Command -ne 'shot') {
+    if (-not [string]::IsNullOrWhiteSpace($Shot) -and $Command -ne 'shot' -and $Command -notlike 'menu*') {
         $shotBody = (@{ v = 1; cmd = 'shot'; path = $Shot; target = 'main' } | ConvertTo-Json -Compress)
         $shotReply = Send-Harness $leaf $shotBody (($TimeoutSec + 5) * 1000)
         Write-Line $shotReply

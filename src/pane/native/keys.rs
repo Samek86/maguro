@@ -80,6 +80,13 @@ pub(crate) fn eat_keydown(vk: u16, ctrl: bool, alt: bool, shift: bool, icon: boo
     if !ctrl && vk == VK_RETURN {
         return true;
     }
+    // Apps and Shift+F10 open this list's menu. Plain F10 stays with the window.
+    if !ctrl && vk == VK_APPS {
+        return true;
+    }
+    if !ctrl && shift && vk == VK_F10 {
+        return true;
+    }
     match vk {
         VK_UP | VK_DOWN | VK_HOME | VK_END => true,
         VK_PRIOR | VK_NEXT => !ctrl,
@@ -101,6 +108,8 @@ const VK_UP: u16 = 0x26;
 const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
 const VK_A: u16 = 0x41;
+const VK_F10: u16 = 0x79;
+const VK_APPS: u16 = 0x5D;
 
 /// Next focus. `flow` is required when `geom.grouped` is set.
 pub(crate) fn step_to(flow: Option<&Flow>, focus: usize, geom: Geom, step: Step, times: u32) -> usize {
@@ -683,6 +692,10 @@ mod tests {
         assert!(eat_keydown(0x25, true, false, false, true, false), "ctrl+left moves an icon");
         assert!(eat_keydown(0x1B, false, false, false, false, true), "esc cancels a band");
         assert!(!eat_keydown(0x1B, false, false, false, false, false));
+        assert!(eat_keydown(0x5D, false, false, false, false, false), "apps key");
+        assert!(eat_keydown(0x79, false, false, true, false, false), "shift+f10");
+        assert!(!eat_keydown(0x79, false, false, false, false, false), "plain f10");
+        assert!(!eat_keydown(0x79, true, false, true, false, false), "ctrl+shift+f10");
     }
 
     #[test]
