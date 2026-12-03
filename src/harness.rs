@@ -348,7 +348,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -656,6 +656,9 @@ fn dispatch_ui(line: &str) -> String {
         "dropon" => dropon_reply(&value),
         "point" => point_reply(&value),
         "rename" => rename_reply(),
+        "mark" => mark_reply(&value),
+        "native" => native_reply(&value),
+        "stars" => stars_reply(),
         "new-folder" => new_item_reply(true),
         "new-file" => new_item_reply(false),
         "ime" => ime_reply(&value),
@@ -909,8 +912,8 @@ fn capture_menu_scene(path: &Path, menu: HWND) -> std::result::Result<(i32, i32)
     if !hwnd_owned(main) {
         return Err("main window is not part of this process".to_string());
     }
-    let main_shot = unsafe { capture_window(main) }.map_err(|err| err.message().to_string())?;
-    let menu_shot = unsafe { capture_window(menu) }.map_err(|err| err.message().to_string())?;
+    let main_shot = unsafe { capture_window(main, false) }.map_err(|err| err.message().to_string())?;
+    let menu_shot = unsafe { capture_window(menu, false) }.map_err(|err| err.message().to_string())?;
     let mut main_rc = RECT::default();
     let mut menu_rc = RECT::default();
     unsafe {
@@ -1005,7 +1008,7 @@ fn handle_band(value: &Value) -> String {
             return fail("that path is not a place the channel may write");
         }
         std::thread::sleep(Duration::from_millis(80));
-        if let Err(message) = capture_png(main_hwnd(), &path) {
+        if let Err(message) = capture_png(main_hwnd(), &path, false) {
             let _ = post_mouse(hwnd, WM_LBUTTONUP, x2, y2, ctrl, false, false);
             return fail(&message);
         }
@@ -1156,6 +1159,10 @@ fn info_reply() -> String {
         "grid_columns": view.as_ref().map(|view| json!(view.grid_columns)).unwrap_or(Value::Null),
         "main_hwnd": hwnd_bits(main),
         "list_hwnd": hwnd_bits(list),
+        "overlay_visible": crate::pane::marks_overlay::overlay_visible(pane),
+        "uia_queries": crate::pane::marks_overlay::uia_queries(),
+        "stars_drawn": crate::pane::native::stars_drawn(),
+        "stars_last": crate::pane::native::stars_last(),
     }))
 }
 
@@ -1276,6 +1283,81 @@ fn rename_reply() -> String {
     }
     crate::pane::native::begin_rename(pane);
     state_reply()
+}
+
+/// Same store path as the context-menu mark command. Does not open a menu.
+fn mark_reply(value: &Value) -> String {
+    let Some(path) = value.get("path").and_then(|item| item.as_str()).filter(|path| !path.is_empty()) else {
+        return fail("mark needs a path");
+    };
+    let remove = value.get("remove").and_then(|item| item.as_bool()).unwrap_or(false);
+    let changed = crate::marks::harness_set(path, remove);
+    unsafe { crate::pane::marks_overlay::on_marks_changed(); }
+    let pane = crate::active_pane();
+    if showing(pane) {
+        flush_list(list_hwnd(pane));
+    }
+    let trimmed = path.trim().trim_end_matches(['\\', '/']);
+    let parent = trimmed.rfind(['\\', '/']).map(|i| &trimmed[..i]).unwrap_or("");
+    finish(json!({
+        "path": path,
+        "remove": remove,
+        "changed": changed,
+        "marked": crate::marks::count_in_folder(parent),
+    }))
+}
+
+/// In-memory `native_list` switch, then reopen the current folder. Does not write AppData.
+fn native_reply(value: &Value) -> String {
+    let on = value.get("on").and_then(|item| item.as_bool()).unwrap_or(true);
+    let pane = crate::active_pane();
+    let path = crate::app(|app| {
+        app.s.native_list = on;
+        app.s.paths.get(pane).cloned().unwrap_or_default()
+    });
+    if path.is_empty() {
+        return fail("no folder");
+    }
+    let navigated = unsafe { crate::navigate(pane, &path) };
+    unsafe { crate::pane::marks_overlay::on_marks_changed(); }
+    if showing(pane) {
+        flush_list(list_hwnd(pane));
+    }
+    finish(json!({
+        "navigated": navigated,
+        "kind": kind_name(showing(pane)),
+        "switch": crate::settings::native_list(),
+        "path": path,
+        "overlay_visible": crate::pane::marks_overlay::overlay_visible(pane),
+        "uia_queries": crate::pane::marks_overlay::uia_queries(),
+    }))
+}
+
+fn stars_reply() -> String {
+    let pane = crate::active_pane();
+    let native = showing(pane);
+    let path = crate::app(|app| app.s.paths.get(pane).cloned().unwrap_or_default());
+    let mut body = json!({
+        "kind": kind_name(native),
+        "path": path,
+        "overlay_visible": crate::pane::marks_overlay::overlay_visible(pane),
+        "uia_queries": crate::pane::marks_overlay::uia_queries(),
+        "stars_drawn": crate::pane::native::stars_drawn(),
+        "stars_last": crate::pane::native::stars_last(),
+        "marked": crate::marks::count_in_folder(&path),
+    });
+    if native {
+        if let Some(view) = native_view() {
+            if let Some(map) = body.as_object_mut() {
+                let rows: Vec<Value> = view.rows.iter().map(|row| json!({"name": row.name, "folder": row.folder, "star": row.star})).collect();
+                map.insert("rows".into(), json!(rows));
+                map.insert("row_height".into(), json!(view.row_h));
+                map.insert("header_height".into(), json!(view.header_h));
+                map.insert("view".into(), json!(view.mode));
+            }
+        }
+    }
+    finish(body)
 }
 
 fn pending_item_name(folder: bool) -> Option<String> {
@@ -1633,7 +1715,7 @@ fn drophover_reply(value: &Value) -> String {
         Err(message) => return fail(&message),
     };
     flush_list(hwnd);
-    let shot_error = shot.as_ref().and_then(|path| capture_png(main_hwnd(), path).err());
+    let shot_error = shot.as_ref().and_then(|path| capture_png(main_hwnd(), path, false).err());
     unsafe { channel_drop_end(hwnd) };
     if let Some(message) = shot_error {
         return fail(&message);
@@ -1674,6 +1756,7 @@ fn shot_reply(value: &Value) -> String {
         return fail("shot needs a path");
     };
     let target = value.get("target").and_then(|item| item.as_str()).unwrap_or("main");
+    let screen = value.get("screen").and_then(|item| item.as_bool()).unwrap_or(false);
     let hwnd = match target {
         "main" => main_hwnd(),
         "list" => match list_target() {
@@ -1696,7 +1779,7 @@ fn shot_reply(value: &Value) -> String {
     if path_blocked(&path) {
         return fail("that path is not a place the channel may write");
     }
-    match capture_png(hwnd, &path) {
+    match capture_png(hwnd, &path, screen) {
         Ok((width, height, method)) => finish(json!({"path": path.display().to_string(), "width": width, "height": height, "method": method})),
         Err(message) => fail(&message),
     }
@@ -1777,7 +1860,7 @@ fn visible_body(view: &ChannelView) -> Value {
     let rows: Vec<Value> = view
         .rows
         .iter()
-        .map(|row| json!({"index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder, "row": row.row, "col": row.col, "show": row.show}))
+        .map(|row| json!({"index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder, "row": row.row, "col": row.col, "show": row.show, "star": row.star}))
         .collect();
     json!({
         "kind": "native",
@@ -1918,8 +2001,8 @@ struct Shot {
     method: &'static str,
 }
 
-fn capture_png(hwnd: HWND, path: &Path) -> std::result::Result<(i32, i32, &'static str), String> {
-    let shot = unsafe { capture_window(hwnd) }.map_err(|err| err.message().to_string())?;
+fn capture_png(hwnd: HWND, path: &Path, screen: bool) -> std::result::Result<(i32, i32, &'static str), String> {
+    let shot = unsafe { capture_window(hwnd, screen) }.map_err(|err| err.message().to_string())?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
@@ -1931,8 +2014,12 @@ fn capture_png(hwnd: HWND, path: &Path) -> std::result::Result<(i32, i32, &'stat
     Ok((shot.width, shot.height, shot.method))
 }
 
-unsafe fn capture_window(hwnd: HWND) -> Result<Shot> {
+unsafe fn capture_window(hwnd: HWND, from_screen: bool) -> Result<Shot> {
     let _ = UpdateWindow(hwnd);
+    if from_screen {
+        // Raise our window so the layered star overlay, which PrintWindow skips, is in the rect.
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     let mut rc = RECT::default();
     GetWindowRect(hwnd, &mut rc)?;
     let width = rc.right - rc.left;
@@ -1944,11 +2031,11 @@ unsafe fn capture_window(hwnd: HWND) -> Result<Shot> {
     let mem = CreateCompatibleDC(Some(screen));
     let (bitmap, bits) = dib(screen, width, height).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
     let old = SelectObject(mem, bitmap.into());
-    let printed = PrintWindow(hwnd.0, mem.0, PW_RENDERFULLCONTENT) != 0;
+    let printed = !from_screen && PrintWindow(hwnd.0, mem.0, PW_RENDERFULLCONTENT) != 0;
     let method = if printed {
         "printwindow"
     } else {
-        // The window rectangle only. PrintWindow did not accept this hwnd.
+        // Screen pixels include a layered star window. PrintWindow does not.
         if BitBlt(mem, 0, 0, width, height, Some(screen), rc.left, rc.top, SRCCOPY).is_err() {
             let _ = SelectObject(mem, old);
             let _ = DeleteObject(bitmap.into());
@@ -1956,7 +2043,7 @@ unsafe fn capture_window(hwnd: HWND) -> Result<Shot> {
             ReleaseDC(None, screen);
             return Err(Error::from(E_FAIL));
         }
-        "window-rect"
+        if from_screen { "screen" } else { "window-rect" }
     };
     let stride = width as usize * 4;
     let mut pixels = vec![0u8; stride * height as usize];

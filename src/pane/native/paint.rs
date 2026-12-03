@@ -62,6 +62,8 @@ pub(crate) struct RowPaint {
     pub placed: bool,
     pub origin_x: i32,
     pub origin_y: i32,
+    /// An ok mark in this folder. The star is drawn on the icon, not by the overlay.
+    pub marked: bool,
 }
 
 /// One group header. `y` is the client coordinate, under the column header in details.
@@ -107,6 +109,9 @@ pub(crate) struct Frame {
     pub grouped: bool,
     /// Rubber-band rectangle in client pixels. Drawn after the rows.
     pub band: Option<PxRect>,
+    /// Shell view mode and logical icon size. The star box uses the same pair as the overlay.
+    pub shell_mode: i32,
+    pub shell_icon: i32,
 }
 
 pub(crate) struct Renderer {
@@ -155,12 +160,21 @@ pub(crate) struct Renderer {
     shift_w: u32,
     shift_h: u32,
     pending_shift: Option<PendingShift>,
+    /// Premultiplied star sprites, keyed by the star box in pixels. The pad is the overlay's blit inset.
+    stars: std::collections::HashMap<(i32, i32), StarGpu>,
 }
 
 struct PendingShift {
     dst_y: f32,
     width: f32,
     height: f32,
+}
+
+struct StarGpu {
+    bitmap: ID2D1Bitmap,
+    pad: i32,
+    w: u32,
+    h: u32,
 }
 
 /// One font's ASCII advances, in pixels. Icon names skip `CreateTextLayout` when every character is here.
@@ -434,6 +448,7 @@ impl Renderer {
             shift_w: 0,
             shift_h: 0,
             pending_shift: None,
+            stars: std::collections::HashMap::new(),
         };
         renderer.sync_text();
         Ok(renderer)
@@ -641,6 +656,10 @@ impl Renderer {
             Err(err) if err.code() == D2DERR_RECREATE_TARGET => false,
             _ => true,
         };
+        if full && ok {
+            let marked = frame.rows.iter().filter(|row| row.marked).count() as u64;
+            super::stars::note_full(marked);
+        }
         self.presented = ok;
         if !ok {
             self.blit_ok = false;
@@ -777,11 +796,14 @@ impl Renderer {
             let px = frame.icon.max(1) as u32;
             let shell = if row.icon_ready { self.shell_bitmap(row.icon_index, row.icon_overlay, px) } else { None };
             let icon = shell.or_else(|| if row.dir { self.folder.clone() } else { self.file.clone() });
+            let icon_y = top as f32 + (frame.row_h - frame.icon) as f32 / 2.0;
             if let Some(bitmap) = icon {
-                let y = top as f32 + (frame.row_h - frame.icon) as f32 / 2.0;
-                let dest = d2rect(text_left as f32, y, (text_left + frame.icon) as f32, y + frame.icon as f32);
+                let dest = d2rect(text_left as f32, icon_y, (text_left + frame.icon) as f32, icon_y + frame.icon as f32);
                 let opacity = if row.hidden || row.cut { super::icons::GHOST_OPACITY } else { 1.0 };
                 unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
+            }
+            if row.marked {
+                self.draw_mark(frame, text_left as f32, icon_y, frame.icon);
             }
             text_left += frame.icon + frame.icon_gap;
         }
@@ -1033,6 +1055,7 @@ impl Renderer {
 
     fn draw_glyph(&mut self, frame: &Frame, row: &RowPaint, x: f32, y: f32, icon: i32) {
         let px = icon.max(1) as u32;
+        let mut drew = false;
         if row.thumb_w > 0 && row.thumb_h > 0 {
             if let Some(bitmap) = self.thumb_bitmap(frame, row, px) {
                 let place = super::thumbs::aspect_fit(row.thumb_w, row.thumb_h, px);
@@ -1042,15 +1065,50 @@ impl Renderer {
                 let opacity = if row.hidden || row.cut { super::icons::GHOST_OPACITY } else { 1.0 };
                 unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
                 hairline(&self.target, dest, &self.line);
-                return;
+                drew = true;
             }
         }
-        let shell = if row.icon_ready { self.shell_bitmap(row.icon_index, row.icon_overlay, px) } else { None };
-        let bitmap = shell.or_else(|| self.placeholder(row.dir, px));
-        let Some(bitmap) = bitmap else { return };
-        let dest = d2rect(x, y, x + icon as f32, y + icon as f32);
-        let opacity = if row.hidden || row.cut { super::icons::GHOST_OPACITY } else { 1.0 };
-        unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
+        if !drew {
+            let shell = if row.icon_ready { self.shell_bitmap(row.icon_index, row.icon_overlay, px) } else { None };
+            let bitmap = shell.or_else(|| self.placeholder(row.dir, px));
+            if let Some(bitmap) = bitmap {
+                let dest = d2rect(x, y, x + icon as f32, y + icon as f32);
+                let opacity = if row.hidden || row.cut { super::icons::GHOST_OPACITY } else { 1.0 };
+                unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
+            }
+        }
+        // The star sits on the icon box, the same centre the overlay uses, including over a fitted photo.
+        if row.marked {
+            self.draw_mark(frame, x, y, icon);
+        }
+    }
+
+    /// The overlay's star, blitted with its top-left at `(star - pad)`.
+    fn draw_mark(&mut self, frame: &Frame, icon_x: f32, icon_y: f32, icon: i32) {
+        let star = super::stars::star_on_icon(icon_x, icon_y, icon, frame.shell_mode, frame.shell_icon, frame.dpi.max(96) as u32);
+        if star.w < 2 || star.h < 2 {
+            return;
+        }
+        let Some((bitmap, pad, bw, bh)) = self.star_sprite(star.w, star.h) else { return };
+        let left = (star.x - pad) as f32;
+        let top = (star.y - pad) as f32;
+        let dest = d2rect(left, top, left + bw as f32, top + bh as f32);
+        unsafe {
+            let _ = self.target.DrawBitmap(&bitmap, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        }
+    }
+
+    fn star_sprite(&mut self, w: i32, h: i32) -> Option<(ID2D1Bitmap, i32, u32, u32)> {
+        if w < 2 || h < 2 {
+            return None;
+        }
+        if !self.stars.contains_key(&(w, h)) {
+            let bitmap = crate::pane::marks_overlay::render_star_bgra(&crate::pane::marks_overlay::MAGURO_STAR, w as u32, h as u32);
+            let gpu = bitmap_from_bgra_wh(&self.target, &bitmap.bgra, bitmap.width, bitmap.height)?;
+            self.stars.insert((w, h), StarGpu { bitmap: gpu, pad: bitmap.pad as i32, w: bitmap.width, h: bitmap.height });
+        }
+        let gpu = self.stars.get(&(w, h))?;
+        Some((gpu.bitmap.clone(), gpu.pad, gpu.w, gpu.h))
     }
 
     /// Device bitmap for one fitted thumbnail. Recreated after the pixel cache drops it.

@@ -9,6 +9,10 @@ mod overlay;
 mod star_draw;
 pub(crate) mod uia;
 
+#[cfg(test)]
+pub(crate) use overlay::ink_pad;
+pub(crate) use star_draw::{render_star_bgra, MAGURO_STAR};
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,8 +64,10 @@ enum Refresh {
 }
 
 /// What the overlay should do. `Show` is the only variant that may call UIA.
-fn refresh_action(show_stars: bool, ok_marks: usize, pane_shown: bool, cover: Cover, scrolling: bool) -> Refresh {
-    if !show_stars || ok_marks == 0 || !pane_shown || cover.blocks() {
+/// `native` is the drawn list for this pane: it paints the stars itself, so the
+/// overlay hides and does not arm the settle timer.
+fn refresh_action(show_stars: bool, ok_marks: usize, pane_shown: bool, cover: Cover, scrolling: bool, native: bool) -> Refresh {
+    if native || !show_stars || ok_marks == 0 || !pane_shown || cover.blocks() {
         Refresh::Hide
     } else if scrolling {
         Refresh::HideUntilSettle
@@ -106,8 +112,8 @@ impl StarHost for Effect {
     }
 }
 
-fn drive(show_stars: bool, ok_marks: usize, pane_shown: bool, cover: Cover, scrolling: bool, host: &mut impl StarHost) {
-    dispatch(refresh_action(show_stars, ok_marks, pane_shown, cover, scrolling), host);
+fn drive(show_stars: bool, ok_marks: usize, pane_shown: bool, cover: Cover, scrolling: bool, native: bool, host: &mut impl StarHost) {
+    dispatch(refresh_action(show_stars, ok_marks, pane_shown, cover, scrolling, native), host);
 }
 
 /// Marks in `folder` whose state is still ok. A folder mark is the folder row in its parent,
@@ -276,6 +282,18 @@ struct PendingQuery {
 
 unsafe fn apply_effect(main: HWND, pane: usize, effect: &Effect, nav: bool) -> Option<PendingQuery> {
     let bits = hwnd_bits(main);
+    // The drawn list paints its own stars. Never create the layered window or start a read.
+    if crate::pane::native::showing(pane) {
+        kill_timer(main, pane);
+        with_ctl(|ctl| {
+            let state = ctl.pane(bits, pane);
+            state.scrolling = false;
+            state.hide_at = None;
+            state.layer.as_ref().map(|layer| layer.hide());
+            unhook(state);
+        });
+        return None;
+    }
     if effect.did_query {
         kill_timer(main, pane);
         let list = items_hwnd(pane);
@@ -311,7 +329,7 @@ unsafe fn apply_effect(main: HWND, pane: usize, effect: &Effect, nav: bool) -> O
             }
             state.layer.as_ref().map(|layer| layer.hide());
             let folder = state.folder.clone();
-            if !show_stars() || live_ok(&folder).is_empty() {
+            if !show_stars() || live_ok(&folder).is_empty() || crate::pane::native::showing(pane) {
                 unhook(state);
             }
         });
@@ -410,6 +428,10 @@ fn unhook(state: &mut PaneState) {
 
 fn enqueue(main: HWND, pane: usize, pending: PendingQuery) {
     // The only path into the worker. `FindAllBuildCache` runs there, nowhere else.
+    // The native list never reaches this: it draws the star in its own paint.
+    if crate::pane::native::showing(pane) {
+        return;
+    }
     uia::enqueue(uia::Job {
         main: hwnd_bits(main),
         pane,
@@ -439,10 +461,12 @@ unsafe fn reconsider(main: HWND, pane: usize, nav: bool) {
         state.folder = folder;
         state.shown = shown;
         let scrolling = state.scrolling;
-        drive(show, marks.len(), shown, cover, scrolling, &mut effect);
+        let native = crate::pane::native::showing(pane);
+        drive(show, marks.len(), shown, cover, scrolling, native, &mut effect);
         slog(&format!(
-            "reconsider pane={pane} show={show} shown={shown} marks={} cover={cover:?} scrolling={scrolling} hide={} settle={} query={}",
+            "reconsider pane={pane} show={show} shown={shown} marks={} cover={cover:?} scrolling={scrolling} native={} hide={} settle={} query={}",
             marks.len(),
+            crate::pane::native::showing(pane),
             effect.did_hide,
             effect.did_settle,
             effect.did_query
@@ -456,6 +480,7 @@ unsafe fn reconsider(main: HWND, pane: usize, nav: bool) {
 pub(crate) unsafe fn on_leaving(pane: usize) {
     let main = current_main();
     let bits = hwnd_bits(main);
+    let native = crate::pane::native::showing(pane);
     with_ctl(|ctl| {
         let state = ctl.pane(bits, pane);
         state.epoch = state.epoch.wrapping_add(1);
@@ -465,6 +490,10 @@ pub(crate) unsafe fn on_leaving(pane: usize) {
         state.folder.clear();
         if let Some(layer) = state.layer.as_ref() {
             layer.hide();
+        }
+        // The drawn list is up. Drop the shell subclass so a leftover scroll cannot arm UIA.
+        if native {
+            unhook(state);
         }
     });
     kill_timer(main, pane);
@@ -487,11 +516,16 @@ pub(crate) unsafe fn on_view_mode(pane: usize) {
 }
 
 pub(crate) unsafe fn on_marks_changed() {
-    across_windows(|| sync_visible_force());
+    refresh_stars();
 }
 
 pub(crate) unsafe fn on_setting() {
+    refresh_stars();
+}
+
+unsafe fn refresh_stars() {
     across_windows(|| sync_visible_force());
+    super::native::repaint_marks();
 }
 
 pub(crate) unsafe fn sync_visible() {
@@ -550,7 +584,8 @@ pub(crate) unsafe fn on_scroll(main: HWND, pane: usize) {
         state.hide_at = Some(Instant::now());
         state.layer.as_ref().map(|layer| layer.hide());
     });
-    // The decision hides and arms the settle timer. It does not call UIA.
+    // Explorer hides and arms the settle timer. It does not call UIA.
+    // The native list hides and does not arm the timer: the list paints the star.
     let show = show_stars();
     let shown = pane_visible(pane);
     let marks = live_ok(&pane_folder(pane)).len();
@@ -559,7 +594,8 @@ pub(crate) unsafe fn on_scroll(main: HWND, pane: usize) {
     if blocked {
         return;
     }
-    drive(show, marks, shown, Cover::default(), true, &mut effect);
+    let native = crate::pane::native::showing(pane);
+    drive(show, marks, shown, Cover::default(), true, native, &mut effect);
     if let Some(pending) = apply_effect(main, pane, &effect, false) {
         enqueue(main, pane, pending);
     }
@@ -703,6 +739,21 @@ pub(crate) unsafe fn on_destroy_pane(pane: usize) {
     kill_timer(main, pane);
 }
 
+/// The layered star window for `pane` is on screen. The test channel reads this.
+pub(crate) fn overlay_visible(pane: usize) -> bool {
+    let main = hwnd_bits(current_main());
+    with_ctl(|ctl| {
+        let Some(state) = ctl.panes.get(&(main, pane)) else { return false };
+        let Some(layer) = state.layer.as_ref() else { return false };
+        let hwnd = layer.hwnd();
+        !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
+    })
+}
+
+pub(crate) fn uia_queries() -> u64 {
+    uia::QUERIES.load(Ordering::Relaxed)
+}
+
 pub(crate) fn shutdown() {
     uia::shutdown();
     with_ctl(|ctl| {
@@ -717,6 +768,19 @@ pub(crate) fn shutdown() {
 pub(crate) unsafe fn on_snapshot(main: HWND) {
     let bits = hwnd_bits(main);
     for snap in uia::take_ready(bits) {
+        // A read that started before the pane switched must not show the layered window.
+        if crate::pane::native::showing(snap.pane) {
+            with_ctl(|ctl| {
+                if let Some(state) = ctl.panes.get_mut(&(bits, snap.pane)) {
+                    state.scrolling = false;
+                    state.hide_at = None;
+                    state.layer.as_ref().map(|layer| layer.hide());
+                    unhook(state);
+                }
+            });
+            kill_timer(main, snap.pane);
+            continue;
+        }
         let fresh = with_ctl(|ctl| ctl.panes.get(&(bits, snap.pane)).is_some_and(|state| state.epoch == snap.epoch && !state.scrolling && state.shown));
         if !fresh {
             continue;
@@ -1008,7 +1072,7 @@ mod tests {
         ];
         for (show, marks, shown, cover, scrolling) in cases {
             let mut effect = Effect::default();
-            drive(show, marks, shown, cover, scrolling, &mut effect);
+            drive(show, marks, shown, cover, scrolling, false, &mut effect);
             assert!(!effect.did_query, "{show} {marks} {shown} {cover:?}");
             assert!(effect.did_hide);
             assert!(!effect.did_settle);
@@ -1019,10 +1083,10 @@ mod tests {
     #[test]
     fn scroll_hides_then_one_query_after_settle() {
         let mut effect = Effect::default();
-        drive(true, 2, true, Cover::default(), true, &mut effect);
+        drive(true, 2, true, Cover::default(), true, false, &mut effect);
         assert!(effect.did_hide && effect.did_settle && !effect.did_query);
         let mut effect = Effect::default();
-        drive(true, 2, true, Cover::default(), false, &mut effect);
+        drive(true, 2, true, Cover::default(), false, false, &mut effect);
         assert!(effect.did_query && !effect.did_hide && !effect.did_settle);
     }
 
@@ -1037,8 +1101,20 @@ mod tests {
         assert_eq!(parent, vec!["pics".to_string()]);
         assert_eq!(child, vec!["a.txt".to_string()]);
         let mut effect = Effect::default();
-        drive(true, ok_in(&store, r"C:\empty").len(), true, Cover::default(), false, &mut effect);
+        drive(true, ok_in(&store, r"C:\empty").len(), true, Cover::default(), false, false, &mut effect);
         assert!(!effect.did_query);
+        assert_eq!(uia::QUERIES.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn native_list_hides_without_a_query_or_a_settle_timer() {
+        let before = uia::QUERIES.load(Ordering::Relaxed);
+        for scrolling in [false, true] {
+            let mut effect = Effect::default();
+            drive(true, 4, true, Cover::default(), scrolling, true, &mut effect);
+            assert!(effect.did_hide, "scrolling {scrolling}");
+            assert!(!effect.did_query && !effect.did_settle, "scrolling {scrolling}");
+        }
         assert_eq!(uia::QUERIES.load(Ordering::Relaxed), before);
     }
 }
