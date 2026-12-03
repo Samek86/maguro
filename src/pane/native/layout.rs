@@ -7,7 +7,7 @@
 use super::model::{Column, Direction, SortSpec};
 use crate::{
     px, ACCENT, LINE_DARK, LINE_LIGHT, LIST_BG_DARK, LIST_BG_LIGHT, LIST_FONT_BODY, LIST_HOVER_DARK, LIST_HOVER_LIGHT, LIST_ICON_GAP_DIP, LIST_INFLATE_DIP,
-    LIST_LINE_STRONG_DARK, LIST_LINE_STRONG_LIGHT, LIST_PAD_X_DIP, LIST_RADIUS_DIP, LIST_ROW_DIP, LIST_SEL_FOCUS_DARK, LIST_SEL_FOCUS_LIGHT, LIST_SEL_IDLE_DARK,
+    LIST_LINE_STRONG_DARK, LIST_LINE_STRONG_LIGHT, LIST_PAD_X_DIP, LIST_RADIUS_DIP, LIST_SEL_FOCUS_DARK, LIST_SEL_FOCUS_LIGHT, LIST_SEL_IDLE_DARK,
     LIST_SEL_IDLE_LIGHT, SUB_DARK, SUB_LIGHT, TEXT_DARK, TEXT_LIGHT,
 };
 
@@ -88,15 +88,22 @@ pub(crate) fn row_style(dark: bool, look: RowLook) -> (u32, Option<u32>) {
 
 /// Explorer details widths at 96 DPI, in the column order Name, Date, Type, Size.
 pub(crate) const WIDTH_96: [i32; 4] = [280, 160, 140, 90];
-/// Row body at 96 DPI. [`LIST_ROW_DIP`].
-pub(crate) const ROW_DIP: i32 = LIST_ROW_DIP;
+/// Details row pitch at 96 DPI.
+///
+/// Measured on the hosted Explorer list (Windows 10 19045, 96 DPI, same
+/// 1240×820 window): DirectUI `UIItem` tops are 21 px apart. The accessible
+/// box is 22 px and overlaps the next row by 1, so adjacent rows share an
+/// edge. That pitch is the 16 px small icon plus the ItemsView pad of 5.
+/// `LIST_ROW_DIP` stays the small-icon tile.
+pub(crate) const EXPLORER_ROW_DIP: i32 = 21;
 /// Header at 96 DPI. Tall enough for the 13 DIP medium header face.
 pub(crate) const HEADER_DIP: i32 = 28;
 /// Minimum column width at 96 DPI.
 pub(crate) const MIN_COL_DIP: i32 = 40;
 /// Divider hit slop at 96 DPI, total width (half on each side of the line).
 pub(crate) const DIVIDER_DIP: i32 = 8;
-/// Selection and hover corner radius at 96 DPI.
+/// Corner radius for icon cells, group-header hover, and the rubber band.
+/// Details row fills are square. See [`detail_row_fill`].
 pub(crate) const RADIUS_DIP: i32 = LIST_RADIUS_DIP;
 /// A partial paint of more than this share of the client draws every visible row.
 pub(crate) const FULL_PAINT_PERCENT: i64 = 60;
@@ -122,11 +129,40 @@ pub(crate) struct Metrics {
     pub font_dip: i32,
 }
 
+/// Explorer details pitch at `dpi`. Shell `MulDiv` (round to nearest) of the
+/// 21 px pitch measured at 96 DPI: 21, 26, and 32 at 96, 120, and 144.
+pub(crate) fn explorer_row_px(dpi: i32) -> i32 {
+    let dpi = dpi.max(96);
+    (EXPLORER_ROW_DIP.saturating_mul(dpi).saturating_add(48)) / 96
+}
+
+/// Explorer file-name size in physical pixels. The shell list uses the icon
+/// title font, 9 pt (`dpi * 9 / 72`). At 96 DPI that is 12 px. Icon labels
+/// stay on [`LIST_FONT_BODY`].
+pub(crate) fn explorer_font_px(dpi: i32) -> i32 {
+    (dpi.max(96) * 9 / 72).max(1)
+}
+
+/// Sharp details-row fill. Full width of the items area, the whole pitch, no
+/// corner radius, so adjacent selected rows share an edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowFill {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub radius: i32,
+}
+
+pub(crate) fn detail_row_fill(client_w: i32, top: i32, row_h: i32) -> RowFill {
+    RowFill { left: 0, top, right: client_w.max(0), bottom: top.saturating_add(row_h), radius: 0 }
+}
+
 pub(crate) fn metrics(dpi: i32) -> Metrics {
     let dpi = dpi.max(96);
     Metrics {
         dpi,
-        row_h: px(dpi, ROW_DIP).max(1),
+        row_h: explorer_row_px(dpi).max(1),
         header_h: px(dpi, HEADER_DIP).max(1),
         icon: px(dpi, 16).max(1),
         pad_x: px(dpi, LIST_PAD_X_DIP).max(1),
@@ -598,14 +634,48 @@ mod tests {
         assert_eq!(default_widths(144), [420, 240, 210, 135]);
         let a = metrics(96);
         let b = metrics(144);
-        assert_eq!(a.row_h, ROW_DIP);
-        assert_eq!(b.row_h, ROW_DIP * 144 / 96);
+        assert_eq!(a.row_h, explorer_row_px(96));
+        assert_eq!(b.row_h, explorer_row_px(144));
         assert_eq!(a.header_h, HEADER_DIP);
         assert_eq!(b.header_h, HEADER_DIP * 144 / 96);
         assert_eq!(a.font_dip, LIST_FONT_BODY);
+        // Icon cells and the rubber band keep this. The details row fill does not.
         assert_eq!(b.radius, crate::px(144, RADIUS_DIP));
         assert_ne!(a.row_h, b.row_h);
         assert_eq!(metrics(80).dpi, 96);
+    }
+
+    #[test]
+    fn details_row_matches_the_measured_explorer_pitch() {
+        // Live measurement at 96 DPI: UIItem pitch 21 px. 120 and 144 follow shell MulDiv.
+        assert_eq!(explorer_row_px(96), 21);
+        assert_eq!(explorer_row_px(120), 26);
+        assert_eq!(explorer_row_px(144), 32);
+        assert_eq!(metrics(96).row_h, 21);
+        assert_eq!(metrics(120).row_h, 26);
+        assert_eq!(metrics(144).row_h, 32);
+        assert_eq!(crate::LIST_ROW_DIP, 28, "small-icon tiles stay 28 DIP");
+        assert_eq!(explorer_font_px(96), 12);
+        assert_eq!(explorer_font_px(120), 15);
+        assert_eq!(explorer_font_px(144), 18);
+        for dpi in [96, 120, 144] {
+            let row = explorer_row_px(dpi);
+            let icon = crate::px(dpi, 16);
+            let font = explorer_font_px(dpi);
+            let icon_y = (row - icon) / 2;
+            assert!(icon <= row, "dpi {dpi}");
+            assert!(icon_y >= 0 && icon_y + icon <= row, "dpi {dpi}");
+            assert!(font + 4 <= row, "dpi {dpi} font {font} row {row}");
+        }
+        let header = metrics(96).header_h;
+        let first = detail_row_fill(400, header, 21);
+        let next = detail_row_fill(400, header + 21, 21);
+        assert_eq!(first.radius, 0);
+        assert_eq!(next.radius, 0);
+        assert_eq!(first.left, 0);
+        assert_eq!(first.right, 400);
+        assert_eq!(first.bottom, next.top, "adjacent rows share an edge");
+        assert_eq!(next.bottom - next.top, 21);
     }
 
     #[test]
@@ -754,12 +824,12 @@ mod tests {
         assert_eq!(row0.left, -m.inflate);
         assert_eq!(row0.right, 400 + m.inflate);
         assert_eq!(m.inflate, 2);
-        assert_eq!(m.row_h, 28);
+        assert_eq!(m.row_h, 21);
         let row1 = row_invalidate_rect(1, 0, &m, 400, 800).unwrap();
         assert_eq!(row1.top, m.header_h + m.row_h - m.inflate);
 
         let m144 = metrics(144);
-        assert_eq!(m144.row_h, 28 * 144 / 96);
+        assert_eq!(m144.row_h, explorer_row_px(144));
         assert_eq!(m144.header_h, 28 * 144 / 96);
         assert_eq!(m144.inflate, 2 * 144 / 96);
         let row0 = row_invalidate_rect(0, 0, &m144, 600, 900).unwrap();
@@ -871,41 +941,42 @@ mod tests {
     fn the_exposed_band_excludes_the_header_at_96_and_144() {
         let view = box_at(96, 400, 800);
         let ScrollPaint::Blit(band) = scroll_paint(view.row_h, view, None) else { panic!("one row should blit") };
-        assert_eq!(band.dy, 28);
-        assert_eq!(band.exposed.top, 800 - 28 - 2);
+        assert_eq!(view.row_h, 21);
+        assert_eq!(band.dy, 21);
+        assert_eq!(band.exposed.top, 800 - 21 - 2);
         assert_eq!(band.exposed.bottom, 800);
         assert_eq!(band.exposed.left, -2);
         assert_eq!(band.exposed.right, 402);
         assert!(band.exposed.top >= view.header_h);
         let partial = band.partial.expect("800 leaves a clipped bottom row");
-        assert_eq!(partial.top, 756);
+        assert_eq!(partial.top, 763);
         assert_eq!(partial.bottom, 784);
         assert!(partial.top >= view.header_h);
 
         let up = scroll_paint(-view.row_h, view, None);
         let ScrollPaint::Blit(up) = up else { panic!("one row up should blit") };
-        assert_eq!(up.dy, -28);
+        assert_eq!(up.dy, -21);
         assert_eq!(up.exposed.top, view.header_h);
-        assert_eq!(up.exposed.bottom, view.header_h + 28 + 2);
+        assert_eq!(up.exposed.bottom, view.header_h + 21 + 2);
         assert!(up.exposed.top >= view.header_h);
 
-        let even_box = box_at(96, 400, 28 + 28 * 10);
+        let even_box = box_at(96, 400, view.header_h + view.row_h * 10);
         let ScrollPaint::Blit(even) = scroll_paint(even_box.row_h, even_box, None) else { panic!("even body") };
         assert!(even.partial.is_none(), "every on-screen row is whole");
         assert!(even.exposed.top >= even_box.header_h);
 
         let hi = box_at(144, 600, 900);
-        assert_eq!(hi.row_h, 42);
+        assert_eq!(hi.row_h, 32);
         assert_eq!(hi.header_h, 42);
         assert_eq!(hi.inflate, 3);
         let ScrollPaint::Blit(hi_band) = scroll_paint(hi.row_h, hi, None) else { panic!("144 dpi") };
-        assert_eq!(hi_band.dy, 42);
-        assert_eq!(hi_band.exposed.top, 900 - 42 - 3);
+        assert_eq!(hi_band.dy, 32);
+        assert_eq!(hi_band.exposed.top, 900 - 32 - 3);
         assert_eq!(hi_band.exposed.bottom, 900);
         assert!(hi_band.exposed.top >= hi.header_h);
         let ScrollPaint::Blit(hi_up) = scroll_paint(-hi.row_h, hi, None) else { panic!("144 dpi up") };
         assert_eq!(hi_up.exposed.top, 42);
-        assert_eq!(hi_up.exposed.bottom, 42 + 42 + 3);
+        assert_eq!(hi_up.exposed.bottom, 42 + 32 + 3);
         assert!(hi_up.exposed.bottom <= 900);
     }
 

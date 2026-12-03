@@ -116,7 +116,7 @@ pub(crate) fn cell_dip(mode: Mode) -> (i32, i32) {
         Mode::Large => (144, 160),
         // 8 pad + 256 icon + 8 gap + 36 text + 16 pad.
         Mode::ExtraLarge => (272, 324),
-        Mode::Details => (0, LIST_ROW_DIP),
+        Mode::Details => (0, super::layout::EXPLORER_ROW_DIP),
     }
 }
 

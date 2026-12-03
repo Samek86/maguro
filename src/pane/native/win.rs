@@ -2299,8 +2299,9 @@ fn apply_group(st: &mut State, focus_id: Option<u32>) {
         timing::mark_extra("group", &format!("us={}", st.group_us));
     }
     st.rows = items;
+    let row_h = metrics(st.dpi).row_h;
     let group_h = crate::px(st.dpi, group::HEADER_DIP).max(1);
-    st.flow = group::layout(spec, bands, &st.collapsed, 1, 1, group_h, group_h);
+    st.flow = group::layout(spec, bands, &st.collapsed, 1, 1, row_h, group_h);
     restore_focus(st, focus_id);
 }
 
@@ -3030,14 +3031,14 @@ pub(crate) fn begin_rename(pane: usize) {
         reveal_view(hwnd, st, view);
         let (path, _) = child_path(st, view)?;
         let name = std::path::Path::new(&path).file_name().and_then(|item| item.to_str()).unwrap_or("").to_string();
-        Some((path, name, st.dpi, view))
+        Some((path, name, st.dpi, view, st.icon()))
     })
     .flatten();
-    let Some((path, name, dpi, view)) = prep else {
+    let Some((path, name, dpi, view, icon)) = prep else {
         unsafe { let _ = MessageBeep(MB_ICONWARNING); }
         return;
     };
-    let font = list_edit_font(dpi);
+    let font = list_edit_font(dpi, icon);
     if font.0.is_null() {
         unsafe { let _ = MessageBeep(MB_ICONWARNING); }
         return;
@@ -3083,8 +3084,8 @@ pub(crate) fn begin_rename(pane: usize) {
     }
 }
 
-fn list_edit_font(dpi: i32) -> HFONT {
-    let px = (crate::LIST_FONT_BODY * dpi.max(96) / 96).max(1);
+fn list_edit_font(dpi: i32, icon: bool) -> HFONT {
+    let px = if icon { (crate::LIST_FONT_BODY * dpi.max(96) / 96).max(1) } else { super::layout::explorer_font_px(dpi) };
     unsafe { CreateFontIndirectW(&crate::ui::logfont(crate::ui_face(), px)) }
 }
 
