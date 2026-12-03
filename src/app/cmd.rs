@@ -37,7 +37,8 @@ pub(crate) struct PendingFile {
 }
 pub(crate) static PENDING_FILE: Mutex<Option<PendingFile>> = Mutex::new(None);
 
-// Ctrl+Alt+N: an empty text file in the active pane, then the shell's own rename (F2) once it shows up.
+// Ctrl+Alt+N: an empty text file in the active pane, then rename once it shows up.
+// The native list renames on its own edit. The shell list still uses `SVSI_EDIT`.
 pub(crate) unsafe fn new_file(i: usize) {
     if crate::pane::recent::locked(i) {
         _ = MessageBeep(MB_ICONWARNING);
@@ -55,6 +56,11 @@ pub(crate) unsafe fn new_file(i: usize) {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
+    let native = crate::pane::native::showing(i);
+    if native {
+        let created = full.to_string_lossy().into_owned();
+        crate::pane::native::clip::note_created(std::slice::from_ref(&created));
+    }
     let wide: Vec<u16> = full.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
     SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, Some(wide.as_ptr() as _), None);
     if let Some(sv) = shell_at(i) {
@@ -63,17 +69,33 @@ pub(crate) unsafe fn new_file(i: usize) {
         crate::shell::listsync::note_own_refresh(&dir);
         _ = sv.refresh();
     }
+    if native {
+        focus_view(i);
+        if crate::pane::native::begin_rename_named(i, &name) {
+            if let Ok(mut p) = PENDING_FILE.lock() {
+                *p = None;
+            }
+            return;
+        }
+    }
+    let tries: u8 = if native { 100 } else { 8 };
     if let Ok(mut p) = PENDING_FILE.lock() {
-        *p = Some(PendingFile { pane: i, name, left: 8 });
+        *p = Some(PendingFile { pane: i, name, left: tries });
     }
     if let Some(h) = app(|a| a.panes.get(i).and_then(|p| p.as_ref()).map(|p| p.hwnd)) {
         SetTimer(Some(h), TIMER_NEWFILE, 40, None);
     }
-    focus_view(i);
+    if !native {
+        focus_view(i);
+    }
 }
 
-// The view lists the new file a moment after Refresh. Select it and start the shell rename.
+// The view lists the new file a moment after Refresh. Select it and start rename.
+// On the native list that edit is ours. The shell list still uses `SVSI_EDIT`.
 pub(crate) unsafe fn select_new_file(i: usize, name: &str) -> bool {
+    if crate::pane::native::showing(i) {
+        return crate::pane::native::begin_rename_named(i, name);
+    }
     let Some(fv) = rows_at(i) else { return false };
     let Ok(folder) = fv.parent_folder() else { return false };
     let mut pidl = std::ptr::null_mut();

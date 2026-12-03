@@ -23,6 +23,7 @@ pub(crate) mod grid;
 pub(crate) mod group;
 pub(crate) mod layout;
 pub(crate) mod model;
+mod ime;
 mod open;
 mod paint;
 mod route;
@@ -34,7 +35,7 @@ pub(crate) use counters::{arm as arm_counters, armed, reset as reset_counters, s
 pub(crate) use filedrop::{channel_drop_begin, channel_drop_commit, channel_drop_end, native_drop_row, sync_drop_target, DropAim, DropReport};
 pub(crate) use enumerate::mark_ui_thread;
 pub(crate) use win::{
-    begin_rename, captures, channel_drag, channel_focus, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_up, channel_view, fallback, flush_list, go_back, go_forward, go_parent, list_hwnd, list_proc, mode_pair, note_shell_arrival, on_clipboard, on_hidden_changed, on_key, open_folder, paint_if_pending, prime_native, rename_capture, rename_hwnd,
+    begin_rename, begin_rename_named, captures, channel_drag, channel_focus, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_up, channel_view, fallback, flush_list, go_back, go_forward, go_parent, list_hwnd, list_proc, mode_pair, note_shell_arrival, on_clipboard, on_hidden_changed, on_key, open_folder, paint_if_pending, prime_native, rename_capture, rename_hwnd, set_rename_composition,
     channel_group, channel_state, channel_toggle_group, pane_group, reload, restyle_all, row_count, select_view_flags, selected_child, selected_count, selected_focus, selected_folder, selected_neighbour, selected_paths, selected_total, name_selected, set_filter, set_pane_group, set_pane_mode, shell_deferred, showing, take_pending_top, wants_native, ChannelPick, ChannelScroll, ChannelView,
 };
 

@@ -154,7 +154,11 @@ function Convert-Command([string]$CommandName, [string]$RawJson, [string]$ShotPa
         $body.y2 = [int]$parts[4]
         $body.ctrl = $parts -contains 'ctrl'
     }
-    if ($CommandName -eq 'rename') { $body.cmd = 'rename' }
+    if ($CommandName -eq 'rename' -or $CommandName -eq 'new-folder' -or $CommandName -eq 'new-file') { $body.cmd = $CommandName }
+    if ($CommandName -like 'ime *') {
+        $body.cmd = 'ime'
+        $body.text = $CommandName.Substring(4)
+    }
     if ($CommandName -eq 'select-all') { $body.cmd = 'select-all' }
     if ($CommandName -eq 'clear') { $body.cmd = 'clear' }
     if ($CommandName -eq 'shot') {
