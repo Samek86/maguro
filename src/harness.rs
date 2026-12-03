@@ -19,6 +19,10 @@
 //! {"v":1,"cmd":"scroll","delta":-3}
 //! {"v":1,"cmd":"key","vk":40,"shift":true,"target":"list"}
 //! {"v":1,"cmd":"char","text":"사과"}
+//! {"v":1,"cmd":"rename"}
+//! {"v":1,"cmd":"new-folder"}
+//! {"v":1,"cmd":"new-file"}
+//! {"v":1,"cmd":"ime","text":"가나다"}
 //! {"v":1,"cmd":"shot","path":"C:\\temp\\list.png","target":"main"}
 //! {"v":1,"cmd":"dragstart","image":"C:\\temp\\drag.png"}
 //! {"v":1,"cmd":"drophover","name":"inbox","paths":["C:\\\\work\\\\a.txt"],"shot":"C:\\\\temp\\\\hover.png"}
@@ -342,7 +346,9 @@ fn handle_line(line: &str) -> String {
             crate::pane::native::thumbs::reset_stats();
             thumbs_reply()
         }
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "dragstart" | "drophover" | "dropon" => call_ui(line),
+        "new-folder" => handle_new_item(true),
+        "new-file" => handle_new_item(false),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -644,6 +650,9 @@ fn dispatch_ui(line: &str) -> String {
         "dropon" => dropon_reply(&value),
         "point" => point_reply(&value),
         "rename" => rename_reply(),
+        "new-folder" => new_item_reply(true),
+        "new-file" => new_item_reply(false),
+        "ime" => ime_reply(&value),
         other => fail(&format!("unknown command: {other}")),
     }
 }
@@ -1218,6 +1227,118 @@ fn rename_reply() -> String {
     }
     crate::pane::native::begin_rename(pane);
     state_reply()
+}
+
+fn pending_item_name(folder: bool) -> Option<String> {
+    if folder {
+        crate::PENDING_NEW.lock().ok().and_then(|slot| slot.as_ref().map(|item| item.name.clone()))
+    } else {
+        crate::PENDING_FILE.lock().ok().and_then(|slot| slot.as_ref().map(|item| item.name.clone()))
+    }
+}
+
+fn new_item_reply(folder: bool) -> String {
+    let pane = crate::active_pane();
+    if !showing(pane) {
+        return fail("native list is not showing");
+    }
+    let before = pending_item_name(folder);
+    unsafe {
+        if folder {
+            crate::new_folder(pane);
+        } else {
+            crate::new_file(pane);
+        }
+    }
+    if crate::pane::native::rename_hwnd().is_some() {
+        return state_reply();
+    }
+    let after = pending_item_name(folder);
+    if after.is_none() || after == before {
+        return fail(if folder { "the folder was not created" } else { "the file was not created" });
+    }
+    let name = after.unwrap_or_default();
+    finish(json!({"name": name, "native": showing(pane), "kind": kind_name(showing(pane)), "rename_open": false}))
+}
+
+fn rename_ready(state: &str, name: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(state) else { return false };
+    if value.get("ok").and_then(|item| item.as_bool()) != Some(true) {
+        return false;
+    }
+    let open = value.pointer("/rename/open").and_then(|item| item.as_bool()).unwrap_or(false);
+    let text = value.pointer("/rename/text").and_then(|item| item.as_str()).unwrap_or("");
+    let native = value.get("native").and_then(|item| item.as_bool()).unwrap_or(false);
+    let selected = value.get("selected").and_then(|item| item.as_u64()).unwrap_or(0);
+    let only = value.get("selected_names").and_then(|item| item.as_array()).is_some_and(|names| {
+        names.iter().any(|item| item.as_str().is_some_and(|row| row.eq_ignore_ascii_case(name)))
+    });
+    open && native && selected == 1 && only && text.eq_ignore_ascii_case(name)
+}
+
+/// Create the item the same way the app command does, then wait until the
+/// native edit is open on that name. The wait is on this thread so the UI
+/// thread can process the folder watch and the short timer.
+fn handle_new_item(folder: bool) -> String {
+    let cmd = if folder { "new-folder" } else { "new-file" };
+    let started = call_ui(&json!({"v": 1, "cmd": cmd}).to_string());
+    let Ok(body) = serde_json::from_str::<Value>(&started) else {
+        return fail("new item did not answer");
+    };
+    if body.get("ok").and_then(|item| item.as_bool()) != Some(true) {
+        return started;
+    }
+    let name = body.get("name").and_then(|item| item.as_str()).map(|item| item.to_string()).or_else(|| {
+        body.pointer("/rename/text").and_then(|item| item.as_str()).map(|item| item.to_string())
+    });
+    let Some(name) = name.filter(|item| !item.is_empty()) else {
+        return fail("new item did not report a name");
+    };
+    if rename_ready(&started, &name) {
+        return started;
+    }
+    let start = Instant::now();
+    let mut last = started;
+    while start.elapsed() < Duration::from_secs(8) {
+        let state = call_ui(r#"{"v":1,"cmd":"state"}"#);
+        if rename_ready(&state, &name) {
+            return state;
+        }
+        last = state;
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(&last) else {
+        return fail(&format!("rename did not open on {name}"));
+    };
+    if let Some(map) = value.as_object_mut() {
+        map.insert("ok".into(), json!(false));
+        map.insert("error".into(), json!(format!("rename did not open on {name}")));
+        map.insert("expect".into(), json!(name));
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| fail(&format!("rename did not open on {name}")))
+}
+
+fn ime_reply(value: &Value) -> String {
+    let Some(text) = value.get("text").and_then(|item| item.as_str()).filter(|text| !text.is_empty()) else {
+        return fail("ime needs text");
+    };
+    let pane = crate::active_pane();
+    if !showing(pane) {
+        return fail("native list is not showing");
+    }
+    if crate::pane::native::rename_hwnd().is_none() {
+        return fail("rename edit is not open");
+    }
+    let ime = crate::pane::native::set_rename_composition(text);
+    let state = state_reply();
+    let Ok(mut body) = serde_json::from_str::<Value>(&state) else {
+        return fail("state was not json");
+    };
+    if let Some(map) = body.as_object_mut() {
+        map.insert("ime".into(), ime);
+        map.insert("native".into(), json!(showing(pane)));
+    }
+    serde_json::to_string(&body).unwrap_or_else(|_| fail("reply was not json"))
 }
 
 fn state_reply() -> String {

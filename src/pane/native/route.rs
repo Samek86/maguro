@@ -31,8 +31,8 @@ pub(crate) enum Route {
     Handle,
 }
 
-/// Rename still goes to the app handler. Copy, cut, paste, and delete are
-/// handled on this list, so this is false for them.
+/// A gesture this list used to hand back to the app. Rename is handled here,
+/// so this is false for every gesture the list receives today.
 pub(crate) fn leaves_to_app(gesture: Gesture) -> bool {
     route(gesture) == Route::Fallback && matches!(gesture, Gesture::Rename)
 }
@@ -43,8 +43,9 @@ pub(crate) fn route(gesture: Gesture) -> Route {
         // navigate and file-open paths as the Explorer list.
         // Right-click opens the shell menu from this selection. Copy, cut,
         // paste, delete, and drag-out use this selection and do not reach the
-        // hidden Explorer list. Rename still falls back.
-        Gesture::Rename => Route::Fallback,
+        // hidden Explorer list. Rename is an edit on this list: F2 does not
+        // open the Explorer list or ask the hidden view to start `SVSI_EDIT`.
+        Gesture::Rename => Route::Handle,
         Gesture::DragStart | Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste => Route::Handle,
         Gesture::RightClick => Route::Handle,
         Gesture::SelectAll | Gesture::TypeToFind => Route::Handle,
@@ -73,15 +74,15 @@ mod tests {
 
     #[test]
     fn fallback_routing_matches_the_unsupported_set() {
-        assert_eq!(route(Gesture::Rename), Route::Fallback);
-        assert!(leaves_to_app(Gesture::Rename));
+        assert_eq!(route(Gesture::Rename), Route::Handle);
+        assert!(!leaves_to_app(Gesture::Rename));
         assert_eq!(route(Gesture::DragStart), Route::Handle);
         assert!(!leaves_to_app(Gesture::DragStart));
         for gesture in [Gesture::Delete, Gesture::Copy, Gesture::Cut, Gesture::Paste] {
             assert_eq!(route(gesture), Route::Handle, "{gesture:?}");
             assert!(!leaves_to_app(gesture), "{gesture:?}");
         }
-        assert!(leaves_to_app(Gesture::Rename));
+        assert!(!leaves_to_app(Gesture::Rename));
         assert_eq!(route(Gesture::SelectAll), Route::Handle);
         assert_eq!(route(Gesture::TypeToFind), Route::Handle);
         assert_eq!(route(Gesture::Scroll), Route::Handle);

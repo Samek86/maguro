@@ -433,6 +433,10 @@ const WM_CTX_RENAME: u32 = WM_APP + 90;
 /// `InvokeCommand` returns without an edit. F2 reaches the same method on the view itself.
 /// In-place rename of the focused item. The same edit F2 starts. Not batch rename.
 pub(crate) unsafe fn rename_inplace(pane: usize) -> bool {
+    if crate::pane::native::showing(pane) {
+        crate::pane::native::begin_rename(pane);
+        return crate::pane::native::rename_hwnd().is_some();
+    }
     begin_shell_rename(pane)
 }
 
@@ -2364,6 +2368,12 @@ pub(crate) unsafe fn explorer_new_folder(i: usize) {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
+    // The hidden view is not the list on screen. Create the folder here and
+    // rename it on the native row, the same way Ctrl+Shift+N does.
+    if crate::pane::native::showing(i) {
+        new_folder(i);
+        return;
+    }
     let Some(sv) = shell_at(i) else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
@@ -2428,7 +2438,8 @@ pub(crate) unsafe fn shell_paste(i: usize) {
     _ = DestroyMenu(menu);
 }
 
-// Ctrl+Shift+N: a new folder in the active pane, then the shell's own rename (F2) once it shows up.
+// Ctrl+Shift+N: a new folder in the active pane, then rename once it shows up.
+// The native list renames on its own edit. The shell list still uses `SVSI_EDIT`.
 pub(crate) unsafe fn new_folder(i: usize) {
     if crate::pane::recent::locked(i) {
         _ = MessageBeep(MB_ICONWARNING);
@@ -2446,6 +2457,11 @@ pub(crate) unsafe fn new_folder(i: usize) {
         return;
     }
     let full = Path::new(&dir).join(&name);
+    let native = crate::pane::native::showing(i);
+    if native {
+        let created = full.to_string_lossy().into_owned();
+        crate::pane::native::clip::note_created(std::slice::from_ref(&created));
+    }
     let wide: Vec<u16> = full.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
     SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW, Some(wide.as_ptr() as _), None);
     if let Some(sv) = shell_at(i) {
@@ -2454,17 +2470,34 @@ pub(crate) unsafe fn new_folder(i: usize) {
         crate::shell::listsync::note_own_refresh(&dir);
         _ = sv.refresh();
     }
+    if native {
+        focus_view(i);
+        if crate::pane::native::begin_rename_named(i, &name) {
+            if let Ok(mut p) = PENDING_NEW.lock() {
+                *p = None;
+            }
+            return;
+        }
+    }
+    // The native watch can take a moment. Keep trying until the row is listed.
+    let tries: u8 = if native { 100 } else { 8 };
     if let Ok(mut p) = PENDING_NEW.lock() {
-        *p = Some(PendingNew { pane: i, name, left: 8 });
+        *p = Some(PendingNew { pane: i, name, left: tries });
     }
     if let Some(h) = app(|a| a.panes.get(i).and_then(|p| p.as_ref()).map(|p| p.hwnd)) {
         SetTimer(Some(h), TIMER_NEWF, 40, None);
     }
-    focus_view(i);
+    if !native {
+        focus_view(i);
+    }
 }
 
-// The view lists the new folder a moment after Refresh. Select it and start the shell rename.
+// The view lists the new folder a moment after Refresh. Select it and start rename.
+// On the native list that edit is ours. The shell list still uses `SVSI_EDIT`.
 pub(crate) unsafe fn select_new_folder(i: usize, name: &str) -> bool {
+    if crate::pane::native::showing(i) {
+        return crate::pane::native::begin_rename_named(i, name);
+    }
     let Some(fv) = rows_at(i) else { return false };
     let Ok(folder) = fv.parent_folder() else { return false };
     let mut pidl = std::ptr::null_mut();

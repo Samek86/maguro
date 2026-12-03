@@ -13,7 +13,9 @@ use windows::Win32::UI::Controls::SetScrollInfo;
 
 use crate::imports::*;
 use windows::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES};
-use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_RESULTSTR};
+use windows::Win32::UI::Input::Ime::{
+    CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, CPS_COMPLETE, GCS_COMPSTR, GCS_RESULTSTR, HIMC, ImmGetCandidateWindow, ImmGetCompositionStringW, ImmGetContext, ImmGetDefaultIMEWnd, ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionStringW, ImmSetCompositionWindow, NI_COMPOSITIONSTR, SCS_SETSTR,
+};
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
 use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, Kind, ListingRequest, Phase, ReadLimits, StreamTiming};
 use crate::pane::native::icons::{self, IconState, RowAsk, WM_NATIVE_ICON};
@@ -981,18 +983,20 @@ pub(crate) unsafe fn on_key(msg: &crate::imports::MSG) -> bool {
 fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat: bool) -> bool {
     let icon = with_state(hwnd, |st| st.icon()).unwrap_or(false);
     let banding = with_state(hwnd, |st| st.pointer.banding()).unwrap_or(false);
-    // Letters and F2 return false so the app shortcut table sees them.
-    // Copy, cut, paste, and delete are handled here and do not reach the
-    // hidden Explorer list.
+    // Letters return false so the app shortcut table sees them. F2, copy,
+    // cut, paste, and delete are handled here and do not reach the hidden
+    // Explorer list. F2 never falls back and never asks that view to edit.
     if crate::menu_is_open() {
         return true;
     }
     if !super::keys::eat_keydown(vk, ctrl, alt, shift, icon, banding) {
         if let Some(gesture) = app_gesture(vk, ctrl, alt, shift) {
+            if gesture == Gesture::Rename && route::route(gesture) == Route::Handle {
+                return start_rename(hwnd, repeat);
+            }
             if route::route(gesture) == Route::Handle {
                 return clip_key(hwnd, gesture, shift, repeat);
             }
-            // Rename still belongs to the app handler.
             let _ = route::leaves_to_app(gesture);
         }
         return false;
@@ -1055,6 +1059,18 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
     let times = queued_repeats(hwnd, vk);
     if route::route(Gesture::Scroll) == Route::Handle {
         nudge(hwnd, step, super::keys::Mods::from_keys(ctrl, shift), times);
+    }
+    true
+}
+
+/// F2 on this list. One selected row opens the edit. Any other count beeps
+/// inside [`begin_rename`] and leaves the list native. The key is consumed
+/// either way, including a key repeat.
+fn start_rename(hwnd: HWND, repeat: bool) -> bool {
+    if !repeat {
+        if let Some(pane) = with_state(hwnd, |st| st.pane) {
+            begin_rename(pane);
+        }
     }
     true
 }
@@ -1743,10 +1759,18 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_CHAR | WM_IME_CHAR => {
+            // An open rename edit owns composition. These messages on the list
+            // are type-to-find, and must not run while that edit is up.
+            if rename_owns(hwnd) {
+                return LRESULT(0);
+            }
             on_char_unit(hwnd, wp.0 as u16);
             LRESULT(0)
         }
         WM_IME_COMPOSITION => {
+            if rename_owns(hwnd) {
+                return LRESULT(0);
+            }
             if (lp.0 as u32) & GCS_RESULTSTR.0 != 0 {
                 on_ime_result(hwnd);
             }
@@ -3134,7 +3158,44 @@ pub(crate) fn begin_rename(pane: usize) {
         let _ = SetFocus(Some(edit));
         let (start, end) = select::rename_selection(&name);
         let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(start as usize)), Some(LPARAM(end as isize)));
+        place_ime(edit);
     }
+}
+
+/// Select only the native row named `name`, scroll it into view, and open the
+/// rename edit on it. `false` when that row is not in the list yet.
+pub(crate) fn begin_rename_named(pane: usize, name: &str) -> bool {
+    if name.is_empty() || !showing(pane) {
+        return false;
+    }
+    let hwnd = list_hwnd(pane);
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let found = with_state(hwnd, |st| {
+        let view = find_name(st, name)?;
+        let id = *st.rows.get(view)?;
+        st.sel.click_one(listing_len(st), id);
+        st.focus = view;
+        reveal_view(hwnd, st, view);
+        Some(())
+    })
+    .flatten()
+    .is_some();
+    if !found {
+        return false;
+    }
+    invalidate_full(hwnd, "select");
+    sync_bars(hwnd);
+    unsafe { let _ = UpdateWindow(hwnd); }
+    begin_rename(pane);
+    rename_text_is(name)
+}
+
+fn rename_text_is(name: &str) -> bool {
+    let guard = RENAME.lock().unwrap_or_else(|err| err.into_inner());
+    let Some(rename) = guard.as_ref() else { return false };
+    edit_text(HWND(rename.edit as *mut _)).eq_ignore_ascii_case(name)
 }
 
 fn list_edit_font(dpi: i32, icon: bool) -> HFONT {
@@ -3259,23 +3320,247 @@ fn edit_client_rect(list: HWND, edit: HWND) -> serde_json::Value {
 unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     match msg {
         WM_KEYDOWN if wp.0 as u16 == VK_RETURN.0 => {
+            // Enter during composition lands that text in the edit, then renames.
+            absorb_composition(hwnd);
             dismiss_rename(true);
             LRESULT(0)
         }
         WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+            cancel_composition(hwnd);
             dismiss_rename(false);
             LRESULT(0)
         }
-        WM_CHAR => {
-            crate::harness::note_char();
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
+            place_ime(hwnd);
             DefSubclassProc(hwnd, msg, wp, lp)
         }
+        WM_CHAR => {
+            crate::harness::note_char();
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            place_ime(hwnd);
+            result
+        }
         WM_KILLFOCUS => {
+            // A candidate window must not commit the name by taking focus.
+            let next = HWND(wp.0 as *mut _);
+            if focus_is_ime(hwnd, next) {
+                return DefSubclassProc(hwnd, msg, wp, lp);
+            }
             dismiss_rename(true);
             LRESULT(0)
         }
         _ => DefSubclassProc(hwnd, msg, wp, lp),
     }
+}
+
+fn rename_owns(list: HWND) -> bool {
+    RENAME.lock().unwrap_or_else(|err| err.into_inner()).as_ref().is_some_and(|rename| rename.list == list.0 as isize)
+}
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
+}
+
+fn focus_is_ime(edit: HWND, next: HWND) -> bool {
+    if next.0.is_null() || next == edit {
+        return false;
+    }
+    unsafe {
+        let ime = ImmGetDefaultIMEWnd(edit);
+        if !ime.0.is_null() && (next == ime || IsChild(ime, next).as_bool()) {
+            return true;
+        }
+    }
+    let mut hwnd = next;
+    for _ in 0..6 {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        if super::ime::ime_window_class(&window_class(hwnd)) {
+            return true;
+        }
+        hwnd = unsafe { GetParent(hwnd).unwrap_or_default() };
+    }
+    false
+}
+
+fn edit_line_px(edit: HWND) -> i32 {
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(edit, &mut rc).is_ok() } {
+        (rc.bottom - rc.top).max(1)
+    } else {
+        16
+    }
+}
+
+fn caret_client(edit: HWND) -> (i32, i32, i32) {
+    let line = edit_line_px(edit);
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCaretPos(&mut pt).is_ok() {
+            return (pt.x, pt.y, line);
+        }
+        let (start, _) = edit_sel(edit);
+        let packed = SendMessageW(edit, 0x00D6, Some(WPARAM(start.max(0) as usize)), Some(LPARAM(0)));
+        let (x, y) = super::ime::unpack_point(packed.0);
+        (x, y, line)
+    }
+}
+
+/// Ask Windows to draw composition and the candidate window at the caret.
+fn place_ime(edit: HWND) {
+    let (x, y, line) = caret_client(edit);
+    let anchor = super::ime::ime_anchor(super::ime::Caret { x, y, line });
+    let mut rc = RECT::default();
+    let width = if unsafe { GetClientRect(edit, &mut rc).is_ok() } { (rc.right - rc.left).max(8) } else { 8 };
+    let composition = COMPOSITIONFORM {
+        dwStyle: CFS_POINT,
+        ptCurrentPos: POINT { x: anchor.composition.0, y: anchor.composition.1 },
+        rcArea: RECT { left: 0, top: 0, right: width, bottom: line.max(1) },
+    };
+    let candidate = CANDIDATEFORM {
+        dwIndex: 0,
+        dwStyle: CFS_EXCLUDE,
+        ptCurrentPos: POINT { x: anchor.candidate.0, y: anchor.candidate.1 },
+        rcArea: RECT { left: 0, top: 0, right: width, bottom: line.max(1) },
+    };
+    unsafe {
+        let himc = ImmGetContext(edit);
+        if himc.0.is_null() {
+            return;
+        }
+        let _ = ImmSetCompositionWindow(himc, &composition);
+        let _ = ImmSetCandidateWindow(himc, &candidate);
+        let _ = ImmReleaseContext(edit, himc);
+    }
+}
+
+fn composition_bytes(edit: HWND) -> i32 {
+    unsafe {
+        let himc = ImmGetContext(edit);
+        if himc.0.is_null() {
+            return 0;
+        }
+        let n = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+        let _ = ImmReleaseContext(edit, himc);
+        n
+    }
+}
+
+fn composition_string(edit: HWND) -> String {
+    unsafe {
+        let himc = ImmGetContext(edit);
+        if himc.0.is_null() {
+            return String::new();
+        }
+        let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+        if !super::ime::composition_open(bytes) {
+            let _ = ImmReleaseContext(edit, himc);
+            return String::new();
+        }
+        let mut buf = vec![0u16; (bytes as usize) / 2 + 1];
+        let wrote = ImmGetCompositionStringW(himc, GCS_COMPSTR, Some(buf.as_mut_ptr() as *mut _), bytes as u32);
+        let _ = ImmReleaseContext(edit, himc);
+        if wrote <= 0 {
+            return String::new();
+        }
+        let n = (wrote as usize) / 2;
+        String::from_utf16_lossy(&buf[..n.min(buf.len())])
+    }
+}
+
+fn absorb_composition(edit: HWND) {
+    let before = edit_text(edit);
+    let composed = composition_string(edit);
+    if composed.is_empty() {
+        return;
+    }
+    let sel = edit_sel(edit);
+    unsafe {
+        let himc = ImmGetContext(edit);
+        if !himc.0.is_null() {
+            let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+            let _ = ImmReleaseContext(edit, himc);
+        }
+    }
+    let after = edit_text(edit);
+    if after != before || !rename_capture(edit) {
+        return;
+    }
+    let next = super::ime::text_with_composition(&before, sel, &composed, false);
+    if next != before {
+        set_edit_text(edit, &next);
+    }
+}
+
+fn cancel_composition(edit: HWND) {
+    unsafe {
+        let himc = ImmGetContext(edit);
+        if himc.0.is_null() {
+            return;
+        }
+        if super::ime::composition_open(composition_bytes_held(himc)) {
+            let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        }
+        let _ = ImmReleaseContext(edit, himc);
+    }
+}
+
+unsafe fn composition_bytes_held(himc: HIMC) -> i32 {
+    ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0)
+}
+
+fn set_edit_text(edit: HWND, text: &str) {
+    unsafe { let _ = SetWindowTextW(edit, &HSTRING::from(text)); }
+}
+
+/// Put `text` in the rename edit's composition string and anchor the system
+/// windows on the caret. The edit stays a standard `EDIT`.
+pub(crate) fn set_rename_composition(text: &str) -> serde_json::Value {
+    let Some(edit) = rename_hwnd() else {
+        return serde_json::json!({"set": false, "composition": "", "open": false});
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let bytes = (units.len() * 2) as u32;
+    let set = unsafe {
+        let _ = SetFocus(Some(edit));
+        let himc = ImmGetContext(edit);
+        if himc.0.is_null() {
+            false
+        } else {
+            let ok = ImmSetCompositionStringW(himc, SCS_SETSTR, Some(units.as_ptr() as *const _), bytes, None, 0);
+            let _ = ImmReleaseContext(edit, himc);
+            ok.as_bool()
+        }
+    };
+    place_ime(edit);
+    let (x, y, line) = caret_client(edit);
+    let anchor = super::ime::ime_anchor(super::ime::Caret { x, y, line });
+    let candidate = unsafe {
+        let himc = ImmGetContext(edit);
+        if himc.0.is_null() {
+            None
+        } else {
+            let mut form = CANDIDATEFORM::default();
+            let ok = ImmGetCandidateWindow(himc, 0, &mut form).as_bool();
+            let _ = ImmReleaseContext(edit, himc);
+            ok.then_some(form)
+        }
+    };
+    serde_json::json!({
+        "set": set,
+        "open": super::ime::composition_open(composition_bytes(edit)),
+        "composition": composition_string(edit),
+        "text": edit_text(edit),
+        "anchor": {"x": anchor.composition.0, "y": anchor.composition.1, "line": line},
+        "candidate": candidate.map(|form| serde_json::json!({
+            "x": form.ptCurrentPos.x,
+            "y": form.ptCurrentPos.y,
+            "style": form.dwStyle,
+        })).unwrap_or(serde_json::Value::Null),
+    })
 }
 
 fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
@@ -5198,6 +5483,8 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
             "anchor": anchor_view(st).map(|index| serde_json::json!(index)).unwrap_or(serde_json::Value::Null),
             "anchor_name": anchor_name(st).map(|name| serde_json::json!(name)).unwrap_or(serde_json::Value::Null),
             "menu": crate::context_menu_state(),
+            "native": true,
+            "kind": "native",
             "rename": rename_state(hwnd),
             "cut": super::clip::cut_names(&st.path),
             "clipboard": clip_count,
