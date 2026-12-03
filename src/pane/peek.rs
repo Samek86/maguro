@@ -1029,6 +1029,10 @@ pub(crate) unsafe fn load_peek(plain: bool) {
         }
     }
     let (h, i) = app(|a| (a.peek, a.peek_pane));
+    if super::native::showing(i) {
+        load_native_peek(h, i, plain);
+        return;
+    }
     let Some(fv) = rows_at(i) else { return };
     unload_handler();
     drop_zoom(h);
@@ -1114,25 +1118,72 @@ fn set_after_del(plan: Option<AfterDel>) {
     *AFTER_DEL.lock().unwrap_or_else(|e| e.into_inner()) = plan;
 }
 
+/// Quick Look follows the drawn list's focused row. The Explorer list is left
+/// to its own step keys; this does not run while that list is showing.
+pub(crate) unsafe fn poll_native_peek() {
+    let (h, i) = app(|a| (a.peek, a.peek_pane));
+    if h.0.is_null() || !IsWindow(Some(h)).as_bool() || !super::native::showing(i) || FROM_FIND.load(Ordering::SeqCst) {
+        return;
+    }
+    let focused = super::native::focused_names(i).filter(|(path, _)| !path.is_empty());
+    let current = peek_job().req.as_ref().map(|req| req.path.clone()).unwrap_or_default();
+    match &focused {
+        Some((path, _)) if same_path(&current, path) => return,
+        None if current.is_empty() => return,
+        _ => {}
+    }
+    load_native_peek(h, i, false);
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    a.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+}
+
+unsafe fn load_native_peek(h: HWND, i: usize, plain: bool) {
+    let focused = super::native::focused_names(i).filter(|(path, _)| !path.is_empty());
+    unload_handler();
+    drop_zoom(h);
+    reset_scroll();
+    view(|v| v.media_fallback = None);
+    match focused {
+        Some((path, name)) => {
+            app(|a| a.peek_name = name);
+            let (w, ht) = request_stage(h);
+            want_peek(Some(PeekReq { path: path.clone(), w, h: ht, hwnd: h.0 as isize, plain }));
+            open_media(h, &path, plain, peek_job().gen as u64);
+        }
+        None => show_empty_peek(h),
+    }
+    _ = InvalidateRect(Some(h), None, false);
+}
+
+unsafe fn show_empty_peek(h: HWND) {
+    super::media::close(h);
+    app(|a| a.peek_name.clear());
+    let gen = {
+        let mut j = peek_job();
+        j.want(None);
+        j.done = Some(Peeked { body: Body::Card { icon: None, rows: Vec::new() }, icon: -1, meta: Vec::new(), file: FileFacts::default() });
+        j.gen
+    };
+    fit_on_result(h, gen);
+}
+
+/// Path Quick Look is showing, and whether the worker has published a body.
+pub(crate) fn peek_shown() -> (String, bool) {
+    let job = peek_job();
+    let path = job.req.as_ref().map(|req| req.path.clone()).unwrap_or_default();
+    let ready = job.done.is_some();
+    (path, ready)
+}
+
 unsafe fn visible_item_path(fv: &FolderRows, cur: i32, prev: bool) -> Option<(String, String)> {
     let (hr, next) = fv.visible_neighbour(cur, prev);
     let n = fv.count_all().unwrap_or(0);
     if hr != S_OK || !(0..n).contains(&next) {
         return None;
     }
-    let it = fv.item_at(next).ok()?;
-    let path = it
-        .GetDisplayName(SIGDN_FILESYSPATH)
-        .ok()
-        .or_else(|| it.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok())
-        .map(|p| pwstr(p))?;
-    let name = it.GetDisplayName(SIGDN_NORMALDISPLAY).ok().map(|p| pwstr(p)).unwrap_or_else(|| {
-        Path::new(&path)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.clone())
-    });
-    Some((path, name))
+    fv.label_at(next).ok()
 }
 
 unsafe fn plan_after_peek_delete() -> AfterDel {
@@ -1155,6 +1206,9 @@ unsafe fn plan_after_peek_delete() -> AfterDel {
 }
 
 unsafe fn select_peek_path(i: usize, path: &str) -> bool {
+    if super::native::showing(i) {
+        return super::native::select_parsing_name(i, path);
+    }
     let Some(fv) = rows_at(i) else {
         return false;
     };

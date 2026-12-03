@@ -347,31 +347,80 @@ pub(crate) fn resum_sizes() {
     app(|a| a.status_key.clear());
 }
 
-/// Item count for the drawn list. No disk: free space stays off this line.
-unsafe fn native_status(i: usize, path: &str, main: HWND, n: i32) {
-    let disp = app(|a| a.panes.get(i).and_then(|p| p.as_ref()).map(|p| p.disp.clone()).unwrap_or_default());
-    let title = crate::window_title(&disp);
-    if text_of(main) != title {
-        let _ = SetWindowTextW(main, &HSTRING::from(&title));
-    }
-    let spec = filter_of(i);
-    let mut head = tf(Key::ItemsN, &[("n", &n.to_string())]);
-    if !spec.is_empty() {
-        head = format!("{head}     ·     {} {spec}", tr(crate::Key::Filter));
-    }
-    let changed = app(|a| {
-        if a.status == head && a.status_key == format!("native|{i}|{path}|{n}|{spec}") {
-            return false;
+/// Where the selection's sizes come from. The shell view is the Explorer list.
+/// The drawn list already stored each file's length while it enumerated, so the
+/// status line does not ask the shell and does not open a cloud placeholder.
+enum SizeSource<'a> {
+    View(&'a super::filelist::FolderRows),
+    Listed { rows: &'a [super::native::ListedSize], truncated: bool },
+}
+
+/// Same split as [`super::pick_selection`], from sizes the drawn list already has.
+fn listed_pick(rows: &[super::native::ListedSize], truncated: bool, network: bool) -> super::FolderPick {
+    let mut pick = super::FolderPick { folders: Vec::new(), request: Vec::new(), file_bytes: 0, file_count: 0, extra_partial: truncated };
+    let (mut skipped_net, mut roots) = (false, false);
+    for row in rows {
+        if row.path.is_empty() || !is_fs(&row.path) {
+            pick.extra_partial = true;
+            continue;
         }
-        a.status_key = format!("native|{i}|{path}|{n}|{spec}");
-        a.status = head;
-        a.status_base = (a.status.clone(), None, String::new());
-        true
+        if row.folder {
+            if super::is_volume_root(&row.path) {
+                roots = true;
+                continue;
+            }
+            let place = super::classify_ui(&row.path);
+            if !super::allowed(place, network) {
+                skipped_net = true;
+                continue;
+            }
+            pick.folders.push(row.path.clone());
+            pick.request.push((row.path.clone(), place));
+        } else {
+            let place = super::classify_ui(&row.path);
+            if !matches!(place, super::Place::Local) {
+                pick.extra_partial = true;
+                continue;
+            }
+            pick.file_bytes += row.bytes;
+            pick.file_count += 1;
+        }
+    }
+    if !pick.folders.is_empty() && (skipped_net || roots) {
+        pick.extra_partial = true;
+    }
+    pick
+}
+
+/// Same split as [`selected_size`], from the drawn list.
+fn listed_sel(rows: &[super::native::ListedSize], truncated: bool) -> Sel {
+    let mut sel = collect_sel(Some(rows.len() as u32), |k| {
+        let row = rows.get(k as usize)?;
+        if row.path.is_empty() {
+            return None;
+        }
+        Some(SelFact { path: row.path.clone(), folder: row.folder, bytes: if row.folder { None } else { Some(row.bytes) } })
     });
-    if changed {
-        let rc = app(|a| status_rect(&geo(a)));
-        let _ = InvalidateRect(Some(main), Some(&rc), true);
-        crate::toolbar::sync_enabled();
+    if truncated {
+        sel.partial = true;
+    }
+    sel
+}
+
+/// Preview and Quick Look follow the focused row. Unchanged focus does nothing,
+/// so the status timer can call this on every tick.
+fn follow_native_focus(pane: usize) {
+    let now = super::native::focused_names(pane).map(|(path, name)| format!("{pane}|{path}|{name}")).unwrap_or_else(|| format!("{pane}|"));
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
+    if *last == now {
+        return;
+    }
+    *last = now;
+    drop(last);
+    unsafe {
+        super::note_preview(pane);
+        super::poll_native_peek();
     }
 }
 
@@ -381,7 +430,7 @@ pub(crate) unsafe fn update_status() {
     mark_drive();
     let (i, path, main) = app(|a| (a.s.active, a.s.paths[a.s.active].clone(), a.main));
     if super::native::showing(i) {
-        native_status(i, &path, main, super::native::row_count(i));
+        native_status(i, &path, main);
         return;
     }
     let Some(fv) = super::filelist::rows_at(i) else { return };
@@ -400,11 +449,16 @@ pub(crate) unsafe fn update_status() {
     let marked = crate::marks::count_in_folder(&path);
     let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{busy}|{zoom:?}|{rev}|{show}|{net}|{trust}|{marked}", fv.focused().unwrap_or(-1));
     if app(|a| a.status_key != key) {
-        status_base(i, &path, main, &fv, n, sel, &spec, busy, zoom, trust);
+        status_base(i, &path, main, SizeSource::View(&fv), n, sel, &spec, busy, zoom, trust);
         app(|a| a.status_key = key);
         // Selection or folder changed: gray or restore the command toolbar.
         crate::toolbar::sync_enabled();
     }
+    paint_status(i, main, show);
+}
+
+/// Merge the folder-size worker into the stored sentence and repaint when it changed.
+unsafe fn paint_status(i: usize, main: HWND, show: bool) {
     // Selected folders only. Walking visible rows (GetVisibleItem) touched the list every tick
     // and fought the scroll. A content change drops the cache; this asks for the selection again
     // and the text below is the only thing that updates.
@@ -448,8 +502,30 @@ pub(crate) unsafe fn update_status() {
     _ = InvalidateRect(Some(main), Some(&rc), true);
 }
 
+/// The drawn list's status line. Same sentence as the Explorer list: item count,
+/// selection count, file sizes, and a folder total from `fsize`.
+unsafe fn native_status(i: usize, path: &str, main: HWND) {
+    let snap = super::native::status_snap(i);
+    let n = super::native::row_count(i);
+    let sel = snap.selected;
+    let spec = filter_of(i);
+    let busy = COPYING.load(Ordering::Relaxed) > 0;
+    let zoom = app(|a| a.zoom);
+    let (show, net) = app(|a| (a.s.folder_sizes, a.s.folder_sizes_network));
+    super::set_opts(show, net);
+    let marked = crate::marks::count_in_folder(path);
+    let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{busy}|{zoom:?}|{}|{show}|{net}|1|{marked}|{}", snap.focus, snap.stamp, snap.total);
+    if app(|a| a.status_key != key) {
+        status_base(i, path, main, SizeSource::Listed { rows: &snap.rows, truncated: snap.truncated }, n, sel, &spec, busy, zoom, true);
+        app(|a| a.status_key = key);
+        crate::toolbar::sync_enabled();
+    }
+    paint_status(i, main, show);
+    follow_native_focus(i);
+}
+
 // The status text around the selection size, the window title, and a new folder size job.
-pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &super::filelist::FolderRows, n: i32, sel: i32, spec: &str, busy: bool, zoom: Option<usize>, trust: bool) {
+unsafe fn status_base(i: usize, path: &str, main: HWND, source: SizeSource<'_>, n: i32, sel: i32, spec: &str, busy: bool, zoom: Option<usize>, trust: bool) {
     let title = window_title(&app(|a| a.panes[i].as_ref().map(|p| p.disp.clone()).unwrap_or_default()));
     if text_of(main) != title {
         _ = SetWindowTextW(main, &HSTRING::from(title));
@@ -465,7 +541,10 @@ pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &super::f
         // reports "size unknown" for files that are already gone.
         if trust && !busy {
             if show {
-                let pick = super::pick_selection(fv, net);
+                let pick = match source {
+                    SizeSource::View(fv) => super::pick_selection(fv, net),
+                    SizeSource::Listed { rows, truncated } => listed_pick(rows, truncated, net),
+                };
                 if pick.folders.is_empty() {
                     size = Some((pick.file_bytes, false, pick.extra_partial));
                 } else {
@@ -474,7 +553,10 @@ pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &super::f
                     super::request_paths(i, &pick.request, super::RANK_SELECTED);
                 }
             } else {
-                let s = selected_size(fv);
+                let s = match source {
+                    SizeSource::View(fv) => selected_size(fv),
+                    SizeSource::Listed { rows, truncated } => listed_sel(rows, truncated),
+                };
                 size = Some((s.file_bytes, !s.dirs.is_empty(), s.partial));
                 dirs = s.dirs;
             }
@@ -539,6 +621,50 @@ mod tests {
         assert_eq!(resolve_hold(150, Some((0, 150, 4)), 9), (0, false, false));
         // The count changed. The new selection wins.
         assert_eq!(resolve_hold(2, Some((0, 150, 4)), 5), (2, true, true));
+    }
+
+    fn row(path: &str, folder: bool, bytes: u64) -> super::super::native::ListedSize {
+        super::super::native::ListedSize { path: path.to_string(), folder, bytes }
+    }
+
+    #[test]
+    fn listed_files_sum_and_a_folder_is_left_for_the_walk() {
+        let files = [row(r"C:\work\a.txt", false, 10), row(r"C:\work\b.txt", false, 5)];
+        let pick = super::listed_pick(&files, false, false);
+        assert_eq!(pick.file_bytes, 15);
+        assert_eq!(pick.file_count, 2);
+        assert!(pick.folders.is_empty());
+        assert!(!pick.extra_partial);
+        let folder = [row(r"C:\work\sub", true, 0)];
+        let pick = super::listed_pick(&folder, false, false);
+        assert_eq!(pick.folders, vec![r"C:\work\sub".to_string()]);
+        assert_eq!(pick.file_bytes, 0);
+        assert!(pick.request.iter().any(|(path, _)| path == r"C:\work\sub"));
+    }
+
+    #[test]
+    fn listed_selection_marks_a_truncated_set_partial_and_skips_a_drive_root() {
+        let rows = [row(r"C:\", true, 0), row(r"C:\work\a.txt", false, 4)];
+        let pick = super::listed_pick(&rows, true, false);
+        assert!(pick.folders.is_empty());
+        assert_eq!(pick.file_bytes, 4);
+        assert!(pick.extra_partial);
+        let plain = super::listed_sel(&rows[..1], false);
+        assert!(plain.dirs.is_empty());
+        assert!(plain.partial);
+        let one = super::listed_sel(&[row(r"C:\work\a.txt", false, 4)], false);
+        assert_eq!(one.file_bytes, 4);
+        assert!(!one.partial);
+    }
+
+    #[test]
+    fn a_network_folder_is_not_walked_unless_that_option_is_on() {
+        let rows = [row(r"\\server\share\docs", true, 0)];
+        let off = super::listed_pick(&rows, false, false);
+        assert!(off.folders.is_empty());
+        assert!(off.request.is_empty());
+        let on = super::listed_pick(&rows, false, true);
+        assert_eq!(on.folders, vec![r"\\server\share\docs".to_string()]);
     }
 }
 

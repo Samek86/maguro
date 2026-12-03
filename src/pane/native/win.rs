@@ -387,6 +387,87 @@ pub(crate) fn selected_child(pane: usize, index: i32) -> Option<(String, bool)> 
     with_state(hwnd, |st| child_path(st, index as usize))?
 }
 
+/// One selected row's path, directory bit, and the size the listing already has.
+/// `bytes` is the logical size for a file and 0 for a directory. Nothing here
+/// opens the file, so a cloud placeholder is not downloaded.
+pub(crate) struct ListedSize {
+    pub path: String,
+    pub folder: bool,
+    pub bytes: u64,
+}
+
+/// Selection the status line reads. `rows` is at most 10,000, in display order.
+pub(crate) struct StatusSnap {
+    pub total: i32,
+    pub selected: i32,
+    pub focus: i32,
+    pub stamp: u64,
+    pub rows: Vec<ListedSize>,
+    pub truncated: bool,
+}
+
+const STATUS_CAP: usize = 10_000;
+
+pub(crate) fn status_snap(pane: usize) -> StatusSnap {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| {
+        let total = st.rows.len() as i32;
+        let selected = st.sel.count_order(&st.rows) as i32;
+        let focus = if st.rows.is_empty() { -1 } else { st.focus.min(st.rows.len() - 1) as i32 };
+        let stamp = st.sel.stamp();
+        let mut rows = Vec::new();
+        let mut truncated = selected > STATUS_CAP as i32;
+        if selected > 0 {
+            for (view, id) in st.rows.iter().copied().enumerate() {
+                if !st.sel.contains(id) {
+                    continue;
+                }
+                if rows.len() >= STATUS_CAP {
+                    truncated = true;
+                    break;
+                }
+                match listed_size(st, view) {
+                    Some(row) => rows.push(row),
+                    None => truncated = true,
+                }
+            }
+        }
+        StatusSnap { total, selected, focus, stamp, rows, truncated }
+    })
+    .unwrap_or(StatusSnap { total: 0, selected: 0, focus: -1, stamp: 0, rows: Vec::new(), truncated: false })
+}
+
+/// `(path, display name)` of the focused row. `None` when the list is empty.
+pub(crate) fn focused_names(pane: usize) -> Option<(String, String)> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| {
+        if st.rows.is_empty() {
+            return None;
+        }
+        label_of(st, st.focus.min(st.rows.len() - 1))
+    })?
+}
+
+pub(crate) fn label_at(pane: usize, index: i32) -> Option<(String, String)> {
+    if index < 0 {
+        return None;
+    }
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| label_of(st, index as usize))?
+}
+
+/// Select and focus the row whose name is the last part of `path`.
+pub(crate) fn select_parsing_name(pane: usize, path: &str) -> bool {
+    let name = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("");
+    if name.is_empty() {
+        return false;
+    }
+    let hwnd = native_hwnd(pane);
+    let Some(index) = with_state(hwnd, |st| find_name(st, name)) else { return false };
+    let Some(index) = index else { return false };
+    select_view_flags(pane, index as i32, select::F_SELECT | select::F_OTHERS | select::F_VISIBLE | select::F_FOCUS)
+}
+
 pub(crate) fn selected_neighbour(pane: usize, cur: i32, prev: bool) -> Option<i32> {
     let hwnd = native_hwnd(pane);
     with_state(hwnd, |st| {
@@ -428,6 +509,7 @@ pub(crate) fn select_view_flags(pane: usize, index: i32, flags: u32) -> bool {
     });
     let Some(Some(rows)) = rows else { return false };
     invalidate_rows(hwnd, &rows, "select");
+    refresh_chrome(hwnd);
     true
 }
 
@@ -1268,6 +1350,7 @@ fn nudge(hwnd: HWND, step: super::keys::Step, mods: super::keys::Mods, times: u3
     if let Some(path) = with_state(hwnd, |st| st.path.clone()) {
         crate::shell::warmup::note_list_folder(&path);
     }
+    refresh_chrome(hwnd);
 }
 
 fn select_focus(st: &mut State, id: u32, mods: super::keys::Mods) {
@@ -1398,6 +1481,7 @@ fn type_text(hwnd: HWND, typed: &str) {
     finish_scroll(hwnd, old.0, old.1, old.2);
     invalidate_rows(hwnd, &dirty, "focus");
     let _ = unsafe { UpdateWindow(hwnd) };
+    refresh_chrome(hwnd);
 }
 
 fn hscroll_key(hwnd: HWND, delta: i32) {
@@ -2669,6 +2753,7 @@ fn on_up(hwnd: HWND) {
     if let Some(rect) = rect {
         invalidate_band(hwnd, rect);
     }
+    refresh_chrome(hwnd);
 }
 
 fn on_capture_lost(hwnd: HWND) {
@@ -2755,6 +2840,7 @@ fn toggle_focus(hwnd: HWND) {
     })
     .unwrap_or_default();
     invalidate_rows(hwnd, &rows, "select");
+    refresh_chrome(hwnd);
 }
 
 fn select_all(hwnd: HWND) {
@@ -2771,16 +2857,43 @@ fn select_all(hwnd: HWND) {
     })
     .unwrap_or_default();
     invalidate_rows(hwnd, &rows, "select");
+    refresh_chrome(hwnd);
 }
 
 fn child_path(st: &State, view: usize) -> Option<(String, bool)> {
+    let row = listed_size(st, view)?;
+    Some((row.path, row.folder))
+}
+
+fn listed_size(st: &State, view: usize) -> Option<ListedSize> {
     let model = st.model.as_ref()?;
     let index = *st.rows.get(view)? as usize;
     let listing = model.listing();
+    let item = listing.items().get(index)?;
     let name = listing.name(index)?;
-    let dir = listing.items().get(index).is_some_and(|item| item.is_dir != 0);
+    if name.is_empty() {
+        return None;
+    }
     let path = if st.path.ends_with(['\\', '/']) { format!("{}{name}", st.path) } else { format!("{}\\{name}", st.path) };
-    Some((path, dir))
+    Some(ListedSize { path, folder: item.is_dir != 0, bytes: item.size })
+}
+
+fn label_of(st: &State, view: usize) -> Option<(String, String)> {
+    let model = st.model.as_ref()?;
+    let index = *st.rows.get(view)? as usize;
+    let name = model.listing().name(index)?;
+    let row = listed_size(st, view)?;
+    (!name.is_empty()).then_some((row.path, name))
+}
+
+/// The status line, preview, and Quick Look read this list. Call after the
+/// selection or focus has already been written, never from inside `with_state`.
+fn refresh_chrome(hwnd: HWND) {
+    let Some(pane) = with_state(hwnd, |st| st.pane) else { return };
+    if !showing(pane) {
+        return;
+    }
+    unsafe { crate::update_status() };
 }
 
 fn on_move(hwnd: HWND, (x, y): (i32, i32), left: bool, right: bool) {
@@ -2981,6 +3094,7 @@ fn on_right_down(hwnd: HWND, (x, y): (i32, i32), wp: u32) {
     if !rows.is_empty() {
         invalidate_rows(hwnd, &rows, "select");
         let _ = unsafe { UpdateWindow(hwnd) };
+        refresh_chrome(hwnd);
     }
 }
 
@@ -3657,6 +3771,7 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
         schedule_icons(hwnd);
     } else if !rows.is_empty() {
         invalidate_rows(hwnd, &rows, "focus");
+        refresh_chrome(hwnd);
     }
 }
 
@@ -5649,6 +5764,7 @@ pub(crate) fn channel_focus(hwnd: HWND, how: ChannelPick) -> std::result::Result
     let (old, _index, old_top, _top, old_y) = moved.ok_or_else(|| "native list is not showing".to_string())??;
     finish_scroll(hwnd, old_top, old, old_y);
     flush_list(hwnd);
+    refresh_chrome(hwnd);
     channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
 }
 
