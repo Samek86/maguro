@@ -247,6 +247,54 @@ pub(crate) unsafe fn close() {
     }
 }
 
+/// The batch-rename window, or null when it is closed. The test channel prints it.
+pub(crate) fn window() -> HWND {
+    hwnd()
+}
+
+/// Names the open window is listing. Empty when the window is closed.
+pub(crate) fn harness_items() -> Vec<(String, String, bool)> {
+    ST.with(|s| s.borrow().items.iter().map(|it| (it.dir.clone(), it.name.clone(), it.is_dir)).collect())
+}
+
+/// Test channel only. Sets the first rule to a case-insensitive replace of the
+/// file stem and runs the same [`apply`] the Rename button runs.
+pub(crate) unsafe fn harness_replace(find: &str, replace: &str) -> bool {
+    if !crate::pane::native::armed() {
+        return false;
+    }
+    let h = hwnd();
+    if h.0.is_null() || !IsWindow(Some(h)).as_bool() {
+        return false;
+    }
+    ST.with(|s| {
+        let mut st = s.borrow_mut();
+        let rule = Rule::Replace { find: find.to_string(), replace: replace.to_string(), case_sensitive: false, include_ext: false };
+        if st.rules.is_empty() {
+            st.rules.push(rule);
+            st.enabled.push(true);
+        } else {
+            st.rules[0] = rule;
+            if st.enabled.is_empty() {
+                st.enabled.push(true);
+            } else {
+                st.enabled[0] = true;
+            }
+        }
+    });
+    rebuild_rule_controls();
+    recompute();
+    let ready = ST.with(|s| {
+        let st = s.borrow();
+        engine::error_count(&st.rows) == 0 && engine::change_count(&st.rows) > 0 && !st.busy
+    });
+    if !ready {
+        return false;
+    }
+    apply();
+    true
+}
+
 pub(crate) unsafe fn captures(h: HWND) -> bool {
     let w = hwnd();
     !w.0.is_null() && IsWindow(Some(w)).as_bool() && (h == w || IsChild(w, h).as_bool())

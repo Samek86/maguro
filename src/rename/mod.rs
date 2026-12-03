@@ -6,4 +6,4 @@ mod exec;
 mod presets;
 mod win;
 
-pub(crate) use win::{captures, menu_label, on_key, open_active, open_pane, open_paths, refresh};
+pub(crate) use win::{captures, close, harness_items, harness_replace, menu_label, on_key, open_active, open_pane, open_paths, refresh, window};

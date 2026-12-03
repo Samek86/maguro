@@ -100,6 +100,11 @@ pub(crate) fn alive() -> bool {
     !h.0.is_null() && unsafe { IsWindow(Some(h)).as_bool() }
 }
 
+/// The basket window, or null when it is closed. The test channel prints it.
+pub(crate) fn window() -> HWND {
+    with_st(|s| s.hwnd)
+}
+
 pub(crate) fn captures(h: HWND) -> bool {
     if h.0.is_null() {
         return false;
