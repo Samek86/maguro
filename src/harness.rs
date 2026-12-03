@@ -27,6 +27,7 @@
 //! {"v":1,"cmd":"dragstart","image":"C:\\temp\\drag.png"}
 //! {"v":1,"cmd":"drophover","name":"inbox","paths":["C:\\\\work\\\\a.txt"],"shot":"C:\\\\temp\\\\hover.png"}
 //! {"v":1,"cmd":"dropon","name":"inbox","paths":["C:\\\\work\\\\a.txt"],"copy":true}
+//! {"v":1,"cmd":"selop","op":"pattern","desel":false}
 //! ```
 
 use std::cell::Cell;
@@ -348,7 +349,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -554,11 +555,16 @@ fn hwnd_from_info(info: &str, target: &str) -> std::result::Result<HWND, String>
     let field = match target {
         "main" => "main_hwnd",
         "list" => "list_hwnd",
-        _ => return Err("target must be list or main".to_string()),
+        "pattern" => "pattern_edit",
+        _ => return Err("target must be list, main, or pattern".to_string()),
     };
     let bits = body.get(field).and_then(|item| item.as_i64()).unwrap_or(0);
     if bits == 0 {
-        return Err(if target == "list" { "native list is not showing".to_string() } else { "main window is not open".to_string() });
+        return Err(match target {
+            "list" => "native list is not showing".to_string(),
+            "pattern" => "pattern box is not open".to_string(),
+            _ => "main window is not open".to_string(),
+        });
     }
     Ok(HWND(bits as *mut c_void))
 }
@@ -659,6 +665,7 @@ fn dispatch_ui(line: &str) -> String {
         "mark" => mark_reply(&value),
         "native" => native_reply(&value),
         "stars" => stars_reply(),
+        "selop" => selop_reply(&value),
         "new-folder" => new_item_reply(true),
         "new-file" => new_item_reply(false),
         "ime" => ime_reply(&value),
@@ -1144,6 +1151,7 @@ fn info_reply() -> String {
         Some(view) => (json!(view.row_h), json!(columns_of(view))),
         None => (Value::Null, Value::Null),
     };
+    let (pattern_hwnd, pattern_edit) = crate::app(|app| app.matcher.as_ref().map(|box_| (box_.hwnd, box_.edit)).unwrap_or_default());
     finish(json!({
         "kind": kind_name(native),
         "switch": switch,
@@ -1151,6 +1159,7 @@ fn info_reply() -> String {
         "dpi": view.as_ref().map(|view| view.dpi).unwrap_or(dpi),
         "row_height": row_h,
         "header_height": view.as_ref().map(|view| json!(view.header_h)).unwrap_or(Value::Null),
+        "fallback": crate::pane::native::fallback_count(),
         "columns": columns,
         "view": view.as_ref().map(|view| json!(view.mode)).unwrap_or(Value::Null),
         "cell_w": view.as_ref().map(|view| json!(view.cell_w)).unwrap_or(Value::Null),
@@ -1159,6 +1168,8 @@ fn info_reply() -> String {
         "grid_columns": view.as_ref().map(|view| json!(view.grid_columns)).unwrap_or(Value::Null),
         "main_hwnd": hwnd_bits(main),
         "list_hwnd": hwnd_bits(list),
+        "pattern_hwnd": hwnd_bits(pattern_hwnd),
+        "pattern_edit": hwnd_bits(pattern_edit),
         "overlay_visible": crate::pane::marks_overlay::overlay_visible(pane),
         "uia_queries": crate::pane::marks_overlay::uia_queries(),
         "stars_drawn": crate::pane::native::stars_drawn(),
@@ -1757,6 +1768,16 @@ fn shot_reply(value: &Value) -> String {
     };
     let target = value.get("target").and_then(|item| item.as_str()).unwrap_or("main");
     let screen = value.get("screen").and_then(|item| item.as_bool()).unwrap_or(false);
+    let path = PathBuf::from(path);
+    if path_blocked(&path) {
+        return fail("that path is not a place the channel may write");
+    }
+    if target == "scene" {
+        return match unsafe { capture_scene(&path) } {
+            Ok((width, height, method)) => finish(json!({"path": path.display().to_string(), "width": width, "height": height, "method": method})),
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match target {
         "main" => main_hwnd(),
         "list" => match list_target() {
@@ -1770,19 +1791,279 @@ fn shot_reply(value: &Value) -> String {
             }
             hwnd
         }
-        _ => return fail("target must be main, list, or peek"),
+        "pattern" => {
+            let hwnd = crate::app(|app| app.matcher.as_ref().map(|box_| box_.hwnd).unwrap_or_default());
+            if !hwnd_owned(hwnd) {
+                return fail("pattern box is not open");
+            }
+            hwnd
+        }
+        "basket" => {
+            let hwnd = crate::basket::window();
+            if !hwnd_owned(hwnd) {
+                return fail("basket is not open");
+            }
+            hwnd
+        }
+        "rename" => {
+            let hwnd = crate::rename::window();
+            if !hwnd_owned(hwnd) {
+                return fail("batch rename is not open");
+            }
+            hwnd
+        }
+        _ => return fail("target must be main, list, peek, pattern, basket, rename, or scene"),
     };
     if !hwnd_owned(hwnd) {
         return fail("the target window is not part of this process");
-    }
-    let path = PathBuf::from(path);
-    if path_blocked(&path) {
-        return fail("that path is not a place the channel may write");
     }
     match capture_png(hwnd, &path, screen) {
         Ok((width, height, method)) => finish(json!({"path": path.display().to_string(), "width": width, "height": height, "method": method})),
         Err(message) => fail(&message),
     }
+}
+
+/// Pattern select, basket add, and batch rename. These call the same functions
+/// the shortcut table calls. Keys are still posted with `key`.
+fn selop_reply(value: &Value) -> String {
+    let op = value.get("op").and_then(|item| item.as_str()).unwrap_or("query");
+    let pane = crate::active_pane();
+    let failed = unsafe {
+        match op {
+            "query" => None,
+            "pattern" => {
+                crate::open_match(pane, value.get("desel").and_then(|item| item.as_bool()).unwrap_or(false));
+                None
+            }
+            "text" => set_pattern_text(value.get("text").and_then(|item| item.as_str()).unwrap_or("")),
+            "commit" => {
+                if let Some(message) = set_pattern_text(value.get("text").and_then(|item| item.as_str()).unwrap_or("")) {
+                    Some(message)
+                } else {
+                    crate::run_match(value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false));
+                    None
+                }
+            }
+            "close-pattern" => {
+                crate::close_match(true);
+                None
+            }
+            "invert" => {
+                crate::invert_selection(pane);
+                None
+            }
+            "basket-add" => {
+                crate::basket::add_active_selection();
+                None
+            }
+            "basket-close" => {
+                crate::basket::close();
+                None
+            }
+            "rename-open" => {
+                crate::rename::open_pane(pane);
+                None
+            }
+            "rename-close" => {
+                crate::rename::close();
+                None
+            }
+            "rename-replace" => {
+                let find = value.get("find").and_then(|item| item.as_str()).unwrap_or("");
+                let replace = value.get("replace").and_then(|item| item.as_str()).unwrap_or("");
+                if crate::rename::harness_replace(find, replace) { None } else { Some("rename did not apply") }
+            }
+            _ => Some("unknown selop"),
+        }
+    };
+    if let Some(message) = failed {
+        return fail(message);
+    }
+    unsafe { crate::update_status() };
+    finish(selop_body())
+}
+
+unsafe fn set_pattern_text(text: &str) -> Option<&'static str> {
+    let edit = crate::app(|app| app.matcher.as_ref().map(|box_| box_.edit).unwrap_or_default());
+    if !hwnd_owned(edit) {
+        return Some("pattern box is not open");
+    }
+    if SetWindowTextW(edit, &HSTRING::from(text)).is_err() {
+        return Some("the pattern text could not be set");
+    }
+    None
+}
+
+fn selop_body() -> Value {
+    let pane = crate::active_pane();
+    let native = showing(pane);
+    let list = if native { list_hwnd(pane) } else { HWND::default() };
+    if native {
+        flush_list(list);
+    }
+    let view = native.then(|| channel_view(list)).flatten();
+    let (note, status, pattern, basket_paths) = crate::app(|app| {
+        let note = app.note.as_ref().map(|(text, _)| text.clone()).unwrap_or_default();
+        let pattern = app.matcher.as_ref().map(|box_| (box_.hwnd, box_.edit, box_.desel, text_of_edit(box_.edit))).unwrap_or_default();
+        (note, app.status.clone(), pattern, app.s.file_basket.clone())
+    });
+    let names = if native {
+        selected_paths(pane, 80)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(path, _)| path.rsplit(['\\', '/']).next().unwrap_or("").to_string())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let list_rect = window_rect(list);
+    let pattern_rect = window_rect(pattern.0);
+    let rename_items: Vec<Value> = crate::rename::harness_items().into_iter().map(|(dir, name, folder)| json!({"dir": dir, "name": name, "folder": folder})).collect();
+    json!({
+        "kind": kind_name(native),
+        "row_height": view.as_ref().map(|view| json!(view.row_h)).unwrap_or(Value::Null),
+        "header_height": view.as_ref().map(|view| json!(view.header_h)).unwrap_or(Value::Null),
+        "fallback": crate::pane::native::fallback_count(),
+        "focus_name": view.as_ref().map(|view| json!(view.focus_name)).unwrap_or(Value::Null),
+        "focus": view.as_ref().map(|view| json!(view.focus)).unwrap_or(Value::Null),
+        "top": view.as_ref().map(|view| json!(view.top)).unwrap_or(Value::Null),
+        "visible_start": view.as_ref().map(|view| json!(view.visible_start)).unwrap_or(Value::Null),
+        "visible_end": view.as_ref().map(|view| json!(view.visible_end)).unwrap_or(Value::Null),
+        "total": view.as_ref().map(|view| json!(view.total)).unwrap_or(Value::Null),
+        "selected_names": names,
+        "note": note,
+        "status": status,
+        "pattern": {
+            "open": hwnd_owned(pattern.0),
+            "desel": pattern.2,
+            "text": pattern.3,
+            "on_list": rects_overlap(list_rect, pattern_rect),
+            "list": rect_json(list_rect),
+            "box": rect_json(pattern_rect),
+        },
+        "basket": {
+            "open": hwnd_owned(crate::basket::window()),
+            "paths": basket_paths,
+        },
+        "rename": {
+            "open": hwnd_owned(crate::rename::window()),
+            "items": rename_items,
+        },
+    })
+}
+
+fn text_of_edit(edit: HWND) -> String {
+    if edit.0.is_null() {
+        return String::new();
+    }
+    unsafe { crate::text_of(edit) }
+}
+
+fn window_rect(hwnd: HWND) -> Option<RECT> {
+    if !hwnd_owned(hwnd) {
+        return None;
+    }
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc).ok()? };
+    Some(rc)
+}
+
+fn rects_overlap(a: Option<RECT>, b: Option<RECT>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return false };
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+fn rect_json(rc: Option<RECT>) -> Value {
+    let Some(rc) = rc else { return Value::Null };
+    json!({"x": rc.left, "y": rc.top, "w": rc.right - rc.left, "h": rc.bottom - rc.top})
+}
+
+/// PrintWindow of the main window, with the pattern box stamped on if it is open.
+/// Owned popups are not part of the owner's PrintWindow.
+unsafe fn capture_scene(path: &Path) -> std::result::Result<(i32, i32, &'static str), String> {
+    let main = main_hwnd();
+    if !hwnd_owned(main) {
+        return Err("main window is not open".to_string());
+    }
+    let mut base = print_only(main).map_err(|err| err.message().to_string())?;
+    let mut method = "printwindow";
+    let pattern = crate::app(|app| app.matcher.as_ref().map(|box_| box_.hwnd).unwrap_or_default());
+    if hwnd_owned(pattern) {
+        let pop = print_only(pattern).map_err(|err| err.message().to_string())?;
+        let mut main_rc = RECT::default();
+        let mut pop_rc = RECT::default();
+        GetWindowRect(main, &mut main_rc).map_err(|err| err.message().to_string())?;
+        GetWindowRect(pattern, &mut pop_rc).map_err(|err| err.message().to_string())?;
+        stamp(&mut base, &pop, pop_rc.left - main_rc.left, pop_rc.top - main_rc.top);
+        method = "printwindow+pattern";
+    }
+    write_png(path, &base)?;
+    Ok((base.width, base.height, method))
+}
+
+unsafe fn print_only(hwnd: HWND) -> Result<Shot> {
+    let _ = UpdateWindow(hwnd);
+    let mut rc = RECT::default();
+    GetWindowRect(hwnd, &mut rc)?;
+    let width = rc.right - rc.left;
+    let height = rc.bottom - rc.top;
+    if width <= 0 || height <= 0 || width > 8192 || height > 8192 {
+        return Err(Error::from(E_INVALIDARG));
+    }
+    let screen = GetDC(None);
+    let mem = CreateCompatibleDC(Some(screen));
+    let Some((bitmap, bits)) = dib(screen, width, height) else {
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        return Err(Error::from(E_OUTOFMEMORY));
+    };
+    let old = SelectObject(mem, bitmap.into());
+    let printed = PrintWindow(hwnd.0, mem.0, PW_RENDERFULLCONTENT) != 0;
+    if !printed {
+        let _ = SelectObject(mem, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        return Err(Error::from(E_FAIL));
+    }
+    let stride = width as usize * 4;
+    let mut pixels = vec![0u8; stride * height as usize];
+    std::ptr::copy_nonoverlapping(bits, pixels.as_mut_ptr(), pixels.len());
+    let _ = SelectObject(mem, old);
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(mem);
+    ReleaseDC(None, screen);
+    Ok(Shot { width, height, pixels, method: "printwindow" })
+}
+
+fn stamp(base: &mut Shot, over: &Shot, dx: i32, dy: i32) {
+    for y in 0..over.height {
+        let by = y + dy;
+        if by < 0 || by >= base.height {
+            continue;
+        }
+        for x in 0..over.width {
+            let bx = x + dx;
+            if bx < 0 || bx >= base.width {
+                continue;
+            }
+            let si = ((y as usize * over.width as usize) + x as usize) * 4;
+            let di = ((by as usize * base.width as usize) + bx as usize) * 4;
+            base.pixels[di..di + 3].copy_from_slice(&over.pixels[si..si + 3]);
+            base.pixels[di + 3] = 255;
+        }
+    }
+}
+
+fn write_png(path: &Path, shot: &Shot) -> std::result::Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+    }
+    let png = unsafe { png_bytes(shot.width as u32, shot.height as u32, &shot.pixels) }.map_err(|err| err.message().to_string())?;
+    let mut file = std::fs::File::create(path).map_err(|err| err.to_string())?;
+    file.write_all(&png).map_err(|err| err.to_string())
 }
 
 fn native_view() -> Option<ChannelView> {

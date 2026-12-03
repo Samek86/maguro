@@ -697,6 +697,14 @@ mod tests {
         assert!(eat_keydown(0x79, false, false, true, false, false), "shift+f10");
         assert!(!eat_keydown(0x79, false, false, false, false, false), "plain f10");
         assert!(!eat_keydown(0x79, true, false, true, false, false), "ctrl+shift+f10");
+        // Pattern select, the basket, and batch rename stay with the shortcut table.
+        assert!(!eat_keydown(0x6B, false, false, false, false, false), "num plus");
+        assert!(!eat_keydown(0x6D, false, false, false, false, false), "num minus");
+        assert!(!eat_keydown(0x6A, false, false, false, false, false), "num star");
+        assert!(!eat_keydown(0x41, true, false, true, false, false), "ctrl+shift+a");
+        assert!(!eat_keydown(0x42, true, false, true, false, false), "ctrl+shift+b");
+        assert!(!eat_keydown(0x42, true, true, false, false, false), "ctrl+alt+b");
+        assert!(!eat_keydown(0x52, true, false, true, false, false), "ctrl+shift+r");
     }
 
     #[test]

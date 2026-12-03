@@ -1798,7 +1798,18 @@ pub(crate) fn take_pending_top(pane: usize) -> Option<String> {
     }
 }
 
+fn fallback_hits() -> &'static std::sync::atomic::AtomicU64 {
+    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &HITS
+}
+
+/// How many times [`fallback`] has run in this process. The test channel reads it.
+pub(crate) fn fallback_count() -> u64 {
+    fallback_hits().load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) unsafe fn fallback(pane: usize) {
+    fallback_hits().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = top_name(pane);
     if let Some(name) = name {
         *PENDING_TOP.lock().unwrap_or_else(|err| err.into_inner()) = Some((pane, name));
