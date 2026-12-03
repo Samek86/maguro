@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, Delete
 use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHSTOCKICONINFO, SHGSI_ICON, SHGSI_SMALLICON, SIID_DOCNOASSOC, SIID_FOLDER};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
 
-use super::layout::{col_left, content_width, ListColors, PxRect, RowLook, COLUMNS};
+use super::layout::{col_left, content_width, detail_row_fill, explorer_font_px, ListColors, PxRect, RowLook, COLUMNS};
 use crate::{LIST_FONT_BODY, LIST_FONT_META};
 use super::model::{Column, Direction, SortSpec};
 use crate::ui_face;
@@ -110,6 +110,8 @@ pub(crate) struct Frame {
 pub(crate) struct Renderer {
     target: ID2D1HwndRenderTarget,
     body: IDWriteTextFormat,
+    /// Details file name, 9 pt. Icon labels stay on `body`.
+    name: IDWriteTextFormat,
     meta: IDWriteTextFormat,
     head: IDWriteTextFormat,
     size_meta: IDWriteTextFormat,
@@ -188,6 +190,8 @@ enum TextRole {
     Tile = 6,
     Label = 7,
     Center = 8,
+    /// Details file name. 9 pt, not the 13 DIP icon body.
+    Name = 9,
 }
 
 /// Natural width for auto-fit. Wrapping is off, so this only has to be wider than a name.
@@ -198,6 +202,7 @@ struct TextFormats {
     face: &'static str,
     version: u64,
     body: IDWriteTextFormat,
+    name: IDWriteTextFormat,
     meta: IDWriteTextFormat,
     head: IDWriteTextFormat,
     size_meta: IDWriteTextFormat,
@@ -214,6 +219,7 @@ impl Clone for TextFormats {
             face: self.face,
             version: self.version,
             body: self.body.clone(),
+            name: self.name.clone(),
             meta: self.meta.clone(),
             head: self.head.clone(),
             size_meta: self.size_meta.clone(),
@@ -242,12 +248,16 @@ fn text_formats(dpi: i32) -> windows::core::Result<TextFormats> {
 fn build_formats(dpi: i32, face: &'static str, version: u64) -> windows::core::Result<TextFormats> {
     let scale = dpi.max(96) as f32 / 96.0;
     let body_px = LIST_FONT_BODY as f32 * scale;
+    // Details file names match the Explorer icon-title size (9 pt). `body` stays
+    // the 13 DIP face so icon labels and the ASCII advance cache keep one size.
+    let name_px = explorer_font_px(dpi) as f32;
     let meta_px = LIST_FONT_META as f32 * scale;
     Ok(TextFormats {
         dpi,
         face,
         version,
         body: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, body_px)?,
+        name: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, name_px)?,
         meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, meta_px)?,
         head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, false, body_px)?,
         size_meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, true, meta_px)?,
@@ -387,6 +397,7 @@ impl Renderer {
         let mut renderer = Self {
             target,
             body: formats.body,
+            name: formats.name,
             meta: formats.meta,
             head: formats.head,
             size_meta: formats.size_meta,
@@ -526,6 +537,7 @@ impl Renderer {
             self.cache.set_font_version(formats.version);
             self.font_version = formats.version;
             self.body = formats.body;
+            self.name = formats.name;
             self.meta = formats.meta;
             self.head = formats.head;
             self.size_meta = formats.size_meta;
@@ -644,22 +656,18 @@ impl Renderer {
         }
     }
 
-    fn row_back(&self, frame: &Frame, look: RowLook, focused: bool, focus_live: bool, top: i32, bottom: i32) {
-        let right = frame.client_w.max(1) as f32;
-        let rr = D2D1_ROUNDED_RECT {
-            rect: d2rect(0.0, top as f32 + 1.0, right, bottom as f32 - 1.0),
-            radiusX: frame.radius as f32,
-            radiusY: frame.radius as f32,
-        };
-        if rr.rect.bottom <= rr.rect.top || rr.rect.right <= rr.rect.left {
+    /// Details selection, hover, and the idle selection. Explorer's items view
+    /// paints a sharp full-pitch rectangle and no separate focus outline, so
+    /// this fill does too. Icon cells keep their rounded fill.
+    fn row_back(&self, frame: &Frame, look: RowLook, _focused: bool, _focus_live: bool, top: i32, _bottom: i32) {
+        let row = detail_row_fill(frame.client_w, top, frame.row_h);
+        debug_assert_eq!(row.radius, 0);
+        let rect = d2rect(row.left as f32, row.top as f32, row.right as f32, row.bottom as f32);
+        if rect.bottom <= rect.top || rect.right <= rect.left {
             return;
         }
-        if let Some(fill) = self.look_brush(look) {
-            // Fill only. A clipped accent strip here left a bar on the rounded edge.
-            unsafe { self.target.FillRoundedRectangle(&rr, fill) };
-        }
-        if focused && focus_live {
-            self.focus_outline(&rr, true);
+        if let Some(brush) = self.look_brush(look) {
+            fill(&self.target, &rect, brush);
         }
     }
 
@@ -1078,6 +1086,7 @@ impl Renderer {
     fn role_format(&self, role: TextRole) -> &IDWriteTextFormat {
         match role {
             TextRole::Body => &self.body,
+            TextRole::Name => &self.name,
             TextRole::Meta => &self.meta,
             TextRole::Head => &self.head,
             TextRole::SizeMeta => &self.size_meta,
@@ -1097,7 +1106,7 @@ fn role_of_column(column: usize, header: bool) -> TextRole {
     } else if size {
         TextRole::SizeMeta
     } else if name {
-        TextRole::Body
+        TextRole::Name
     } else {
         TextRole::Meta
     }
@@ -1109,7 +1118,7 @@ fn role_for(column: Column, header: bool) -> TextRole {
     } else if column == Column::Size {
         TextRole::SizeMeta
     } else if column == Column::Name {
-        TextRole::Body
+        TextRole::Name
     } else {
         TextRole::Meta
     }
