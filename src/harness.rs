@@ -20,6 +20,7 @@
 //! {"v":1,"cmd":"key","vk":40,"shift":true,"target":"list"}
 //! {"v":1,"cmd":"char","text":"사과"}
 //! {"v":1,"cmd":"shot","path":"C:\\temp\\list.png","target":"main"}
+//! {"v":1,"cmd":"dragstart","image":"C:\\temp\\drag.png"}
 //! ```
 
 use std::cell::Cell;
@@ -46,7 +47,7 @@ use windows::core::Interface;
 
 use crate::imports::*;
 use crate::pane::native::{
-    arm_counters, armed, channel_focus, channel_group, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_state, channel_toggle_group, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, selected_count, selected_paths, showing, ChannelPick, ChannelScroll, ChannelView,
+    arm_counters, armed, channel_drag, channel_focus, channel_group, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_state, channel_toggle_group, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, selected_count, selected_paths, showing, ChannelPick, ChannelScroll, ChannelView,
 };
 
 pub(crate) const WM_HARNESS: u32 = WM_APP + 142;
@@ -339,7 +340,7 @@ fn handle_line(line: &str) -> String {
             crate::pane::native::thumbs::reset_stats();
             thumbs_reply()
         }
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "dragstart" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -636,6 +637,7 @@ fn dispatch_ui(line: &str) -> String {
         "group" => group_reply(&value),
         "toggle-group" => toggle_group_reply(&value),
         "shot" => shot_reply(&value),
+        "dragstart" => dragstart_reply(&value),
         "point" => point_reply(&value),
         "rename" => rename_reply(),
         other => fail(&format!("unknown command: {other}")),
@@ -1254,6 +1256,47 @@ fn scroll_reply(value: &Value) -> String {
         Ok(view) => finish(json!({"top": view.top, "focus": view.focus, "total": view.total})),
         Err(message) => fail(&message),
     }
+}
+
+/// Cancelled OLE drag of the current selection. The source returns cancel
+/// before a drop target is entered. `image` writes the drag bitmap, not a
+/// capture of another window.
+fn dragstart_reply(value: &Value) -> String {
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    let report = match channel_drag(hwnd) {
+        Ok(report) => report,
+        Err(message) => return fail(&message),
+    };
+    let mut written = String::new();
+    if let Some(path) = value.get("image").and_then(|item| item.as_str()).filter(|path| !path.is_empty()) {
+        if report.pixels.is_empty() || report.width == 0 || report.height == 0 {
+            return fail("the drag image was not built");
+        }
+        let path = PathBuf::from(path);
+        if path_blocked(&path) {
+            return fail("that path is not a place the channel may write");
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    return fail(&err.to_string());
+                }
+            }
+        }
+        let png = match unsafe { png_bytes(report.width, report.height, &report.pixels) } {
+            Ok(png) => png,
+            Err(err) => return fail(&err.message().to_string()),
+        };
+        if let Err(err) = std::fs::write(&path, png) {
+            return fail(&err.to_string());
+        }
+        written = path.display().to_string();
+    }
+    let native = showing(crate::active_pane());
+    finish(json!({"native": native, "image": report.image, "count": report.count, "cancelled": true, "path": written}))
 }
 
 fn shot_reply(value: &Value) -> String {

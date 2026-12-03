@@ -125,6 +125,23 @@ impl Pointer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn dragging(&self) -> bool {
+        matches!(self.phase, Phase::Dragging)
+    }
+
+    /// A file drag is in progress. Mouse up must not turn it into a click.
+    pub(crate) fn begin_drag(&mut self) {
+        self.phase = Phase::Dragging;
+    }
+
+    /// The OLE loop has returned. The next press starts from idle.
+    pub(crate) fn finish_drag(&mut self) {
+        if matches!(self.phase, Phase::Dragging) {
+            self.phase = Phase::Idle;
+        }
+    }
+
     pub(crate) fn band_rect(&self) -> Option<Rect> {
         match self.phase {
             Phase::Band { x0, y0, x1, y1, .. } => Some(Rect::norm(x0, y0, x1, y1)),
@@ -518,6 +535,12 @@ pub(crate) enum ClickMenu {
     None,
 }
 
+/// Right button moved past the slop on a row. Empty space and the header do not drag.
+pub(crate) fn right_drag(place: ClickPlace, dx: i32, dy: i32, slop: i32) -> bool {
+    let slop = slop.max(1);
+    matches!(place, ClickPlace::Item { .. }) && (dx.abs() >= slop || dy.abs() >= slop)
+}
+
 /// Explorer's right-click. An unselected row becomes the only selection.
 /// A selected row keeps the set. Empty space does not clear the set.
 pub(crate) fn click_menu(place: ClickPlace) -> ClickMenu {
@@ -689,8 +712,21 @@ mod tests {
         sel.toggle(5, 3);
         assert_eq!(pointer.down_item(1, true, Mods::Plain, 0, 0), Effect::None);
         assert_eq!(pointer.move_to(20, 0, true, 4), Effect::DragOut);
+        assert!(pointer.dragging());
         assert_eq!(pointer.up(), Effect::None);
         assert!(sel.contains(1) && sel.contains(3), "a drag must not clear the others");
+        pointer.finish_drag();
+        assert!(!pointer.dragging());
+        assert_eq!(pointer.down_item(4, false, Mods::Plain, 0, 0), Effect::Click { view: 4, mods: Mods::Plain });
+    }
+
+    #[test]
+    fn right_drag_starts_only_on_a_row_past_the_slop() {
+        assert!(!right_drag(ClickPlace::Item { selected: true }, 2, 1, 4));
+        assert!(right_drag(ClickPlace::Item { selected: true }, 4, 0, 4));
+        assert!(right_drag(ClickPlace::Item { selected: false }, 0, 9, 4));
+        assert!(!right_drag(ClickPlace::Background, 40, 0, 4));
+        assert!(!right_drag(ClickPlace::Ignore, 40, 0, 4));
     }
 
     #[test]
