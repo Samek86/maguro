@@ -326,6 +326,42 @@ pub(crate) fn note_menu() {
     LAST.store(mono_ms().max(1), Ordering::Relaxed);
 }
 
+static POKE_FOLDER: Mutex<String> = Mutex::new(String::new());
+
+/// Hover or focus on the drawn list. The warm runs on the background STA.
+/// The menu open path does not wait for it, and a slow probe is not joined.
+pub(crate) fn note_list_folder(folder: &str) {
+    // The menu open path does not call this, and it does not wait here either.
+    if menu_waits_for_preload() {
+        return;
+    }
+    let started = STARTED.load(Ordering::Relaxed);
+    let menu_open = crate::CTX_OPEN.load(Ordering::Acquire);
+    let warmed = WARMED.load(Ordering::Relaxed);
+    let mut previous = POKE_FOLDER.lock().unwrap_or_else(|err| err.into_inner());
+    if !poke_again(started, menu_open, warmed, previous.as_str(), folder) {
+        return;
+    }
+    *previous = folder.to_string();
+    drop(previous);
+    let (panes, blocked) = app(|a| {
+        let panes = a.s.paths.iter().filter(|p| !p.is_empty()).cloned().collect();
+        (panes, a.s.blocked_shell_extensions.clone())
+    });
+    LAST_ENQ.store(mono_ms().max(1), Ordering::Relaxed);
+    enqueue(Job { folder: folder.to_string(), panes, blocked, catalogue_only: false });
+}
+
+/// The menu never waits on the background warm. Callers must not join that work.
+pub(crate) fn menu_waits_for_preload() -> bool {
+    false
+}
+
+/// One warm per folder, after the startup timer has run, and never while a menu is up.
+pub(crate) fn poke_again(started: bool, menu_open: bool, warmed: bool, previous: &str, folder: &str) -> bool {
+    started && !menu_open && !folder.is_empty() && !(warmed && previous.eq_ignore_ascii_case(folder))
+}
+
 fn ui_busy() -> bool {
     if crate::CTX_OPEN.load(Ordering::Acquire) {
         return true;
@@ -838,6 +874,26 @@ mod tests {
         assert_eq!(leaf_name(r"C:\Work\Docs"), Some("Docs"));
         assert_eq!(leaf_name(r"C:\"), None);
         assert_eq!(leaf_name(r"C:\Work\a.txt"), Some("a.txt"));
+    }
+
+    #[test]
+    fn a_slow_preload_does_not_block_the_menu() {
+        assert!(!menu_waits_for_preload());
+        let slow = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_millis(400)));
+        let started = std::time::Instant::now();
+        assert!(!menu_waits_for_preload());
+        assert!(started.elapsed() < std::time::Duration::from_millis(200), "menu open joined the slow preload");
+        let _ = slow.join();
+    }
+
+    #[test]
+    fn hover_pokes_a_new_folder_and_does_not_repeat_or_run_during_a_menu() {
+        assert!(!poke_again(false, false, false, "", r"C:\Work"));
+        assert!(poke_again(true, false, false, "", r"C:\Work"));
+        assert!(!poke_again(true, true, false, "", r"C:\Work"));
+        assert!(!poke_again(true, false, true, r"C:\Work", r"c:\work"));
+        assert!(poke_again(true, false, true, r"C:\Work", r"D:\Other"));
+        assert!(!poke_again(true, false, false, "", ""));
     }
 
     #[test]

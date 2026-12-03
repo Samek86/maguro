@@ -494,6 +494,82 @@ pub(crate) fn visual_hits(top: usize, visual_len: usize, header: i32, row_h: i32
     out
 }
 
+/// Where a right-click or the keyboard menu landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClickPlace {
+    /// A file or folder row. `selected` is the set before this click.
+    Item { selected: bool },
+    /// Empty space in the folder. The selection stays; the menu is the folder's.
+    Background,
+    /// A header, a divider, or a group band. No file menu.
+    Ignore,
+}
+
+/// What the click does to the selection before the menu opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClickMenu {
+    /// The row was not selected. It becomes the only selection.
+    SelectOnly,
+    /// The row was already selected. A multi-selection stays.
+    Keep,
+    /// Folder background menu. The set is not cleared.
+    Background,
+    /// No menu.
+    None,
+}
+
+/// Explorer's right-click. An unselected row becomes the only selection.
+/// A selected row keeps the set. Empty space does not clear the set.
+pub(crate) fn click_menu(place: ClickPlace) -> ClickMenu {
+    match place {
+        ClickPlace::Item { selected: false } => ClickMenu::SelectOnly,
+        ClickPlace::Item { selected: true } => ClickMenu::Keep,
+        ClickPlace::Background => ClickMenu::Background,
+        ClickPlace::Ignore => ClickMenu::None,
+    }
+}
+
+/// Apps / Shift+F10. `force_background` is an explicit empty-space request.
+/// An empty list is the folder menu. Otherwise the focused row follows [`click_menu`].
+pub(crate) fn key_menu(rows: usize, focus_selected: bool, force_background: bool) -> ClickMenu {
+    if force_background || rows == 0 {
+        ClickMenu::Background
+    } else {
+        click_menu(ClickPlace::Item { selected: focus_selected })
+    }
+}
+
+/// UTF-16 range Explorer highlights in a rename edit: the stem, or the whole name.
+pub(crate) fn rename_selection(name: &str) -> (i32, i32) {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let end = units.len() as i32;
+    let stem = units.iter().rposition(|unit| *unit == u16::from(b'.')).filter(|index| *index > 0);
+    (0, stem.map(|index| index as i32).unwrap_or(end))
+}
+
+/// Details rename box. `text_x` is the name's left edge, past the icon.
+/// The box is that row, and only the name cell.
+pub(crate) fn detail_edit_box(row_y: i32, row_h: i32, text_x: i32, text_right: i32) -> (i32, i32, i32, i32) {
+    let w = (text_right - text_x).max(8);
+    (text_x, row_y, w, row_h.max(1))
+}
+
+/// Icon-view rename box. Width follows the measured name. It is centred on the
+/// cell and starts at the label, under the icon.
+pub(crate) fn icon_edit_box(cell_x: i32, cell_w: i32, label_y: i32, text_px: i32, font_px: i32, side: i32) -> (i32, i32, i32, i32) {
+    let side = side.max(0);
+    let font_px = font_px.max(1);
+    let w = text_px.saturating_add(side.saturating_mul(2)).max(font_px.saturating_mul(2)).max(8);
+    let x = cell_x + (cell_w - w) / 2;
+    let h = font_px.saturating_add(side).max(font_px);
+    (x, label_y, w, h)
+}
+
+/// Shift at the click, including a posted button that does not update `GetKeyState`.
+pub(crate) fn extended_verbs(key_down: bool, posted: bool) -> bool {
+    key_down || posted
+}
+
 pub(crate) fn changed_views(rows: &[u32], before: &Selection, after: &Selection, views: impl IntoIterator<Item = usize>) -> Vec<usize> {
     let mut out = Vec::new();
     for view in views {
@@ -710,6 +786,37 @@ mod tests {
         sel.toggle(4, 2);
         assert!(sel.contains(0));
         assert!(!sel.contains(2));
+    }
+
+    #[test]
+    fn right_click_selects_only_an_unselected_row_and_keeps_a_selected_set() {
+        assert_eq!(click_menu(ClickPlace::Item { selected: false }), ClickMenu::SelectOnly);
+        assert_eq!(click_menu(ClickPlace::Item { selected: true }), ClickMenu::Keep);
+        assert_eq!(click_menu(ClickPlace::Background), ClickMenu::Background);
+        assert_eq!(click_menu(ClickPlace::Ignore), ClickMenu::None);
+        assert_eq!(key_menu(0, false, false), ClickMenu::Background);
+        assert_eq!(key_menu(4, false, false), ClickMenu::SelectOnly);
+        assert_eq!(key_menu(4, true, false), ClickMenu::Keep);
+        assert_eq!(key_menu(4, true, true), ClickMenu::Background);
+        assert!(extended_verbs(false, true));
+        assert!(!extended_verbs(false, false));
+        assert_eq!(rename_selection("notes.txt"), (0, 5));
+        assert_eq!(rename_selection("readme"), (0, 6));
+        assert_eq!(rename_selection(".gitignore"), (0, 10));
+        assert_eq!(rename_selection("사과.txt"), (0, 2));
+        assert_eq!(rename_selection("あい.txt"), (0, 2));
+        let (x, y, w, h) = detail_edit_box(28, 22, 40, 280);
+        assert_eq!((x, y, w, h), (40, 28, 240, 22));
+        assert!(x > 16, "the box starts after the icon");
+        let short = icon_edit_box(0, 144, 110, 36, 13, 8);
+        let long = icon_edit_box(0, 144, 110, 200, 13, 8);
+        assert_eq!(short.1, 110);
+        assert_eq!(long.1, 110);
+        assert_ne!(short.2, 140);
+        assert!(long.2 > short.2);
+        assert_eq!(short.0 + short.2 / 2, 72);
+        assert_eq!(long.0 + long.2 / 2, 72);
+        assert!(short.2 < 144);
     }
 
     #[test]
