@@ -1767,6 +1767,12 @@ unsafe fn items_row(pane: usize) -> (i32, i32, bool, i32) {
 /// `UIActivate` / `SetFocus`, then `SelectItem(SVSI_FOCUSED)` on the row the
 /// view already had, keeping its selected state. Shift still down is remembered for [`release_items_focus`].
 pub(crate) unsafe fn focus_items_after_switch(pane: usize) {
+    // The drawn list keeps its own focus and scroll. SelectItem below is the
+    // Explorer list, and calling it here would move a restored native scroll.
+    if super::native::showing(pane) {
+        focus_view(pane);
+        return;
+    }
     // Read the row first. The focus arrival can move DirectUI onto the header
     // without this index changing, and a second arrival must not replace it.
     let saved = items_row(pane);

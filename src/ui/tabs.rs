@@ -839,6 +839,9 @@ pub(crate) unsafe fn evict_park() {
         park_evictions(counts, a.park_lru.clone(), PARK_CACHE)
     });
     for i in plan {
+        // Refresh the snapshot while the windows still belong to this parked tab.
+        // Destroy moves them onto the live slot, where the tab index is wrong.
+        crate::pane::native::remember_parked(i);
         let set = app(|a| {
             lru_forget(a, i);
             if i < a.park.len() && park_has_browsers(&a.park[i]) {
@@ -1067,6 +1070,11 @@ pub(crate) unsafe fn switch_tab(j: usize) {
     }
     end_rename(true);
     remember_tabs();
+    // The outgoing native lists may be destroyed once they fall past PARK_CACHE.
+    // Their scroll and selection stay with this tab. A return that still has the
+    // windows does not read this: the windows themselves still show the list.
+    let outgoing = app(|a| a.s.tab);
+    crate::pane::native::remember_live(outgoing);
     // Leave the outgoing panes visible until relayout has shown the incoming ones.
     detach_live_panes(false);
     let filters = app(|a| {
@@ -1080,6 +1088,14 @@ pub(crate) unsafe fn switch_tab(j: usize) {
             a.panes = no_panes();
         }
         lru_forget(a, j);
+        // Empty slots are created in relayout and then browse. Arm the scroll and
+        // selection this tab kept, so that browse does not open at the top.
+        let incoming = a.s.tabs.get(j).map(|t| t.paths.clone()).unwrap_or_default();
+        for (pane, path) in incoming.iter().enumerate() {
+            if a.panes.get(pane).and_then(|p| p.as_ref()).is_none() {
+                crate::pane::native::arm_pane_tab_as(j, pane, path);
+            }
+        }
         let old = a.s.tab;
         stash_tab_order(a, old);
         a.s.tab = j;
@@ -1285,6 +1301,7 @@ pub(crate) unsafe fn new_tab_at(path: Option<&str>) {
         a.s.tabs.push(tab.clone());
         a.park.push(no_panes());
         let at = a.s.tabs.len() - 1;
+        crate::pane::native::shift_kept_insert(at);
         insert_tab_base(a, at, &tab);
         a.s.tab = a.s.tabs.len() - 1;
         a.s.publish();
@@ -1320,6 +1337,7 @@ pub(crate) unsafe fn duplicate_tab(i: usize) {
         let j = (i + 1).min(a.s.tabs.len());
         a.s.tabs.insert(j, t.clone());
         a.park.insert(j, no_panes());
+        crate::pane::native::shift_kept_insert(j);
         insert_tab_base(a, j, &t);
         lru_insert_shift(a, j);
         if j <= a.s.tab {
@@ -1348,6 +1366,7 @@ pub(crate) unsafe fn open_tabs_beside(tabs: Vec<Tab>) {
             let j = at + k;
             a.s.tabs.insert(j, t.clone());
             a.park.insert(j, no_panes());
+            crate::pane::native::shift_kept_insert(j);
             insert_tab_base(a, j, t);
             lru_insert_shift(a, j);
         }
@@ -1394,6 +1413,7 @@ pub(crate) unsafe fn close_tab(i: usize) {
         fit_park(a);
         let tab = a.s.tabs.remove(i);
         let mut parked = a.park.remove(i);
+        crate::pane::native::shift_kept_remove(i);
         remove_tab_base(a, i);
         lru_remove_shift(a, i);
         a.closed.insert(0, tab);
@@ -1463,6 +1483,7 @@ pub(crate) unsafe fn reopen_closed_at(k: usize) {
         let j = (a.s.tab + 1).min(a.s.tabs.len());
         a.s.tabs.insert(j, t.clone());
         a.park.insert(j, no_panes());
+        crate::pane::native::shift_kept_insert(j);
         insert_tab_base(a, j, &t);
         lru_insert_shift(a, j);
         Some(j)
@@ -1485,6 +1506,7 @@ pub(crate) unsafe fn reorder_tab(from: usize, to: usize) {
         reorder_vec(&mut a.s.tabs, from, to);
         reorder_vec(&mut a.park, from, to);
         reorder_vec(&mut a.tab_base, from, to);
+        crate::pane::native::reorder_kept(from, to);
         a.park_lru = a.park_lru.iter().copied().map(|i| moved_active(i, from, to)).collect();
         a.s.tab = moved_active(a.s.tab, from, to);
     });

@@ -349,7 +349,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -666,6 +666,9 @@ fn dispatch_ui(line: &str) -> String {
         "native" => native_reply(&value),
         "stars" => stars_reply(),
         "selop" => selop_reply(&value),
+        "pane-tab" => pane_tab_reply(&value),
+        "win-tab" => win_tab_reply(&value),
+        "session" => session_reply(&value),
         "new-folder" => new_item_reply(true),
         "new-file" => new_item_reply(false),
         "ime" => ime_reply(&value),
@@ -1342,6 +1345,122 @@ fn native_reply(value: &Value) -> String {
         "overlay_visible": crate::pane::marks_overlay::overlay_visible(pane),
         "uia_queries": crate::pane::marks_overlay::uia_queries(),
     }))
+}
+
+/// Pane tabs of the active pane: add one, or pick one by index. Same functions
+/// the strip calls. The reply is the strip after the call.
+fn pane_tab_reply(value: &Value) -> String {
+    let pane = crate::active_pane();
+    let op = value.get("op").and_then(|item| item.as_str()).unwrap_or("list");
+    unsafe {
+        match op {
+            "list" => {}
+            "add" => crate::new_pane_tab(pane),
+            "pick" => {
+                let Some(index) = value.get("index").and_then(|item| item.as_u64()) else {
+                    return fail("pane-tab pick needs an index");
+                };
+                crate::pick_pane_tab(pane, index as usize);
+            }
+            other => return fail(&format!("pane-tab op is list, add, or pick ({other})")),
+        }
+    }
+    finish(tab_body())
+}
+
+/// Window tabs: add one, or switch to one by index. Same functions the strip
+/// calls. `switch` runs the park and the eviction timer the click runs.
+fn win_tab_reply(value: &Value) -> String {
+    let op = value.get("op").and_then(|item| item.as_str()).unwrap_or("list");
+    unsafe {
+        match op {
+            "list" => {}
+            "add" => {
+                let path = value.get("path").and_then(|item| item.as_str()).filter(|path| !path.is_empty());
+                crate::new_tab_at(path);
+            }
+            "switch" => {
+                let Some(index) = value.get("index").and_then(|item| item.as_u64()) else {
+                    return fail("win-tab switch needs an index");
+                };
+                crate::switch_tab(index as usize);
+                // Eviction is a short timer so it stays off the switch. Run it
+                // now: a harness caller has no message pump of its own between
+                // commands, and the live set is already the one the timer sees.
+                crate::evict_park();
+            }
+            other => return fail(&format!("win-tab op is list, add, or switch ({other})")),
+        }
+    }
+    finish(tab_body())
+}
+
+/// Save the active window tab as a portable `.maguro` file, or open one.
+/// The path has to sit in the portable sessions folder. AppData is not used.
+fn session_reply(value: &Value) -> String {
+    if !crate::store::portable_mode() {
+        return fail("session commands need a portable copy");
+    }
+    let op = value.get("op").and_then(|item| item.as_str()).unwrap_or("");
+    let dir = crate::sessions_dir();
+    if !dir.starts_with(crate::store::config_dir()) {
+        return fail("sessions folder is not beside the portable exe");
+    }
+    match op {
+        "save" => {
+            let Some(name) = value.get("name").and_then(|item| item.as_str()).filter(|name| !name.is_empty()) else {
+                return fail("session save needs a name");
+            };
+            let path = match crate::session_target(&dir, name) {
+                Ok((path, _)) => path,
+                Err(_) => return fail("that session name cannot be used"),
+            };
+            unsafe { crate::write_tab_session(crate::app(|app| app.s.tab), &path) };
+            if !path.is_file() {
+                return fail("the session file was not written");
+            }
+            finish(json!({"op": "save", "path": path.display().to_string(), "bytes": std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0)}))
+        }
+        "load" => {
+            let Some(name) = value.get("name").and_then(|item| item.as_str()).filter(|name| !name.is_empty()) else {
+                return fail("session load needs a name");
+            };
+            let path = match crate::session_target(&dir, name) {
+                Ok((path, true)) => path,
+                Ok(_) => return fail("that session file is not there"),
+                Err(_) => return fail("that session name cannot be used"),
+            };
+            unsafe { crate::load_session_file(&path) };
+            finish(tab_body())
+        }
+        other => fail(&format!("session op is save or load ({other})")),
+    }
+}
+
+fn tab_body() -> Value {
+    crate::app(|app| {
+        let pane = app.s.active;
+        let folders = app.s.pane_tab_list(pane);
+        let cur = if folders.len() > 1 { app.s.pane_cur.get(pane).copied().unwrap_or(0).min(folders.len() - 1) } else { 0 };
+        let tabs: Vec<Value> = app
+            .s
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| json!({"index": index, "name": tab.name, "path": tab.paths.first().cloned().unwrap_or_default()}))
+            .collect();
+        let parked = app.park.iter().filter(|set| set.iter().any(|pane| pane.is_some())).count();
+        json!({
+            "pane": pane,
+            "path": app.s.paths.get(pane).cloned().unwrap_or_default(),
+            "pane_tabs": folders,
+            "pane_cur": cur,
+            "tab": app.s.tab,
+            "tabs": tabs,
+            "parked": parked,
+            "park_cache": crate::PARK_CACHE,
+        })
+    })
 }
 
 fn stars_reply() -> String {

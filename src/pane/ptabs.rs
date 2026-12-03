@@ -52,6 +52,15 @@ unsafe fn pane_tab_go(i: usize, change: impl FnOnce(&mut Session) -> Option<Stri
     // Columns belong to the folder still on screen. `change` points `paths` at the
     // destination, and the pending callback then skips the save because the watch key no longer matches.
     save_view(i);
+    // The drawn list is about to leave this folder. Keep its scroll and selection
+    // on the pane tab that was showing it. The destination's own snapshot, if it
+    // has one, is what the next listing restores.
+    let leaving = app(|a| {
+        let cur = a.s.pane_cur.get(i).copied().unwrap_or(0);
+        let path = a.s.paths.get(i).cloned().unwrap_or_default();
+        (cur, path)
+    });
+    crate::pane::native::remember_pane_tab(i, leaving.0, &leaving.1);
     let (before_on, before_f, before_c, before_l, before_m, before_p, armed, to) = app(|a| {
         a.s.ensure_pane_tabs();
         let before_on = a.s.pane_strip_on(i);
@@ -65,6 +74,8 @@ unsafe fn pane_tab_go(i: usize, change: impl FnOnce(&mut Session) -> Option<Stri
         (before_on, before_f, before_c, before_l, before_m, before_p, armed, to)
     });
     if let Some(to) = to {
+        let arriving = app(|a| a.s.pane_cur.get(i).copied().unwrap_or(0));
+        crate::pane::native::arm_pane_tab(i, arriving, &to);
         if !go_near(i, &to) {
             app(|a| {
                 a.s.pane_folders[i] = before_f;
@@ -80,6 +91,8 @@ unsafe fn pane_tab_go(i: usize, change: impl FnOnce(&mut Session) -> Option<Stri
                     }
                 }
             });
+            // The browse never left. Put the snapshot back on the tab that still shows it.
+            crate::pane::native::restore_pane_tab(i, leaving.0, &leaving.1);
             _ = MessageBeep(MB_ICONWARNING);
         }
     }
@@ -90,7 +103,18 @@ unsafe fn pane_tab_go(i: usize, change: impl FnOnce(&mut Session) -> Option<Stri
 
 pub(crate) unsafe fn new_pane_tab(i: usize) {
     let before_on = app(|a| a.s.pane_strip_on(i));
+    let (from, path) = app(|a| {
+        let cur = a.s.pane_cur.get(i).copied().unwrap_or(0);
+        let path = a.s.paths.get(i).cloned().unwrap_or_default();
+        (cur, path)
+    });
     app(|a| a.s.add_pane_tab(i));
+    // The copy shows the same folder, so nothing browses. Give it the scroll
+    // and selection the list has now, or leaving it later would start at the top.
+    let copied = app(|a| a.s.pane_cur.get(i).copied().unwrap_or(0));
+    if copied != from {
+        crate::pane::native::copy_pane_tab_keep(i, from, copied, &path);
+    }
     apply_pane_tab_chrome(i, before_on);
     note_save();
 }

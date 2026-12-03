@@ -288,7 +288,7 @@ enum How {
 thread_local! {
     static HOW: Cell<u8> = const { Cell::new(0) };
     static FORCE_SHELL: Cell<bool> = const { Cell::new(false) };
-    static RECALL: RefCell<Option<open::Recall>> = const { RefCell::new(None) };
+    static RECALL: RefCell<Vec<Option<open::Recall>>> = const { RefCell::new(Vec::new()) };
     static QUIET: Cell<bool> = const { Cell::new(false) };
     static NO_REVERT: Cell<bool> = const { Cell::new(false) };
 }
@@ -309,16 +309,29 @@ fn clear_how() {
     HOW.with(|cell| cell.set(0));
 }
 
-fn set_recall(recall: open::Recall) {
-    RECALL.with(|cell| *cell.borrow_mut() = Some(recall));
+fn with_recall<T>(pane: usize, f: impl FnOnce(&mut Option<open::Recall>) -> T) -> Option<T> {
+    if pane >= crate::MAXP {
+        return None;
+    }
+    RECALL.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        if slots.len() <= pane {
+            slots.resize(pane + 1, None);
+        }
+        Some(f(&mut slots[pane]))
+    })
 }
 
-fn take_recall() -> Option<open::Recall> {
-    RECALL.with(|cell| cell.borrow_mut().take())
+fn set_recall_pane(pane: usize, recall: open::Recall) {
+    with_recall(pane, |slot| *slot = Some(recall));
 }
 
-fn clear_recall() {
-    RECALL.with(|cell| *cell.borrow_mut() = None);
+fn take_recall_pane(pane: usize) -> Option<open::Recall> {
+    with_recall(pane, |slot| slot.take()).flatten()
+}
+
+fn clear_recall_pane(pane: usize) {
+    with_recall(pane, |slot| *slot = None);
 }
 
 fn snapshot_place(pane: usize) -> open::Place {
@@ -612,11 +625,11 @@ fn travel(pane: usize, back: bool) -> bool {
     };
     let Some(dest) = dest else { return false };
     set_how(if back { How::Back } else { How::Forward });
-    set_recall(open::Recall::restore(&dest));
+    set_recall_pane(pane, open::Recall::restore(&dest));
     let ok = unsafe { crate::navigate(pane, &dest.path) };
     clear_how();
     if !ok {
-        clear_recall();
+        clear_recall_pane(pane);
         let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
         if back { logs[pane].back.push(dest); } else { logs[pane].fwd.push(dest); }
     }
@@ -635,10 +648,10 @@ pub(crate) unsafe fn go_parent(pane: usize) -> bool {
         return true;
     }
     if let Some(name) = plan.focus {
-        set_recall(open::Recall::reveal(name));
+        set_recall_pane(pane, open::Recall::reveal(name));
     }
     if !crate::navigate(pane, &parent) {
-        clear_recall();
+        clear_recall_pane(pane);
     }
     true
 }
@@ -863,7 +876,8 @@ fn publish_folder(pane: usize, path: &str, list: HWND) {
 
 fn start_listing(hwnd: HWND, path: &str) {
     timing::mark("listing_start");
-    let recall = take_recall();
+    let pane_for_recall = with_state(hwnd, |st| st.pane).unwrap_or(crate::MAXP);
+    let recall = take_recall_pane(pane_for_recall).or_else(|| kept_recall(hwnd, path));
     let no_revert = NO_REVERT.with(|cell| cell.replace(false));
     let mut job = None;
     with_state(hwnd, |st| {
@@ -1683,6 +1697,7 @@ pub(crate) fn apply_folder_view(pane: usize, mode: i32, icon: i32, columns: Opti
         return;
     }
     let place = grid::from_shell(mode, icon);
+    let unchanged = with_state(hwnd, |st| place.is_some_and(|mode| st.view == mode)).unwrap_or(false);
     with_state(hwnd, |st| {
         st.echo_mode = Some((mode, icon));
         st.columns_dirty = false;
@@ -1697,7 +1712,7 @@ pub(crate) fn apply_folder_view(pane: usize, mode: i32, icon: i32, columns: Opti
             snap::assign_group(&mut st.group, &mut st.group_echo, text);
         }
     });
-    if let Some(mode) = place {
+    if let Some(mode) = place.filter(|_| !unchanged) {
         place_mode(hwnd, mode, false);
     } else {
         invalidate_full(hwnd, "view");
@@ -1872,6 +1887,9 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             super::filedrop::revoke(hwnd);
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut State;
             if !ptr.is_null() {
+                // The scroll was stored when this tab was parked. Destroy runs
+                // after the panes have been moved onto the live slot, so the
+                // tab index here would be the one on screen.
                 (*ptr).generation.bump();
                 drop(Box::from_raw(ptr));
             }
@@ -2222,11 +2240,11 @@ fn revert_open(pane: usize) {
         open::undo_arrival(&mut logs[pane])
     };
     let Some(prev) = prev else { return };
-    set_recall(open::Recall::restore(&prev));
+    set_recall_pane(pane, open::Recall::restore(&prev));
     NO_REVERT.with(|cell| cell.set(true));
     QUIET.with(|cell| cell.set(true));
     if unsafe { !crate::navigate(pane, &prev.path) } {
-        clear_recall();
+        clear_recall_pane(pane);
         QUIET.with(|cell| cell.set(false));
         NO_REVERT.with(|cell| cell.set(false));
         return;
@@ -2334,6 +2352,9 @@ fn launch_path(path: &str, immediate: bool) {
 }
 
 fn land_recall(hwnd: HWND, st: &mut State, recall: &open::Recall) -> bool {
+    // A folder-view apply that runs before the rows exist resets the scroll to
+    // the focus. The recall is still here, so put the saved top back once the
+    // rows can hold it.
     if !recall.focus.is_empty() {
         if let Some(index) = find_name(st, &recall.focus) {
             st.focus = index;
@@ -2346,7 +2367,199 @@ fn land_recall(hwnd: HWND, st: &mut State, recall: &open::Recall) -> bool {
     } else if !recall.focus.is_empty() && find_name(st, &recall.focus).is_some() {
         reveal_focus(hwnd, st);
     }
+    if let Some(kept) = recall.kept.clone() {
+        if !land_kept_sel(st, &kept) && !st.complete {
+            return false;
+        }
+    }
     true
+}
+
+/// Selection from a folder this list already showed. False while a named row
+/// is still missing and the listing is not finished.
+fn land_kept_sel(st: &mut State, kept: &super::keep::Kept) -> bool {
+    let Some(model) = st.model.as_ref() else { return st.complete };
+    let listing = model.listing();
+    let len = listing.len();
+    match &kept.sel {
+        super::keep::KeptSel::All => {
+            st.sel.select_all(len);
+            true
+        }
+        super::keep::KeptSel::Names(names) => {
+            if names.is_empty() {
+                st.sel.clear();
+                return true;
+            }
+            let mut ids = Vec::new();
+            let mut missing = false;
+            for name in names {
+                match (0..len).find(|&index| listing.name(index).is_some_and(|row| row.eq_ignore_ascii_case(name))) {
+                    Some(index) => ids.push(index as u32),
+                    None => missing = true,
+                }
+            }
+            if missing && !st.complete {
+                return false;
+            }
+            st.sel.select_ids(len, &ids);
+            if let Some(index) = (0..len).find(|&index| listing.name(index).is_some_and(|row| row.eq_ignore_ascii_case(&kept.anchor))) {
+                st.sel.set_anchor(Some(index as u32));
+            }
+            true
+        }
+    }
+}
+
+/// Scroll and selection for `path` if this pane already showed it. History
+/// recall wins when both exist: a back/forward click names its own place.
+fn kept_recall(hwnd: HWND, path: &str) -> Option<open::Recall> {
+    let pane = with_state(hwnd, |st| st.pane)?;
+    let slot = live_slot(pane);
+    let kept = super::keep::take(slot, path)?;
+    Some(open::Recall::kept(kept))
+}
+
+fn live_slot(pane: usize) -> super::keep::Slot {
+    let tab = crate::app(|a| a.s.tab);
+    super::keep::Slot::Pane { tab, pane }
+}
+
+fn pane_tab_slot(tab: usize, pane: usize, index: usize) -> super::keep::Slot {
+    super::keep::Slot::PaneTab { tab, pane, index }
+}
+
+/// Every native pane still on screen, stored under `tab`. A window-tab switch
+/// parks those windows. A later eviction destroys them; the snapshot taken
+/// here is what a cold return opens from.
+pub(crate) fn remember_live(tab: usize) {
+    let hwnds = crate::app(|a| {
+        a.panes
+            .iter()
+            .flatten()
+            .filter(|pane| pane.list.is_native() && !pane.native_hwnd.0.is_null())
+            .map(|pane| pane.native_hwnd)
+            .collect::<Vec<_>>()
+    });
+    remember_hwnds(tab, &hwnds);
+}
+
+/// The native lists of one parked window tab, stored under that tab. Called
+/// just before those windows are destroyed.
+pub(crate) fn remember_parked(tab: usize) {
+    let hwnds = crate::app(|a| {
+        a.park
+            .get(tab)
+            .map(|set| {
+                set.iter()
+                    .flatten()
+                    .filter(|pane| pane.list.is_native() && !pane.native_hwnd.0.is_null())
+                    .map(|pane| pane.native_hwnd)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+    remember_hwnds(tab, &hwnds);
+}
+
+fn remember_hwnds(tab: usize, hwnds: &[HWND]) {
+    for hwnd in hwnds {
+        with_state(*hwnd, |st| {
+            if st.path.is_empty() || st.model.is_none() {
+                return;
+            }
+            super::keep::store(super::keep::Slot::Pane { tab, pane: st.pane }, &st.path, kept_of(st));
+        });
+    }
+}
+
+/// Pane tab `to` is a copy of pane tab `from` and shows the same folder.
+/// The list did not browse, so the copy starts with the scroll on screen.
+pub(crate) fn copy_pane_tab_keep(pane: usize, from: usize, to: usize, path: &str) {
+    if path.is_empty() || from == to {
+        return;
+    }
+    let hwnd = native_hwnd(pane);
+    let Some(kept) = with_state(hwnd, |st| (st.path.eq_ignore_ascii_case(path) && st.model.is_some()).then(|| kept_of(st))).flatten() else { return };
+    let tab = crate::app(|a| a.s.tab);
+    super::keep::store(pane_tab_slot(tab, pane, from), path, kept.clone());
+    super::keep::store(pane_tab_slot(tab, pane, to), path, kept);
+}
+
+/// A pane tab is leaving `path`. The list window stays, so the destroy path
+/// will not see this folder. `index` is the tab that was showing it.
+pub(crate) fn remember_pane_tab(pane: usize, index: usize, path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let hwnd = native_hwnd(pane);
+    let Some(kept) = with_state(hwnd, |st| {
+        if !st.path.eq_ignore_ascii_case(path) || st.model.is_none() {
+            return None;
+        }
+        Some(kept_of(st))
+    })
+    .flatten()
+    else {
+        return;
+    };
+    let tab = crate::app(|a| a.s.tab);
+    super::keep::store(pane_tab_slot(tab, pane, index), path, kept);
+}
+
+/// The browse to a pane tab failed, so `path` is still on screen. Move the
+/// snapshot taken for the switch back onto that tab.
+pub(crate) fn restore_pane_tab(pane: usize, index: usize, path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let tab = crate::app(|a| a.s.tab);
+    let Some(kept) = super::keep::take(pane_tab_slot(tab, pane, index), path) else { return };
+    super::keep::store(live_slot(pane), path, kept);
+}
+
+/// The pane tab at `index` is about to be shown. Its snapshot becomes the
+/// recall the next listing applies. No-op when this folder was never kept.
+pub(crate) fn arm_pane_tab(pane: usize, index: usize, path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let tab = crate::app(|a| a.s.tab);
+    let Some(kept) = super::keep::take(pane_tab_slot(tab, pane, index), path) else { return };
+    set_recall_pane(pane, open::Recall::kept(kept));
+}
+
+/// A cold window tab is about to reopen `path` in `pane`. The snapshot is
+/// taken: this open is what consumes it. A later leave writes a fresh one.
+pub(crate) fn arm_pane_tab_as(tab: usize, pane: usize, path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let Some(kept) = super::keep::take(super::keep::Slot::Pane { tab, pane }, path) else { return };
+    set_recall_pane(pane, open::Recall::kept(kept));
+}
+
+fn kept_of(st: &State) -> super::keep::Kept {
+    let all = st.model.as_ref().is_some_and(|model| {
+        let len = model.listing().len();
+        len > 0 && st.sel.count_listing() == len
+    });
+    let sel = if all {
+        super::keep::KeptSel::All
+    } else {
+        super::keep::KeptSel::Names(selected_names(st, usize::MAX))
+    };
+    super::keep::Kept {
+        focus: focus_name_of(st),
+        top: st.top,
+        scroll_x: st.scroll_x,
+        scroll_y: st.scroll_y,
+        sel,
+        anchor: anchor_name(st).unwrap_or_default(),
+        view: st.view,
+        sort: st.sort,
+        group: st.group,
+    }
 }
 
 fn restore_scroll(hwnd: HWND, st: &mut State, top: usize, scroll_x: i32, scroll_y: Option<i32>) {
@@ -6630,10 +6843,10 @@ fn climb_away(hwnd: HWND) {
         crate::update_status();
     }
     if !leaf.is_empty() {
-        set_recall(open::Recall::reveal(leaf));
+        set_recall_pane(pane, open::Recall::reveal(leaf));
     }
     if unsafe { !crate::navigate(pane, &up) } {
-        clear_recall();
+        clear_recall_pane(pane);
     }
 }
 
