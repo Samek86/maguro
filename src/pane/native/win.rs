@@ -13,7 +13,8 @@ use windows::Win32::UI::Controls::SetScrollInfo;
 
 use crate::imports::*;
 use windows::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES};
-use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
+use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_RESULTSTR};
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
 use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, Kind, ListingRequest, Phase, ReadLimits, StreamTiming};
 use crate::pane::native::icons::{self, IconState, RowAsk, WM_NATIVE_ICON};
 use crate::pane::native::thumbs::{self, ThumbAsk, ThumbState, WM_NATIVE_THUMB};
@@ -22,8 +23,8 @@ use crate::pane::native::kind::{self, list_kind, ListKind};
 use crate::pane::native::grid::{self, Mode};
 use crate::pane::native::group::{self, Flow, GroupKey, GroupSpec, Place, SlotKey};
 use crate::pane::native::layout::{
-    self, anchor_row, autofit_span, clamp_hscroll, clamp_top, content_width, hit_test, hover_rows, invalidate_rects, list_colors, metrics, move_cursor, next_sort, page_rows, row_invalidate_rect, row_look,
-    row_style, rows_touching, scroll_paint, update_covers_most, visible_band, wheel_rows, BlitBand, Cursor, FullReason, Hit, Move, PxRect, ScrollBox, ScrollPaint,
+    self, anchor_row, autofit_span, clamp_hscroll, clamp_top, content_width, hit_test, hover_rows, invalidate_rects, list_colors, metrics, next_sort, page_rows, row_invalidate_rect, row_look,
+    row_style, rows_touching, scroll_paint, update_covers_most, visible_band, wheel_rows, BlitBand, FullReason, Hit, PxRect, ScrollBox, ScrollPaint,
 };
 use crate::pane::native::model::{request_model, Column, ListModel, ModelRequest, ModelSlot, SortSpec};
 use crate::pane::native::paint::{Frame, GroupHeaderPaint, Renderer, RowPaint};
@@ -76,6 +77,8 @@ struct State {
     wheel: i32,
     /// Selected listing indexes. Focus stays in `focus` (a view index).
     sel: select::Selection,
+    /// Type-to-find prefix. Reset about a second after the last character.
+    finder: super::keys::Finder,
     pointer: select::Pointer,
     /// Selection at mouse-down, so a Ctrl marquee can toggle back.
     band_base: select::Selection,
@@ -162,6 +165,7 @@ impl State {
             drag: None,
             wheel: 0,
             sel: select::Selection::new(),
+            finder: super::keys::Finder::default(),
             pointer: select::Pointer::new(),
             band_base: select::Selection::new(),
             band_at: None,
@@ -948,7 +952,16 @@ pub(crate) unsafe fn on_key(msg: &crate::imports::MSG) -> bool {
 }
 
 fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat: bool) -> bool {
-    let _ = shift;
+    let icon = with_state(hwnd, |st| st.icon()).unwrap_or(false);
+    let banding = with_state(hwnd, |st| st.pointer.banding()).unwrap_or(false);
+    // Letters, F2, Del, and the clipboard chords return false so the app
+    // shortcut table sees them. A plain letter then arrives as WM_CHAR.
+    if !super::keys::eat_keydown(vk, ctrl, alt, shift, icon, banding) {
+        if let Some(gesture) = app_gesture(vk, ctrl, alt, shift) {
+            let _ = route::leaves_to_app(gesture);
+        }
+        return false;
+    }
     let key = VIRTUAL_KEY(vk);
     // Backspace is parent on this list. Alt+Left stays history, through the same
     // chord the Explorer list uses. A drive root and a UNC root stay put.
@@ -958,53 +971,15 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
         }
         return true;
     }
-    if !ctrl && !alt && !shift && key == VK_ESCAPE && cancel_band(hwnd) {
+    if !ctrl && !alt && !shift && key == VK_ESCAPE {
+        let _ = cancel_band(hwnd);
         return true;
     }
     if ctrl && !alt && !shift && key == VK_SPACE {
-        toggle_focus(hwnd);
+        if !repeat {
+            toggle_focus(hwnd);
+        }
         return true;
-    }
-    if !ctrl && !alt {
-        let mv = match key {
-            VK_UP => Some(Move::Up),
-            VK_DOWN => Some(Move::Down),
-            VK_PRIOR => Some(Move::PageUp),
-            VK_NEXT => Some(Move::PageDown),
-            VK_HOME => Some(Move::Home),
-            VK_END => Some(Move::End),
-            _ => None,
-        };
-        if let Some(mv) = mv {
-            if route::route(Gesture::Scroll) == Route::Handle {
-                move_key(hwnd, mv);
-            }
-            return true;
-        }
-        if key == VK_LEFT || key == VK_RIGHT {
-            let icon = with_state(hwnd, |st| st.icon()).unwrap_or(false);
-            if icon {
-                move_icon(hwnd, if key == VK_LEFT { grid::Step::Left } else { grid::Step::Right });
-            } else {
-                hscroll_key(hwnd, if key == VK_LEFT { -48 } else { 48 });
-            }
-            return true;
-        }
-        if key == VK_F2 {
-            return fallback_key(hwnd, Gesture::Rename, repeat);
-        }
-        if key == VK_RETURN {
-            if !repeat {
-                activate_focused(hwnd, false);
-            }
-            return true;
-        }
-        if key == VK_DELETE {
-            return fallback_key(hwnd, Gesture::Delete, repeat);
-        }
-        if types_char(key) {
-            return fallback_key(hwnd, Gesture::TypeToFind, repeat);
-        }
     }
     if ctrl && !alt && !shift && key == VK_A {
         if route::route(Gesture::SelectAll) == Route::Handle && !repeat {
@@ -1012,86 +987,245 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
         }
         return true;
     }
-    if ctrl && !alt {
-        let gesture = match key {
+    if !ctrl && !alt && key == VK_RETURN {
+        if !repeat {
+            activate_focused(hwnd, false);
+        }
+        return true;
+    }
+    if !icon && (key == VK_LEFT || key == VK_RIGHT) {
+        let times = queued_repeats(hwnd, vk).max(1);
+        let step = 48 * times as i32;
+        hscroll_key(hwnd, if key == VK_LEFT { -step } else { step });
+        return true;
+    }
+    let step = match key {
+        VK_LEFT => super::keys::Step::Left,
+        VK_RIGHT => super::keys::Step::Right,
+        VK_UP => super::keys::Step::Up,
+        VK_DOWN => super::keys::Step::Down,
+        VK_PRIOR => super::keys::Step::PageUp,
+        VK_NEXT => super::keys::Step::PageDown,
+        VK_HOME => super::keys::Step::Home,
+        VK_END => super::keys::Step::End,
+        _ => return true,
+    };
+    let times = queued_repeats(hwnd, vk);
+    if route::route(Gesture::Scroll) == Route::Handle {
+        nudge(hwnd, step, super::keys::Mods::from_keys(ctrl, shift), times);
+    }
+    true
+}
+
+fn app_gesture(vk: u16, ctrl: bool, alt: bool, shift: bool) -> Option<Gesture> {
+    let key = VIRTUAL_KEY(vk);
+    if !ctrl && !alt && !shift && key == VK_F2 {
+        return Some(Gesture::Rename);
+    }
+    if !ctrl && !alt && key == VK_DELETE {
+        return Some(Gesture::Delete);
+    }
+    if ctrl && !alt && !shift {
+        return match key {
             VK_C => Some(Gesture::Copy),
             VK_X => Some(Gesture::Cut),
             VK_V => Some(Gesture::Paste),
             _ => None,
         };
-        if let Some(gesture) = gesture {
-            return fallback_key(hwnd, gesture, repeat);
+    }
+    None
+}
+
+/// This keydown plus any repeats of it already queued for this window.
+/// One move and one paint cover the burst, so a held arrow does not lag.
+fn queued_repeats(hwnd: HWND, vk: u16) -> u32 {
+    let mut count = 1u32;
+    loop {
+        let mut msg = MSG::default();
+        if !unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_NOREMOVE) }.as_bool() {
+            break;
+        }
+        if msg.message != WM_KEYDOWN || msg.wParam.0 as u16 != vk {
+            break;
+        }
+        if !unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool() {
+            break;
+        }
+        count = count.saturating_add(1);
+        if count >= 100_000 {
+            break;
         }
     }
-    false
+    count
 }
 
-fn types_char(key: VIRTUAL_KEY) -> bool {
-    matches!(key, VK_SPACE)
-        || (VK_0.0..=VK_9.0).contains(&key.0)
-        || (VK_A.0..=VK_Z.0).contains(&key.0)
-        || (VK_OEM_1.0..=VK_OEM_3.0).contains(&key.0)
-        || (VK_OEM_4.0..=VK_OEM_8.0).contains(&key.0)
-        || key == VK_OEM_102
-}
-
-fn fallback_key(hwnd: HWND, gesture: Gesture, repeat: bool) -> bool {
-    if route::route(gesture) != Route::Fallback {
-        return false;
-    }
-    if !repeat {
-        let pane = with_state(hwnd, |st| st.pane);
-        if let Some(pane) = pane {
-            unsafe { fallback(pane) };
+fn nudge(hwnd: HWND, step: super::keys::Step, mods: super::keys::Mods, times: u32) {
+    let moved = with_state(hwnd, |st| {
+        if st.rows.is_empty() {
+            return None;
         }
-    }
-    true
-}
-
-fn move_key(hwnd: HWND, mv: Move) {
-    let icon = with_state(hwnd, |st| st.icon()).unwrap_or(false);
-    if icon {
-        let step = match mv {
-            Move::Up => grid::Step::Up,
-            Move::Down => grid::Step::Down,
-            Move::PageUp => grid::Step::PageUp,
-            Move::PageDown => grid::Step::PageDown,
-            Move::Home => grid::Step::Home,
-            Move::End => grid::Step::End,
+        let old = (st.top, st.focus, st.scroll_y);
+        let before = st.sel.clone();
+        ensure_flow(hwnd, st);
+        let page = body_page(hwnd, st.dpi);
+        let (columns, page_rows) = if st.icon() {
+            let g = icon_geom(hwnd, st);
+            (g.grid.columns.max(1), g.page_rows.max(1))
+        } else {
+            (1, page.max(1))
         };
-        move_icon(hwnd, step);
+        let grouped = st.grouped();
+        let geom = super::keys::Geom {
+            count: st.rows.len(),
+            columns,
+            page_items: page_rows.saturating_mul(columns).max(1),
+            page_rows,
+            icon: st.icon(),
+            grouped,
+        };
+        let focus = st.focus;
+        let next = if grouped { super::keys::step_to(Some(&st.flow), focus, geom, step, times) } else { super::keys::step_to(None, focus, geom, step, times) };
+        st.focus = next;
+        reveal_view(hwnd, st, next);
+        pin_scroll_anchor(st);
+        if let Some(&id) = st.rows.get(next) {
+            select_focus(st, id, mods);
+        }
+        let mut dirty = diff_tokens(hwnd, st, &before);
+        dirty.push(Some(paint_token(st, old.1)));
+        dirty.push(Some(paint_token(st, next)));
+        Some((old, dirty))
+    });
+    let Some((old, dirty)) = moved.flatten() else { return };
+    finish_scroll(hwnd, old.0, old.1, old.2);
+    invalidate_rows(hwnd, &dirty, "focus");
+    let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+fn select_focus(st: &mut State, id: u32, mods: super::keys::Mods) {
+    let len = listing_len(st);
+    match mods {
+        super::keys::Mods::Plain | super::keys::Mods::Ctrl => super::keys::apply_selection(&mut st.sel, len, &[], id, mods),
+        super::keys::Mods::Shift | super::keys::Mods::CtrlShift => {
+            let order = st.rows.clone();
+            super::keys::apply_selection(&mut st.sel, len, &order, id, mods);
+        }
+    }
+}
+
+fn pin_scroll_anchor(st: &mut State) {
+    if st.grouped() && !st.icon() {
+        st.anchor = st.flow.anchor_item(st.top).and_then(|item| st.rows.get(item).copied());
+    } else {
+        st.anchor = st.rows.get(st.top).copied();
+    }
+}
+
+thread_local! {
+    static CHAR_HIGH: Cell<u16> = const { Cell::new(0) };
+    /// WM_CHARs generated from a result string already applied.
+    static IME_SKIP: Cell<usize> = const { Cell::new(0) };
+}
+
+fn mods_down() -> (bool, bool) {
+    let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
+    let ctrl = down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get());
+    let alt = down(VK_MENU.0);
+    (ctrl, alt)
+}
+
+fn on_char_unit(hwnd: HWND, unit: u16) {
+    crate::harness::note_char();
+    let skip = IME_SKIP.with(|cell| cell.get());
+    if skip > 0 {
+        IME_SKIP.with(|cell| cell.set(skip - 1));
         return;
     }
-    let before = with_state(hwnd, |st| {
-        let old_focus = st.focus;
-        let old_top = st.top;
-        let old_y = st.scroll_y;
-        let page = body_page(hwnd, st.dpi);
-        if st.grouped() {
-            ensure_flow(hwnd, st);
-            let step = (page as i32).saturating_sub(1).max(1);
-            match mv {
-                Move::PageDown => scroll_rows(st, step, page),
-                Move::PageUp => scroll_rows(st, -step, page),
-                _ => {
-                    let next = move_cursor(Cursor { focus: st.focus, top: st.focus }, st.rows.len(), page, mv);
-                    st.focus = next.focus;
-                    let visual = st.flow.detail_row_of_item(st.focus).unwrap_or(0);
-                    st.top = layout::reveal(visual, st.top, page, st.flow.detail_len());
-                    st.anchor = st.rows.get(st.focus).copied();
-                }
-            }
-        } else {
-            let next = move_cursor(Cursor { focus: st.focus, top: st.top }, st.rows.len(), page, mv);
-            st.focus = next.focus;
-            st.top = next.top;
-            st.anchor = st.rows.get(st.top).copied();
-        }
-        (old_top, old_focus, old_y)
-    });
-    if let Some((old_top, old_focus, old_y)) = before {
-        finish_scroll(hwnd, old_top, old_focus, old_y);
+    if (0xD800..=0xDBFF).contains(&unit) {
+        CHAR_HIGH.with(|cell| cell.set(unit));
+        return;
     }
+    let text = if (0xDC00..=0xDFFF).contains(&unit) {
+        let high = CHAR_HIGH.with(|cell| cell.replace(0));
+        if high == 0 {
+            return;
+        }
+        String::from_utf16_lossy(&[high, unit])
+    } else {
+        CHAR_HIGH.with(|cell| cell.set(0));
+        String::from_utf16_lossy(&[unit])
+    };
+    type_text(hwnd, &text);
+}
+
+fn on_ime_result(hwnd: HWND) {
+    let Some(text) = ime_result(hwnd) else { return };
+    if text.is_empty() {
+        return;
+    }
+    IME_SKIP.with(|cell| cell.set(text.encode_utf16().count()));
+    type_text(hwnd, &text);
+    crate::harness::note_char();
+}
+
+fn ime_result(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.0.is_null() {
+            return None;
+        }
+        let bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
+        if bytes <= 0 {
+            let _ = ImmReleaseContext(hwnd, himc);
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize) / 2 + 1];
+        let wrote = ImmGetCompositionStringW(himc, GCS_RESULTSTR, Some(buf.as_mut_ptr() as *mut _), bytes as u32);
+        let _ = ImmReleaseContext(hwnd, himc);
+        if wrote <= 0 {
+            return None;
+        }
+        let n = (wrote as usize) / 2;
+        Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]))
+    }
+}
+
+fn type_text(hwnd: HWND, typed: &str) {
+    let (ctrl, alt) = mods_down();
+    if ctrl || alt || typed.is_empty() || route::route(Gesture::TypeToFind) != Route::Handle {
+        return;
+    }
+    let now = super::keys::monotonic_ms();
+    let moved = with_state(hwnd, |st| {
+        let count = st.rows.len();
+        if count == 0 {
+            return None;
+        }
+        let focus = st.focus.min(count - 1);
+        let mut finder = std::mem::take(&mut st.finder);
+        let next = super::keys::seek(&mut finder, count, focus, typed, now, |index| {
+            let id = *st.rows.get(index)?;
+            st.model.as_ref()?.listing().name_units(id as usize)
+        });
+        st.finder = finder;
+        let Some(next) = next else { return None };
+        let old = (st.top, st.focus, st.scroll_y);
+        let before = st.sel.clone();
+        ensure_flow(hwnd, st);
+        st.focus = next;
+        reveal_view(hwnd, st, next);
+        pin_scroll_anchor(st);
+        if let Some(&id) = st.rows.get(next) {
+            select_focus(st, id, super::keys::Mods::Plain);
+        }
+        let mut dirty = diff_tokens(hwnd, st, &before);
+        dirty.push(Some(paint_token(st, old.1)));
+        dirty.push(Some(paint_token(st, next)));
+        Some((old, dirty))
+    });
+    let Some((old, dirty)) = moved.flatten() else { return };
+    finish_scroll(hwnd, old.0, old.1, old.2);
+    invalidate_rows(hwnd, &dirty, "focus");
     let _ = unsafe { UpdateWindow(hwnd) };
 }
 
@@ -1134,43 +1268,6 @@ fn reflow_icon(hwnd: HWND, st: &mut State) {
     st.top = grid::reflow_top(st.top, st.focus, st.rows.len(), g.grid.columns, g.page_rows);
     st.anchor = st.rows.get(st.top).copied();
     st.icon_force = true;
-}
-
-fn move_icon(hwnd: HWND, step: grid::Step) {
-    let before = with_state(hwnd, |st| {
-        let g = icon_geom(hwnd, st);
-        let old = (st.top, st.focus, st.scroll_y);
-        if st.grouped() {
-            ensure_flow(hwnd, st);
-            let last = st.rows.len().saturating_sub(1);
-            match step {
-                grid::Step::Left => {
-                    st.focus = st.focus.saturating_sub(1);
-                    st.scroll_y = st.flow.reveal_scroll(st.focus, st.scroll_y, g.body_h);
-                }
-                grid::Step::Right => {
-                    st.focus = st.focus.saturating_add(1).min(last);
-                    st.scroll_y = st.flow.reveal_scroll(st.focus, st.scroll_y, g.body_h);
-                }
-                grid::Step::Up => scroll_icon(st, -1, &g),
-                grid::Step::Down => scroll_icon(st, 1, &g),
-                grid::Step::PageUp => scroll_icon(st, -(g.page_rows as i32), &g),
-                grid::Step::PageDown => scroll_icon(st, g.page_rows as i32, &g),
-                grid::Step::Home => scroll_icon(st, i32::MIN / 4, &g),
-                grid::Step::End => scroll_icon(st, i32::MAX / 4, &g),
-            }
-            return old;
-        }
-        let focus = grid::move_item(st.focus, st.rows.len(), g.grid.columns, g.page_rows, step);
-        st.focus = focus;
-        st.top = grid::reveal_top(focus, st.top, st.rows.len(), g.grid.columns, g.page_rows);
-        st.anchor = st.rows.get(st.top).copied();
-        old
-    });
-    if let Some((old_top, old_focus, old_y)) = before {
-        finish_scroll(hwnd, old_top, old_focus, old_y);
-    }
-    let _ = unsafe { UpdateWindow(hwnd) };
 }
 
 fn on_mode_wheel(hwnd: HWND, delta: i32) {
@@ -1444,6 +1541,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            IME_SKIP.with(|cell| cell.set(0));
             let vk = wp.0 as u16;
             note_mod(vk, true);
             let down = |key: u16| GetKeyState(key as i32) < 0;
@@ -1457,6 +1555,16 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_KEYUP | WM_SYSKEYUP => {
             note_mod(wp.0 as u16, false);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_CHAR | WM_IME_CHAR => {
+            on_char_unit(hwnd, wp.0 as u16);
+            LRESULT(0)
+        }
+        WM_IME_COMPOSITION => {
+            if (lp.0 as u32) & GCS_RESULTSTR.0 != 0 {
+                on_ime_result(hwnd);
+            }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_SETFOCUS | WM_KILLFOCUS => {

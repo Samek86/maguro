@@ -9,15 +9,16 @@
 //!
 //! One UTF-8 JSON object per line, one JSON object back. Every object has
 //! `v` (protocol 1) and `ok`. Unknown commands return an error and do not
-//! crash. Commands run on the UI thread except `key`, which is posted to a
-//! window of this process, and `wait`, which polls `ready`.
+//! crash. Commands run on the UI thread except `key` and `char`, which are posted
+//! to a window of this process, and `wait`, which polls `ready`.
 //!
 //! ```text
 //! {"v":1,"cmd":"ready"}
 //! {"v":1,"cmd":"visible"}
 //! {"v":1,"cmd":"navigate","path":"C:\\work"}
 //! {"v":1,"cmd":"scroll","delta":-3}
-//! {"v":1,"cmd":"key","vk":34,"target":"list"}
+//! {"v":1,"cmd":"key","vk":40,"shift":true,"target":"list"}
+//! {"v":1,"cmd":"char","text":"사과"}
 //! {"v":1,"cmd":"shot","path":"C:\\temp\\list.png","target":"main"}
 //! ```
 
@@ -56,6 +57,7 @@ static NAME: OnceLock<Option<String>> = OnceLock::new();
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static KEY_VK: AtomicU32 = AtomicU32::new(0);
 static KEY_SEEN: AtomicBool = AtomicBool::new(false);
+static CHAR_DONE: AtomicU32 = AtomicU32::new(0);
 
 #[link(name = "user32")]
 extern "system" {
@@ -89,6 +91,14 @@ pub(crate) fn serve(main: HWND) {
     let Some(Some(name)) = NAME.get() else { return };
     let name = name.clone();
     let _ = std::thread::Builder::new().name("maguro-list-channel".into()).spawn(move || server(name));
+}
+
+/// A posted `WM_CHAR` reached the list. `char` waits until each one has been taken.
+pub(crate) fn note_char() {
+    if !armed() {
+        return;
+    }
+    CHAR_DONE.fetch_add(1, Ordering::Release);
 }
 
 /// The message loop saw a key for this process. Used so `key` can wait until
@@ -299,6 +309,7 @@ fn handle_line(line: &str) -> String {
     let cmd = value.get("cmd").and_then(|item| item.as_str()).unwrap_or("");
     let reply = match cmd {
         "key" => handle_key(&value),
+        "char" => handle_char(&value),
         "click" => handle_click(&value),
         "band" => handle_band(&value),
         "select-all" => handle_select_all(),
@@ -438,6 +449,49 @@ fn handle_key(value: &Value) -> String {
         return fail("the key was not dispatched");
     }
     finish(json!({"posted": true, "vk": vk, "target": target}))
+}
+
+fn handle_char(value: &Value) -> String {
+    let Some(text) = value.get("text").and_then(|item| item.as_str()).filter(|text| !text.is_empty()) else {
+        return fail("char needs text");
+    };
+    let hwnd = match list_from_info() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    if !hwnd_owned(hwnd) {
+        return fail("the target window is not part of this process");
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let before = CHAR_DONE.load(Ordering::Acquire);
+    // VK_PACKET carries no character. WM_CHAR is the typed text, including
+    // Hangul and kana. The key messages bracket it the way a real key does.
+    const VK_PACKET: u16 = 0xE7;
+    let mut ok = true;
+    let mut post = |msg: u32, key: u16| {
+        ok &= unsafe { PostMessageW(Some(hwnd), msg, WPARAM(key as usize), LPARAM(1)).is_ok() };
+    };
+    post(WM_KEYDOWN, VK_PACKET);
+    for unit in &units {
+        post(WM_CHAR, *unit);
+    }
+    post(WM_KEYUP, VK_PACKET);
+    if !ok {
+        return fail("the character could not be posted");
+    }
+    let want = before.saturating_add(units.len() as u32);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        if CHAR_DONE.load(Ordering::Acquire) >= want {
+            return settle_state();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if CHAR_DONE.load(Ordering::Acquire) >= want {
+        settle_state()
+    } else {
+        fail("the character was not dispatched")
+    }
 }
 
 fn hwnd_from_info(info: &str, target: &str) -> std::result::Result<HWND, String> {

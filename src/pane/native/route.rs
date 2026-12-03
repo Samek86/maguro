@@ -31,14 +31,22 @@ pub(crate) enum Route {
     Handle,
 }
 
+/// Copy, cut, paste, rename, and delete stay with the app handler. The
+/// keyboard does not open the Explorer list for them.
+pub(crate) fn leaves_to_app(gesture: Gesture) -> bool {
+    const APP: [Gesture; 5] = [Gesture::Rename, Gesture::Delete, Gesture::Copy, Gesture::Cut, Gesture::Paste];
+    APP.contains(&gesture) && route(gesture) == Route::Fallback
+}
+
 pub(crate) fn route(gesture: Gesture) -> Route {
     match gesture {
         // Activate is handled here: double-click and Enter call the same
         // navigate and file-open paths as the Explorer list.
-        // Select-all is handled here. Copy, cut, paste, and the rest still
-        // open the Explorer list for that gesture.
-        Gesture::RightClick | Gesture::DragStart | Gesture::Rename | Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste | Gesture::TypeToFind => Route::Fallback,
-        Gesture::SelectAll => Route::Handle,
+        // Select-all and type-to-find are handled here. Copy, cut, paste,
+        // rename, and delete stay with the app key handler; the keyboard does
+        // not open the Explorer list for them.
+        Gesture::RightClick | Gesture::DragStart | Gesture::Rename | Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste => Route::Fallback,
+        Gesture::SelectAll | Gesture::TypeToFind => Route::Handle,
         Gesture::Scroll | Gesture::Header | Gesture::Wheel | Gesture::Activate => Route::Handle,
     }
 }
@@ -72,12 +80,12 @@ mod tests {
             Gesture::Copy,
             Gesture::Cut,
             Gesture::Paste,
-            Gesture::TypeToFind,
         ];
         for gesture in fallback {
             assert_eq!(route(gesture), Route::Fallback, "{gesture:?}");
         }
         assert_eq!(route(Gesture::SelectAll), Route::Handle);
+        assert_eq!(route(Gesture::TypeToFind), Route::Handle);
         assert_eq!(route(Gesture::Scroll), Route::Handle);
         assert_eq!(route(Gesture::Header), Route::Handle);
         assert_eq!(route(Gesture::Wheel), Route::Handle);
