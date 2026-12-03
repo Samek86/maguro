@@ -42,10 +42,10 @@ pub(crate) fn route(gesture: Gesture) -> Route {
         // Activate is handled here: double-click and Enter call the same
         // navigate and file-open paths as the Explorer list.
         // Right-click opens the shell menu from this selection. Copy, cut,
-        // paste, and delete use this selection and do not reach the hidden
-        // Explorer list. Rename and drag still fall back.
-        Gesture::DragStart | Gesture::Rename => Route::Fallback,
-        Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste => Route::Handle,
+        // paste, delete, and drag-out use this selection and do not reach the
+        // hidden Explorer list. Rename still falls back.
+        Gesture::Rename => Route::Fallback,
+        Gesture::DragStart | Gesture::Delete | Gesture::Copy | Gesture::Cut | Gesture::Paste => Route::Handle,
         Gesture::RightClick => Route::Handle,
         Gesture::SelectAll | Gesture::TypeToFind => Route::Handle,
         Gesture::Scroll | Gesture::Header | Gesture::Wheel | Gesture::Activate => Route::Handle,
@@ -73,10 +73,10 @@ mod tests {
 
     #[test]
     fn fallback_routing_matches_the_unsupported_set() {
-        let fallback = [Gesture::DragStart, Gesture::Rename];
-        for gesture in fallback {
-            assert_eq!(route(gesture), Route::Fallback, "{gesture:?}");
-        }
+        assert_eq!(route(Gesture::Rename), Route::Fallback);
+        assert!(leaves_to_app(Gesture::Rename));
+        assert_eq!(route(Gesture::DragStart), Route::Handle);
+        assert!(!leaves_to_app(Gesture::DragStart));
         for gesture in [Gesture::Delete, Gesture::Copy, Gesture::Cut, Gesture::Paste] {
             assert_eq!(route(gesture), Route::Handle, "{gesture:?}");
             assert!(!leaves_to_app(gesture), "{gesture:?}");

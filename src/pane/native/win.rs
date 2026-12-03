@@ -1632,7 +1632,8 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            on_move(hwnd, xy(lp), (wp.0 as u32) & MK_LBUTTON.0 != 0);
+            let flags = wp.0 as u32;
+            on_move(hwnd, xy(lp), flags & MK_LBUTTON.0 != 0, flags & MK_RBUTTON.0 != 0);
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
@@ -1670,6 +1671,10 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            // A right-button drag owns this release. The item menu stays closed.
+            if super::drag::busy() {
+                return LRESULT(0);
+            }
             if route::route(Gesture::RightClick) == Route::Handle {
                 on_right_up(hwnd, xy(lp));
             } else if let Some(pane) = with_state(hwnd, |st| st.pane) {
@@ -2743,8 +2748,11 @@ fn child_path(st: &State, view: usize) -> Option<(String, bool)> {
     Some((path, dir))
 }
 
-fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
-    let mut fallback_pane = None;
+fn on_move(hwnd: HWND, (x, y): (i32, i32), left: bool, right: bool) {
+    if super::drag::busy() {
+        return;
+    }
+    let mut drag_out: Option<(String, Vec<String>, u32)> = None;
     let mut resize = false;
     let mut warm_path = None;
     let mut rows = Vec::new();
@@ -2761,11 +2769,15 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
             }
             return;
         }
-        if button {
+        if left || right {
             let slop = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
+            if left {
             match st.pointer.move_to(x, y, true, slop) {
                 Effect::DragOut => {
-                    fallback_pane = Some(st.pane);
+                    // The whole selection, in view order. A plain click on a
+                    // selected row has not cleared the others yet.
+                    let paths = selected_paths_of(st, 1_000_000).into_iter().map(|(path, _)| path).collect();
+                    drag_out = Some((st.path.clone(), paths, MK_LBUTTON.0));
                     return;
                 }
                 Effect::BandStart => {
@@ -2789,6 +2801,15 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
                     }
                 }
                 _ => {}
+            }
+            } else if let Some(press) = st.right.as_ref() {
+                if select::right_drag(press.place, x - press.x, y - press.y, slop) {
+                    let paths = selected_paths_of(st, 1_000_000).into_iter().map(|(path, _)| path).collect();
+                    st.right = None;
+                    st.pointer.begin_drag();
+                    drag_out = Some((st.path.clone(), paths, MK_RBUTTON.0));
+                    return;
+                }
             }
         }
         let hit = hit_of(hwnd, st, x, y);
@@ -2817,9 +2838,25 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
             }
         }
     });
-    if let Some(pane) = fallback_pane {
-        if route::route(Gesture::DragStart) == Route::Fallback {
-            unsafe { fallback(pane) };
+    if let Some((folder, paths, button)) = drag_out {
+        // The drawn list owns this gesture. Explorer is not opened for it.
+        if route::route(Gesture::DragStart) != Route::Handle {
+            with_state(hwnd, |st| st.pointer.finish_drag());
+            unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+            return;
+        }
+        // SHDoDragDrop takes the pointer. Capture from the click would keep it.
+        unsafe { let _ = ReleaseCapture(); }
+        let origin = POINT { x: (x - 24).max(0), y: (y - 16).max(0) };
+        let span = SIZE { cx: 200, cy: 36 };
+        let report = if paths.is_empty() {
+            super::drag::DragReport { entered: false, image: false, count: 0, width: 0, height: 0, pixels: Vec::new() }
+        } else {
+            unsafe { super::drag::begin(&folder, &paths, hwnd, origin, span, button) }
+        };
+        with_state(hwnd, |st| st.pointer.finish_drag());
+        if !report.entered {
+            unsafe { let _ = MessageBeep(MB_ICONWARNING); }
         }
         return;
     }
@@ -2894,13 +2931,18 @@ fn screen_of(hwnd: HWND, x: i32, y: i32) -> POINT {
 fn on_right_down(hwnd: HWND, (x, y): (i32, i32), wp: u32) {
     let shift = shift_click(wp);
     let mut rows = Vec::new();
+    let mut capture = false;
     with_state(hwnd, |st| {
         let hit = hit_of(hwnd, st, x, y);
         let (place, view) = place_of(st, hit);
         let effect = select::click_menu(place);
         rows = apply_menu_select(hwnd, st, effect, view);
         st.right = Some(RightPress { x, y, shift, place });
+        capture = matches!(place, select::ClickPlace::Item { .. });
     });
+    if capture {
+        unsafe { let _ = SetCapture(hwnd); }
+    }
     if !rows.is_empty() {
         invalidate_rows(hwnd, &rows, "select");
         let _ = unsafe { UpdateWindow(hwnd) };
@@ -4831,6 +4873,35 @@ pub(crate) fn channel_mode(hwnd: HWND, name: &str) -> std::result::Result<Channe
     apply_mode(hwnd, mode);
     flush_list(hwnd);
     channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+/// Harness drag. The source cancels before any drop target is entered, so the
+/// pointer on the desktop cannot receive the files.
+pub(crate) struct HarnessDrag {
+    pub image: bool,
+    pub count: usize,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+pub(crate) fn channel_drag(hwnd: HWND) -> std::result::Result<HarnessDrag, String> {
+    let pack = with_state(hwnd, |st| {
+        let paths: Vec<String> = selected_paths_of(st, 1_000_000).into_iter().map(|(path, _)| path).collect();
+        let at = item_center(hwnd, st, st.focus).unwrap_or((8, 24));
+        (st.path.clone(), paths, at)
+    })
+    .ok_or_else(|| "native list is not showing".to_string())?;
+    if pack.1.is_empty() {
+        return Err("nothing is selected".to_string());
+    }
+    let (x, y) = pack.2;
+    let report = unsafe { super::drag::begin(&pack.0, &pack.1, hwnd, POINT { x: (x - 24).max(0), y: (y - 16).max(0) }, SIZE { cx: 200, cy: 36 }, 0) };
+    if !report.entered {
+        return Err("the drag could not start".to_string());
+    }
+    with_state(hwnd, |st| st.pointer.finish_drag());
+    Ok(HarnessDrag { image: report.image, count: report.count, width: report.width, height: report.height, pixels: report.pixels })
 }
 
 pub(crate) fn channel_view(hwnd: HWND) -> Option<ChannelView> {
