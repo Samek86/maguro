@@ -335,6 +335,40 @@ pub(crate) fn cell_rect(index: usize, top: usize, g: &Grid, client_w: i32, clien
 /// Invalidate box for one cell. Grown by about 2 DIP so the rounded fill is not clipped.
 pub(crate) fn dirty_rect(index: usize, top: usize, g: &Grid, client_w: i32, client_h: i32, inflate: i32) -> Option<PxRect> {
     let body = cell_rect(index, top, g, client_w, client_h)?;
+    inflate_rect(body, client_w, client_h, inflate)
+}
+
+/// Geometric cell of `index`, including a slot past `count`.
+/// `cell_rect` refuses those so a paint cannot draw an item there. This rect is only for clearing one.
+pub(crate) fn slot_rect(index: usize, top: usize, columns: usize, cell_w: i32, cell_h: i32, client_w: i32, client_h: i32) -> Option<PxRect> {
+    let columns = columns.max(1);
+    if cell_w <= 0 || cell_h <= 0 || client_w <= 0 || client_h <= 0 {
+        return None;
+    }
+    let (row, col) = cell_of(index, columns);
+    let top_row = top / columns;
+    if row < top_row || col >= columns {
+        return None;
+    }
+    let y = (row - top_row) as i32 * cell_h;
+    if y >= client_h {
+        return None;
+    }
+    let x = col as i32 * cell_w;
+    if x >= client_w {
+        return None;
+    }
+    let bottom = y.saturating_add(cell_h).min(client_h);
+    let right = x.saturating_add(cell_w).min(client_w);
+    (bottom > y && right > x).then_some(PxRect { left: x, top: y, right, bottom })
+}
+
+/// Same inflate as `dirty_rect`, for a slot that no longer holds an item.
+pub(crate) fn slot_dirty(index: usize, top: usize, columns: usize, cell_w: i32, cell_h: i32, client_w: i32, client_h: i32, inflate: i32) -> Option<PxRect> {
+    inflate_rect(slot_rect(index, top, columns, cell_w, cell_h, client_w, client_h)?, client_w, client_h, inflate)
+}
+
+fn inflate_rect(body: PxRect, client_w: i32, client_h: i32, inflate: i32) -> Option<PxRect> {
     let inf = inflate.max(0);
     let top = body.top.saturating_sub(inf).max(0);
     let bottom = body.bottom.saturating_add(inf).min(client_h);
@@ -347,6 +381,44 @@ pub(crate) fn dirty_rect(index: usize, top: usize, g: &Grid, client_w: i32, clie
         right: body.right.saturating_add(inf).min(client_w.saturating_add(inf)),
         bottom,
     })
+}
+
+/// Item indexes that were on screen and are past `new_count`.
+/// A paint fills these slots with the list background and does not draw an item in them.
+/// `columns` is 1 for a details or list row.
+pub(crate) fn vacated(old_count: usize, new_count: usize, top: usize, columns: usize, body_h: i32, cell_h: i32) -> Vec<usize> {
+    if new_count >= old_count {
+        return Vec::new();
+    }
+    let seen = visible_range(top, body_h, cell_h, columns, old_count);
+    (new_count.max(seen.start)..old_count.min(seen.end)).collect()
+}
+
+/// Items next to a vacated slot. A 2 DIP inflate overlaps them, so they are redrawn with the clear.
+pub(crate) fn adjacent(index: usize, columns: usize, count: usize) -> Vec<usize> {
+    let columns = columns.max(1);
+    if count == 0 {
+        return Vec::new();
+    }
+    let (row, col) = cell_of(index, columns);
+    let mut out = Vec::new();
+    for dr in -1isize..=1 {
+        for dc in -1isize..=1 {
+            if dr == 0 && dc == 0 {
+                continue;
+            }
+            let r = row as isize + dr;
+            let c = col as isize + dc;
+            if r < 0 || c < 0 || c as usize >= columns {
+                continue;
+            }
+            let item = index_of(r as usize, c as usize, columns);
+            if item < count {
+                out.push(item);
+            }
+        }
+    }
+    out
 }
 
 /// Pixel shift of a vertical scroll, when both ends sit on a row boundary.
@@ -522,5 +594,42 @@ mod tests {
         assert_eq!(parse("Extra-Large"), Some(Mode::ExtraLarge));
         assert_eq!(crate::LIST_ICON_GAP_DIP, 8);
         assert_eq!(crate::LIST_PAD_X_DIP, 12);
+    }
+
+    #[test]
+    fn a_shrink_visits_only_the_remaining_cells_and_the_extra_slot_is_empty() {
+        let columns = 4;
+        let old_count = 4;
+        let new_count = 3;
+        let seen = visible_range(0, 400, 160, columns, new_count);
+        let visits: Vec<usize> = (seen.start..seen.end).collect();
+        assert_eq!(visits, vec![0, 1, 2]);
+        assert_eq!(visits.len(), new_count);
+        let empty = vacated(old_count, new_count, 0, columns, 400, 160);
+        assert_eq!(empty, vec![3]);
+        assert!(!visits.contains(&3));
+        let grid = layout(Mode::Large, 96, 800, new_count);
+        assert_eq!(grid.count, new_count);
+        assert!(cell_rect(3, 0, &grid, 800, 400).is_none());
+        let slot = slot_rect(3, 0, columns, grid.cell_w, grid.cell_h, 800, 400).expect("empty slot");
+        assert!(slot.right > slot.left && slot.bottom > slot.top);
+        let old_names = vec!["four".into(), "one".into(), "three".into(), "two".into()];
+        let new_names = vec!["four".into(), "three".into(), "two".into()];
+        let plan = super::super::delta::paint_plan(&old_names, &new_names, 0, 0, 8, &[]);
+        assert!(!plan.full);
+        assert!(!plan.rows.contains(&3));
+        assert!(plan.rows.iter().all(|index| *index < new_count));
+        // Details and list use one column. The row past the new count is the empty slot.
+        let detail = visible_range(0, 800, 28, 1, 6);
+        assert_eq!(detail.end - detail.start, 6);
+        assert!(!((detail.start..detail.end).contains(&6)));
+        assert_eq!(vacated(7, 6, 0, 1, 800, 28), vec![6]);
+        let row = slot_rect(6, 0, 1, 800, 28, 800, 800).expect("detail slot");
+        assert_eq!(row.top, 6 * 28);
+        // A tail that is scrolled off is not a slot to clear.
+        assert!(vacated(100, 99, 0, columns, 320, 160).is_empty());
+        // Small (tile) and medium use the same grid math.
+        assert_eq!(vacated(8, 7, 0, layout(Mode::Small, 96, 800, 7).columns, 400, 28).len(), 1);
+        assert_eq!(vacated(8, 7, 0, layout(Mode::Medium, 96, 800, 7).columns, 400, 104).len(), 1);
     }
 }

@@ -133,6 +133,8 @@ struct State {
     group_us: u64,
     /// Strips a grouped icon blit did not fully contain.
     pending_partials: Vec<PxRect>,
+    /// Cells that held an item and do not after the count dropped. The next paint fills them and draws no item.
+    pending_clear: Vec<PxRect>,
     /// Focus and scroll for the folder that is about to appear.
     recall: Option<open::Recall>,
     /// What the last button-down hit, so a header double-click cannot open a row.
@@ -203,6 +205,7 @@ impl State {
             hot_group: None,
             group_us: 0,
             pending_partials: Vec::new(),
+            pending_clear: Vec::new(),
             recall: None,
             down: None,
             right: None,
@@ -3929,6 +3932,31 @@ fn invalidate_header(hwnd: HWND, why: &'static str) {
     unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
 }
 
+fn invalidate_clears(hwnd: HWND, rects: &[PxRect]) {
+    if rects.is_empty() {
+        return;
+    }
+    let skip = with_state(hwnd, |st| {
+        if st.paint_all {
+            return true;
+        }
+        mark_paint(st, "data", false);
+        false
+    })
+    .unwrap_or(true);
+    if skip {
+        return;
+    }
+    counters::note_invalidate();
+    for rect in rects {
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            continue;
+        }
+        let band = RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+        unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+    }
+}
+
 fn invalidate_rows(hwnd: HWND, rows: &[Option<usize>], why: &'static str) {
     let Some(rc) = client_box(hwnd) else { return };
     let rects = with_state(hwnd, |st| {
@@ -4411,6 +4439,13 @@ fn paint(hwnd: HWND) {
             if let Some(rect) = st.pointer.band_rect() {
                 clips.push(PxRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom });
             }
+            for rect in std::mem::take(&mut st.pending_clear) {
+                if rect.right > rect.left && rect.bottom > rect.top && !clips.contains(&rect) {
+                    clips.push(rect);
+                }
+            }
+        } else {
+            st.pending_clear.clear();
         }
         let frame = build_frame(hwnd, st, rc.right, rc.bottom, &rows);
         (frame, clips, all, header, why, rows.len())
@@ -5550,7 +5585,53 @@ fn install_kept(hwnd: HWND, st: &mut State, model: ListModel, carried: Option<de
         full = true;
         rows.clear();
     }
+    let shrunk = new_names.len() < old_names.len();
+    if full {
+        st.pending_clear.clear();
+    } else if shrunk && grouped {
+        full = true;
+        rows.clear();
+        st.pending_clear.clear();
+    } else if shrunk {
+        note_vacated(hwnd, st, old_names.len(), new_names.len(), &mut rows);
+    }
     watch::DeltaPaint { full, rows, refresh, dropped, path: st.path.clone() }
+}
+
+/// Remember on-screen slots that the count drop emptied, and redraw the cells their inflate overlaps.
+fn note_vacated(hwnd: HWND, st: &mut State, old_count: usize, new_count: usize, rows: &mut Vec<usize>) {
+    let Some(rc) = client_box(hwnd) else { return };
+    let m = metrics(st.dpi);
+    let (indexes, columns) = if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let indexes = grid::vacated(old_count, new_count, st.top, g.grid.columns, g.body_h, g.grid.cell_h);
+        for index in &indexes {
+            if let Some(rect) = grid::slot_dirty(*index, st.top, g.grid.columns, g.grid.cell_w, g.grid.cell_h, rc.right, rc.bottom, m.inflate) {
+                if !st.pending_clear.contains(&rect) {
+                    st.pending_clear.push(rect);
+                }
+            }
+        }
+        (indexes, g.grid.columns)
+    } else {
+        let body = (rc.bottom - m.header_h).max(0);
+        let indexes = grid::vacated(old_count, new_count, st.top, 1, body, m.row_h);
+        for index in &indexes {
+            if let Some(rect) = row_invalidate_rect(*index, st.top, &m, rc.right, rc.bottom) {
+                if !st.pending_clear.contains(&rect) {
+                    st.pending_clear.push(rect);
+                }
+            }
+        }
+        (indexes, 1)
+    };
+    for index in indexes {
+        for near in grid::adjacent(index, columns, new_count) {
+            if !rows.contains(&near) {
+                rows.push(near);
+            }
+        }
+    }
 }
 
 fn row_names(st: &State) -> Vec<String> {
@@ -5607,10 +5688,15 @@ fn present_delta(hwnd: HWND, paint: watch::DeltaPaint) {
     icons::forget(&paint.path, &paint.refresh);
     thumbs::forget(&paint.path, &paint.dropped);
     if paint.full {
+        with_state(hwnd, |st| st.pending_clear.clear());
         invalidate_full(hwnd, "data");
-    } else if !paint.rows.is_empty() {
-        let rows: Vec<Option<usize>> = paint.rows.into_iter().map(Some).collect();
-        invalidate_rows(hwnd, &rows, "data");
+    } else {
+        let clears = with_state(hwnd, |st| st.pending_clear.clone()).unwrap_or_default();
+        if !paint.rows.is_empty() {
+            let rows: Vec<Option<usize>> = paint.rows.into_iter().map(Some).collect();
+            invalidate_rows(hwnd, &rows, "data");
+        }
+        invalidate_clears(hwnd, &clears);
     }
     let refresh = paint.refresh;
     let wanted = with_state(hwnd, |st| {
