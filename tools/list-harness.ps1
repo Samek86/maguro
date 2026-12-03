@@ -103,6 +103,20 @@ function Convert-Command([string]$CommandName, [string]$RawJson, [string]$ShotPa
         $body.cmd = 'open'
         $body.index = [int]$CommandName.Substring(5).Trim()
     }
+    if ($CommandName -like 'key *') {
+        $parts = @($CommandName.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
+        if ($parts.Count -lt 2) { throw 'key needs a virtual-key code' }
+        $body.cmd = 'key'
+        $body.vk = [int]$parts[1]
+        $body.shift = $parts -contains 'shift'
+        $body.ctrl = $parts -contains 'ctrl'
+        $body.alt = $parts -contains 'alt'
+        $body.target = 'list'
+    }
+    if ($CommandName -like 'char *') {
+        $body.cmd = 'char'
+        $body.text = $CommandName.Substring(5)
+    }
     if ($CommandName -like 'click *') {
         $parts = @($CommandName.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
         $body.cmd = 'click'

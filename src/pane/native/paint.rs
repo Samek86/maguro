@@ -656,8 +656,8 @@ impl Renderer {
             // Fill only. A clipped accent strip here left a bar on the rounded edge.
             unsafe { self.target.FillRoundedRectangle(&rr, fill) };
         }
-        if focused {
-            self.focus_outline(&rr, focus_live);
+        if focused && focus_live {
+            self.focus_outline(&rr, true);
         }
     }
 
@@ -932,8 +932,8 @@ impl Renderer {
         if let Some(fill) = self.look_brush(look) {
             unsafe { self.target.FillRoundedRectangle(&rr, fill) };
         }
-        if focused {
-            self.focus_outline(&rr, focus_live);
+        if focused && focus_live {
+            self.focus_outline(&rr, true);
         }
     }
 

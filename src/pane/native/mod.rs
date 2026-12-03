@@ -6,6 +6,7 @@
 
 mod counters;
 mod delta;
+mod keys;
 mod select;
 #[cfg(test)]
 pub(crate) use select::{F_FOCUS, F_OTHERS, F_SELECT, F_VISIBLE};
