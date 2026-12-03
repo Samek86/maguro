@@ -2844,6 +2844,7 @@ struct RenameEdit {
     edit: isize,
     list: isize,
     path: String,
+    font: isize,
     closing: bool,
 }
 
@@ -2854,24 +2855,61 @@ pub(crate) fn rename_capture(hwnd: HWND) -> bool {
     RENAME.lock().unwrap_or_else(|err| err.into_inner()).as_ref().is_some_and(|rename| rename.edit == hwnd.0 as isize)
 }
 
+pub(crate) fn rename_hwnd() -> Option<HWND> {
+    let bits = RENAME.lock().unwrap_or_else(|err| err.into_inner()).as_ref().map(|rename| rename.edit)?;
+    Some(HWND(bits as *mut _))
+}
+
+/// The edit, in the list's client coordinates. `None` when it is closed.
+pub(crate) fn rename_state(list: HWND) -> serde_json::Value {
+    let guard = RENAME.lock().unwrap_or_else(|err| err.into_inner());
+    let Some(rename) = guard.as_ref() else {
+        return serde_json::json!({"open": false, "text": "", "rect": serde_json::Value::Null, "sel": [0, 0]});
+    };
+    if !list.0.is_null() && rename.list != list.0 as isize {
+        return serde_json::json!({"open": false, "text": "", "rect": serde_json::Value::Null, "sel": [0, 0]});
+    }
+    let edit = HWND(rename.edit as *mut _);
+    let text = edit_text(edit);
+    let (sel0, sel1) = edit_sel(edit);
+    let rect = edit_client_rect(list, edit);
+    serde_json::json!({
+        "open": true,
+        "text": text,
+        "rect": rect,
+        "sel": [sel0, sel1],
+    })
+}
+
 pub(crate) fn begin_rename(pane: usize) {
     let hwnd = list_hwnd(pane);
     if hwnd.0.is_null() {
         return;
     }
     dismiss_rename(false);
-    let Some((path, name, rect)) = with_state(hwnd, |st| {
+    let prep = with_state(hwnd, |st| {
         if st.sel.count_order(&st.rows) != 1 {
             return None;
         }
         let view = (0..st.rows.len()).find(|view| row_selected(st, *view))?;
+        reveal_view(hwnd, st, view);
         let (path, _) = child_path(st, view)?;
-        let name = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        let rect = name_edit_rect(hwnd, st, view)?;
-        Some((path, name, rect))
+        let name = std::path::Path::new(&path).file_name().and_then(|item| item.to_str()).unwrap_or("").to_string();
+        Some((path, name, st.dpi, view))
     })
-    .flatten()
-    else {
+    .flatten();
+    let Some((path, name, dpi, view)) = prep else {
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    };
+    let font = list_edit_font(dpi);
+    if font.0.is_null() {
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    }
+    let text_w = text_width(font, &name);
+    let Some(rect) = with_state(hwnd, |st| name_edit_rect(hwnd, st, view, text_w)).flatten() else {
+        unsafe { let _ = DeleteObject(font.into()); }
         unsafe { let _ = MessageBeep(MB_ICONWARNING); }
         return;
     };
@@ -2884,37 +2922,85 @@ pub(crate) fn begin_rename(pane: usize) {
             WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             x,
             y,
-            w.max(40),
-            h.max(16),
+            w.max(8),
+            h.max(1),
             Some(hwnd),
             None,
             None,
             None,
         );
-        let Ok(edit) = edit else { return };
-        let font = GetStockObject(DEFAULT_GUI_FONT);
-        if !font.0.is_null() {
-            let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-        }
+        let Ok(edit) = edit else {
+            let _ = DeleteObject(font.into());
+            return;
+        };
+        let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         let _ = SetWindowSubclass(edit, Some(rename_proc), RENAME_SUB, 0);
+        *RENAME.lock().unwrap_or_else(|err| err.into_inner()) = Some(RenameEdit {
+            edit: edit.0 as isize,
+            list: hwnd.0 as isize,
+            path,
+            font: font.0 as isize,
+            closing: false,
+        });
+        let _ = SetFocus(Some(edit));
         let (start, end) = select::rename_selection(&name);
         let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(start as usize)), Some(LPARAM(end as isize)));
-        *RENAME.lock().unwrap_or_else(|err| err.into_inner()) = Some(RenameEdit { edit: edit.0 as isize, list: hwnd.0 as isize, path, closing: false });
-        let _ = SetFocus(Some(edit));
     }
 }
 
-fn name_edit_rect(hwnd: HWND, st: &State, view: usize) -> Option<(i32, i32, i32, i32)> {
+fn list_edit_font(dpi: i32) -> HFONT {
+    let px = (crate::LIST_FONT_BODY * dpi.max(96) / 96).max(1);
+    unsafe { CreateFontIndirectW(&crate::ui::logfont(crate::ui_face(), px)) }
+}
+
+fn text_width(font: HFONT, text: &str) -> i32 {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let dc = GetDC(None);
+        let old = SelectObject(dc, font.into());
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
+        let _ = SelectObject(dc, old);
+        ReleaseDC(None, dc);
+        size.cx.max(0)
+    }
+}
+
+fn name_edit_rect(hwnd: HWND, st: &State, view: usize, text_w: i32) -> Option<(i32, i32, i32, i32)> {
     let m = metrics(st.dpi);
+    let font_px = (crate::LIST_FONT_BODY * st.dpi.max(96) / 96).max(1);
     if st.icon() {
-        let (x, y) = item_center(hwnd, st, view)?;
-        return Some((x - 70, y, 140, m.row_h));
+        let (client_w, _) = client_size(hwnd);
+        let g = icon_geom(hwnd, st);
+        let (cell_x, cell_y) = if st.grouped() {
+            let (x, y) = st.flow.item_origin(view)?;
+            (x, y.saturating_sub(st.scroll_y))
+        } else {
+            let rect = grid::cell_rect(view, st.top, &g.grid, client_w, client_size(hwnd).1)?;
+            (rect.left, rect.top)
+        };
+        let pad = m.pad_x.min(g.grid.cell_w / 4).max(1);
+        if g.grid.lines <= 1 {
+            let text_x = cell_x + pad + g.grid.icon + m.icon_gap;
+            let text_right = cell_x + g.grid.cell_w - pad;
+            return Some(select::detail_edit_box(cell_y, g.grid.cell_h, text_x, text_right));
+        }
+        let gap = (m.icon_gap / 2).max(1);
+        let label_y = grid::label_top(cell_y, pad, g.grid.icon, gap);
+        let (mut x, y, mut w, h) = select::icon_edit_box(cell_x, g.grid.cell_w, label_y, text_w, font_px, 8);
+        if x < 0 {
+            x = 0;
+        }
+        if client_w > 0 && x + w > client_w {
+            w = (client_w - x).max(8);
+        }
+        return Some((x, y, w, h));
     }
     let visual = if st.grouped() { st.flow.detail_row_of_item(view).unwrap_or(view) } else { view };
     let top = m.header_h + (visual as i32 - st.top as i32) * m.row_h;
-    let x = m.pad_x + m.icon + m.icon_gap - st.scroll_x;
-    let w = st.widths[0] - m.pad_x - m.icon - m.icon_gap;
-    Some((x.max(0), top + 1, w.max(40), (m.row_h - 2).max(16)))
+    let text_x = m.pad_x + m.icon + m.icon_gap - st.scroll_x;
+    let text_right = st.widths[0] - m.pad_x - st.scroll_x;
+    Some(select::detail_edit_box(top, m.row_h, text_x.max(0), text_right.max(text_x + 8)))
 }
 
 fn dismiss_rename(commit: bool) {
@@ -2934,6 +3020,9 @@ fn dismiss_rename(commit: bool) {
         let _ = DestroyWindow(edit);
     }
     let Some(rename) = owned else { return };
+    if rename.font != 0 {
+        unsafe { let _ = DeleteObject(HFONT(rename.font as *mut _).into()); }
+    }
     unsafe { let _ = SetFocus(Some(HWND(rename.list as *mut _))); }
     if !commit {
         return;
@@ -2955,6 +3044,29 @@ fn edit_text(edit: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.min(buf.len())])
 }
 
+fn edit_sel(edit: HWND) -> (i32, i32) {
+    let mut start = 0u32;
+    let mut end = 0u32;
+    unsafe {
+        let _ = SendMessageW(edit, 0x00B0, Some(WPARAM(&mut start as *mut u32 as usize)), Some(LPARAM(&mut end as *mut u32 as isize)));
+    }
+    (start as i32, end as i32)
+}
+
+fn edit_client_rect(list: HWND, edit: HWND) -> serde_json::Value {
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(edit, &mut rc).is_err() } {
+        return serde_json::json!({"x": 0, "y": 0, "w": 0, "h": 0});
+    }
+    let mut origin = POINT { x: rc.left, y: rc.top };
+    let mut far = POINT { x: rc.right, y: rc.bottom };
+    unsafe {
+        let _ = ScreenToClient(list, &mut origin);
+        let _ = ScreenToClient(list, &mut far);
+    }
+    serde_json::json!({"x": origin.x, "y": origin.y, "w": far.x - origin.x, "h": far.y - origin.y})
+}
+
 unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     match msg {
         WM_KEYDOWN if wp.0 as u16 == VK_RETURN.0 => {
@@ -2964,6 +3076,10 @@ unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
             dismiss_rename(false);
             LRESULT(0)
+        }
+        WM_CHAR => {
+            crate::harness::note_char();
+            DefSubclassProc(hwnd, msg, wp, lp)
         }
         WM_KILLFOCUS => {
             dismiss_rename(true);
@@ -4708,6 +4824,7 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
             "anchor": anchor_view(st).map(|index| serde_json::json!(index)).unwrap_or(serde_json::Value::Null),
             "anchor_name": anchor_name(st).map(|name| serde_json::json!(name)).unwrap_or(serde_json::Value::Null),
             "menu": crate::context_menu_state(),
+            "rename": rename_state(hwnd),
         })
     })
 }

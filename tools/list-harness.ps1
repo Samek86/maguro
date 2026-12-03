@@ -146,6 +146,7 @@ function Convert-Command([string]$CommandName, [string]$RawJson, [string]$ShotPa
         $body.y2 = [int]$parts[4]
         $body.ctrl = $parts -contains 'ctrl'
     }
+    if ($CommandName -eq 'rename') { $body.cmd = 'rename' }
     if ($CommandName -eq 'select-all') { $body.cmd = 'select-all' }
     if ($CommandName -eq 'clear') { $body.cmd = 'clear' }
     if ($CommandName -eq 'shot') {

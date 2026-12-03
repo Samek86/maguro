@@ -547,6 +547,24 @@ pub(crate) fn rename_selection(name: &str) -> (i32, i32) {
     (0, stem.map(|index| index as i32).unwrap_or(end))
 }
 
+/// Details rename box. `text_x` is the name's left edge, past the icon.
+/// The box is that row, and only the name cell.
+pub(crate) fn detail_edit_box(row_y: i32, row_h: i32, text_x: i32, text_right: i32) -> (i32, i32, i32, i32) {
+    let w = (text_right - text_x).max(8);
+    (text_x, row_y, w, row_h.max(1))
+}
+
+/// Icon-view rename box. Width follows the measured name. It is centred on the
+/// cell and starts at the label, under the icon.
+pub(crate) fn icon_edit_box(cell_x: i32, cell_w: i32, label_y: i32, text_px: i32, font_px: i32, side: i32) -> (i32, i32, i32, i32) {
+    let side = side.max(0);
+    let font_px = font_px.max(1);
+    let w = text_px.saturating_add(side.saturating_mul(2)).max(font_px.saturating_mul(2)).max(8);
+    let x = cell_x + (cell_w - w) / 2;
+    let h = font_px.saturating_add(side).max(font_px);
+    (x, label_y, w, h)
+}
+
 /// Shift at the click, including a posted button that does not update `GetKeyState`.
 pub(crate) fn extended_verbs(key_down: bool, posted: bool) -> bool {
     key_down || posted
@@ -786,6 +804,19 @@ mod tests {
         assert_eq!(rename_selection("readme"), (0, 6));
         assert_eq!(rename_selection(".gitignore"), (0, 10));
         assert_eq!(rename_selection("사과.txt"), (0, 2));
+        assert_eq!(rename_selection("あい.txt"), (0, 2));
+        let (x, y, w, h) = detail_edit_box(28, 22, 40, 280);
+        assert_eq!((x, y, w, h), (40, 28, 240, 22));
+        assert!(x > 16, "the box starts after the icon");
+        let short = icon_edit_box(0, 144, 110, 36, 13, 8);
+        let long = icon_edit_box(0, 144, 110, 200, 13, 8);
+        assert_eq!(short.1, 110);
+        assert_eq!(long.1, 110);
+        assert_ne!(short.2, 140);
+        assert!(long.2 > short.2);
+        assert_eq!(short.0 + short.2 / 2, 72);
+        assert_eq!(long.0 + long.2 / 2, 72);
+        assert!(short.2 < 144);
     }
 
     #[test]

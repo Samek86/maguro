@@ -332,7 +332,7 @@ fn handle_line(line: &str) -> String {
             crate::pane::native::thumbs::reset_stats();
             thumbs_reply()
         }
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -429,10 +429,15 @@ fn handle_key(value: &Value) -> String {
     let shift = value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false);
     let target = value.get("target").and_then(|item| item.as_str()).unwrap_or("list");
     let info = call_ui(r#"{"v":1,"cmd":"info"}"#);
-    let hwnd = match hwnd_from_info(&info, target) {
+    let mut hwnd = match hwnd_from_info(&info, target) {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
     };
+    if target == "list" {
+        if let Some(edit) = crate::pane::native::rename_hwnd() {
+            hwnd = edit;
+        }
+    }
     if !hwnd_owned(hwnd) {
         return fail("the target window is not part of this process");
     }
@@ -456,10 +461,11 @@ fn handle_char(value: &Value) -> String {
     let Some(text) = value.get("text").and_then(|item| item.as_str()).filter(|text| !text.is_empty()) else {
         return fail("char needs text");
     };
-    let hwnd = match list_from_info() {
+    let edit = crate::pane::native::rename_hwnd();
+    let hwnd = if let Some(edit) = edit { edit } else { match list_from_info() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
-    };
+    } };
     if !hwnd_owned(hwnd) {
         return fail("the target window is not part of this process");
     }
@@ -467,16 +473,22 @@ fn handle_char(value: &Value) -> String {
     let before = CHAR_DONE.load(Ordering::Acquire);
     // VK_PACKET carries no character. WM_CHAR is the typed text, including
     // Hangul and kana. The key messages bracket it the way a real key does.
+    // An open rename edit takes the characters directly. VK_PACKET is not a
+    // character there, and the edit counts each WM_CHAR.
     const VK_PACKET: u16 = 0xE7;
     let mut ok = true;
     let mut post = |msg: u32, key: u16| {
         ok &= unsafe { PostMessageW(Some(hwnd), msg, WPARAM(key as usize), LPARAM(1)).is_ok() };
     };
-    post(WM_KEYDOWN, VK_PACKET);
+    if edit.is_none() {
+        post(WM_KEYDOWN, VK_PACKET);
+    }
     for unit in &units {
         post(WM_CHAR, *unit);
     }
-    post(WM_KEYUP, VK_PACKET);
+    if edit.is_none() {
+        post(WM_KEYUP, VK_PACKET);
+    }
     if !ok {
         return fail("the character could not be posted");
     }
@@ -596,6 +608,7 @@ fn dispatch_ui(line: &str) -> String {
         "toggle-group" => toggle_group_reply(&value),
         "shot" => shot_reply(&value),
         "point" => point_reply(&value),
+        "rename" => rename_reply(),
         other => fail(&format!("unknown command: {other}")),
     }
 }
@@ -1149,6 +1162,15 @@ fn up_reply() -> String {
         Ok(view) => finish(json!({"path": view.path, "focus": view.focus, "focus_name": view.focus_name, "top": view.top})),
         Err(message) => fail(&message),
     }
+}
+
+fn rename_reply() -> String {
+    let pane = crate::active_pane();
+    if !showing(pane) {
+        return fail("native list is not showing");
+    }
+    crate::pane::native::begin_rename(pane);
+    state_reply()
 }
 
 fn state_reply() -> String {
