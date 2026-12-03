@@ -39,7 +39,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 
-$script:ExpectedHash = '3899B420756BCFB7181EC82CDCCB1D345CD54F45E77AE35753BBFF80B2A37735'
+$script:ExpectedHash = 'FCAF3AD2451209C4E6919861FEC2A9A0B86CFC93F344EB2D222B5B1AF8EFA95A'
 $script:LockPath = 'C:\WORK\CARGO_TARGET\GUI.lock'
 $script:Lock = $null
 $script:Launched = $null
@@ -103,6 +103,25 @@ function Convert-Command([string]$CommandName, [string]$RawJson, [string]$ShotPa
         $body.cmd = 'open'
         $body.index = [int]$CommandName.Substring(5).Trim()
     }
+    if ($CommandName -like 'click *') {
+        $parts = @($CommandName.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
+        $body.cmd = 'click'
+        $body.index = [int]$parts[1]
+        $body.ctrl = $parts -contains 'ctrl'
+        $body.shift = $parts -contains 'shift'
+    }
+    if ($CommandName -like 'band *') {
+        $parts = @($CommandName.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries))
+        if ($parts.Count -lt 5) { throw 'band needs x1 y1 x2 y2' }
+        $body.cmd = 'band'
+        $body.x1 = [int]$parts[1]
+        $body.y1 = [int]$parts[2]
+        $body.x2 = [int]$parts[3]
+        $body.y2 = [int]$parts[4]
+        $body.ctrl = $parts -contains 'ctrl'
+    }
+    if ($CommandName -eq 'select-all') { $body.cmd = 'select-all' }
+    if ($CommandName -eq 'clear') { $body.cmd = 'clear' }
     if ($CommandName -eq 'shot') {
         if ([string]::IsNullOrWhiteSpace($ShotPath)) { throw '-Shot is required with -Command shot' }
         $body.path = $ShotPath

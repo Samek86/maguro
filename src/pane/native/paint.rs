@@ -49,6 +49,10 @@ pub(crate) struct RowPaint {
     pub thumb_w: u32,
     pub thumb_h: u32,
     pub look: RowLook,
+    /// Keyboard focus. A 1px outline, including when the row is not selected.
+    pub focused: bool,
+    /// The list window has focus, so the outline uses the accent.
+    pub focus_live: bool,
     /// Index in the filtered view, not the position inside `Frame::rows`.
     /// In a grouped details list this is the visual row, header included.
     pub slot: usize,
@@ -97,6 +101,8 @@ pub(crate) struct Frame {
     pub group_headers: Vec<GroupHeaderPaint>,
     /// Grouped paints draw the body once. A clip only clears the new band, so the scroll copy stays.
     pub grouped: bool,
+    /// Rubber-band rectangle in client pixels. Drawn after the rows.
+    pub band: Option<PxRect>,
 }
 
 pub(crate) struct Renderer {
@@ -612,6 +618,9 @@ impl Renderer {
                 self.rows(frame);
             }
         }
+        if let Some(band) = frame.band {
+            self.draw_band(frame, band);
+        }
         let ok = match unsafe { self.target.EndDraw(None, None) } {
             Err(err) if err.code() == D2DERR_RECREATE_TARGET => false,
             _ => true,
@@ -633,13 +642,7 @@ impl Renderer {
         }
     }
 
-    fn row_back(&self, frame: &Frame, look: RowLook, top: i32, bottom: i32) {
-        let fill = match look {
-            RowLook::Normal => return,
-            RowLook::Hover => &self.hover,
-            RowLook::SelectedFocus => &self.sel_focus,
-            RowLook::SelectedIdle => &self.sel_idle,
-        };
+    fn row_back(&self, frame: &Frame, look: RowLook, focused: bool, focus_live: bool, top: i32, bottom: i32) {
         let right = frame.client_w.max(1) as f32;
         let rr = D2D1_ROUNDED_RECT {
             rect: d2rect(0.0, top as f32 + 1.0, right, bottom as f32 - 1.0),
@@ -649,8 +652,61 @@ impl Renderer {
         if rr.rect.bottom <= rr.rect.top || rr.rect.right <= rr.rect.left {
             return;
         }
-        // Fill only. A clipped accent strip here left a bar on the rounded edge.
-        unsafe { self.target.FillRoundedRectangle(&rr, fill) };
+        if let Some(fill) = self.look_brush(look) {
+            // Fill only. A clipped accent strip here left a bar on the rounded edge.
+            unsafe { self.target.FillRoundedRectangle(&rr, fill) };
+        }
+        if focused {
+            self.focus_outline(&rr, focus_live);
+        }
+    }
+
+    fn look_brush(&self, look: RowLook) -> Option<&ID2D1SolidColorBrush> {
+        match look {
+            RowLook::Normal => None,
+            RowLook::Hover => Some(&self.hover),
+            RowLook::SelectedFocus => Some(&self.sel_focus),
+            RowLook::SelectedIdle => Some(&self.sel_idle),
+        }
+    }
+
+    /// 1px outline, inset so the stroke stays inside the rounded fill.
+    fn focus_outline(&self, rr: &D2D1_ROUNDED_RECT, live: bool) {
+        let brush = if live { &self.accent } else { &self.line };
+        let inset = D2D1_ROUNDED_RECT {
+            rect: d2rect(rr.rect.left + 0.5, rr.rect.top + 0.5, rr.rect.right - 0.5, rr.rect.bottom - 0.5),
+            radiusX: (rr.radiusX - 0.5).max(0.0),
+            radiusY: (rr.radiusY - 0.5).max(0.0),
+        };
+        if inset.rect.right <= inset.rect.left || inset.rect.bottom <= inset.rect.top {
+            return;
+        }
+        unsafe {
+            let previous = self.target.GetAntialiasMode();
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            let _ = self.target.DrawRoundedRectangle(&inset, brush, 1.0, None);
+            self.target.SetAntialiasMode(previous);
+        }
+    }
+
+    fn draw_band(&self, frame: &Frame, band: PxRect) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: d2rect(band.left as f32, band.top as f32, band.right as f32, band.bottom as f32),
+            radiusX: frame.radius as f32,
+            radiusY: frame.radius as f32,
+        };
+        if rr.rect.right <= rr.rect.left || rr.rect.bottom <= rr.rect.top {
+            return;
+        }
+        unsafe {
+            self.sel_focus.SetOpacity(0.35);
+            self.target.FillRoundedRectangle(&rr, &self.sel_focus);
+            self.sel_focus.SetOpacity(1.0);
+            let previous = self.target.GetAntialiasMode();
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            let _ = self.target.DrawRoundedRectangle(&rr, &self.accent, 1.0, None);
+            self.target.SetAntialiasMode(previous);
+        }
     }
 
     fn header_bar(&mut self, frame: &Frame) {
@@ -691,7 +747,7 @@ impl Renderer {
         for row in &frame.rows {
             let top = frame.header_h + (row.slot as i32 - frame.view_top as i32) * frame.row_h;
             let bottom = top + frame.row_h;
-            self.row_back(frame, row.look, top, bottom);
+            self.row_back(frame, row.look, row.focused, row.focus_live, top, bottom);
             self.cell(frame, top, Column::Name, row);
             self.cell_str(frame, top, Column::DateModified, &row.date);
             self.cell_str(frame, top, Column::Type, &row.kind);
@@ -855,7 +911,7 @@ impl Renderer {
             if row.placed && (y >= self.h as i32 || y.saturating_add(frame.row_h) <= 0) {
                 continue;
             }
-            self.cell_back(frame, row.look, x, y);
+            self.cell_back(frame, row.look, row.focused, row.focus_live, x, y);
             if frame.label_lines <= 1 {
                 self.tile_cell(frame, row, x, y);
             } else {
@@ -864,13 +920,7 @@ impl Renderer {
         }
     }
 
-    fn cell_back(&self, frame: &Frame, look: RowLook, x: i32, y: i32) {
-        let fill = match look {
-            RowLook::Normal => return,
-            RowLook::Hover => &self.hover,
-            RowLook::SelectedFocus => &self.sel_focus,
-            RowLook::SelectedIdle => &self.sel_idle,
-        };
+    fn cell_back(&self, frame: &Frame, look: RowLook, focused: bool, focus_live: bool, x: i32, y: i32) {
         let rr = D2D1_ROUNDED_RECT {
             rect: d2rect(x as f32 + 1.0, y as f32 + 1.0, (x + frame.cell_w) as f32 - 1.0, (y + frame.row_h) as f32 - 1.0),
             radiusX: frame.radius as f32,
@@ -879,7 +929,12 @@ impl Renderer {
         if rr.rect.bottom <= rr.rect.top || rr.rect.right <= rr.rect.left {
             return;
         }
-        unsafe { self.target.FillRoundedRectangle(&rr, fill) };
+        if let Some(fill) = self.look_brush(look) {
+            unsafe { self.target.FillRoundedRectangle(&rr, fill) };
+        }
+        if focused {
+            self.focus_outline(&rr, focus_live);
+        }
     }
 
     fn tile_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32) {
