@@ -562,7 +562,9 @@ unsafe fn start_transfer(srcs: Vec<String>, dst: String, rename: bool, mv: bool,
     // PerformOperations returns, including cancel and a partial failure.
     let hwnds = super::listsync::list_hwnds();
     let folders = super::listsync::transfer_drift(&srcs, &dst, mv);
+    let born = crate::pane::native::clip::BornLater::capture();
     let job = std::thread::Builder::new().spawn(move || {
+        let _born = born;
         let later = super::listsync::RefreshLater::new(hwnds, folders);
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let originals = if cut.is_some() { srcs.clone() } else { Vec::new() };
@@ -818,6 +820,7 @@ fn transfer_fallback(srcs: &[String], dst: &str) -> Vec<String> {
 }
 
 unsafe fn copy_once(srcs: &[String], dst: &str, rename: bool, mv: bool, pass: Pass, owner: HWND) -> super::inuse::Attempt {
+    crate::pane::native::enumerate::assert_fileop_off_ui();
     let op: IFileOperation = match CoCreateInstance(&FileOperation, None, CLSCTX_ALL) {
         Ok(op) => op,
         Err(e) => return super::inuse::Attempt::err(e),
@@ -1001,6 +1004,7 @@ pub(crate) unsafe fn run_delete(srcs: &[String], permanent: bool, ask_owner: isi
 }
 
 unsafe fn delete_once(srcs: &[String], permanent: bool, ask_owner: isize, pass: Pass, owner: HWND) -> super::inuse::Attempt {
+    crate::pane::native::enumerate::assert_fileop_off_ui();
     let op: IFileOperation = match CoCreateInstance(&FileOperation, None, CLSCTX_ALL) {
         Ok(op) => op,
         Err(e) => return super::inuse::Attempt::err(e),
@@ -1274,6 +1278,19 @@ pub(crate) fn apply_boot(s: &mut Session) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ifileoperation_refuses_the_ui_thread() {
+        crate::pane::native::enumerate::mark_ui_thread();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let _ = copy_once(&["C:\\no-such-maguro-clip.txt".into()], "C:\\", false, false, Pass::Quiet, HWND::default());
+        }));
+        crate::pane::native::enumerate::unmark_ui_thread();
+        let err = caught.expect_err("IFileOperation must panic on the UI thread");
+        let text = err.downcast_ref::<String>().map(|item| item.as_str()).or_else(|| err.downcast_ref::<&str>().copied()).unwrap_or("");
+        assert!(text.contains("IFileOperation"), "{text}");
+        assert!(text.contains("UI thread"), "{text}");
+    }
 
     #[test]
     fn clipboard_effect_picks_copy_move_or_shell() {

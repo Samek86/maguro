@@ -985,6 +985,7 @@ impl IFileOperationProgressSink_Impl for MarkSink_Impl {
         if hrmove.is_ok() {
             if let Some(src) = shell_path(&psiitem) {
                 if let Some(dest) = sink_dest(&src, shell_path(&psidestinationfolder), &pcw_string(psznewname), shell_path(&psinewlycreated)) {
+                    crate::pane::native::clip::note_created(std::slice::from_ref(&dest));
                     crate::marks::follow::on_own_move(&src, &dest);
                 }
             }
@@ -1007,6 +1008,9 @@ impl IFileOperationProgressSink_Impl for MarkSink_Impl {
         if _hrcopy.is_ok() {
             if let Some(src) = shell_path(&_psiitem) {
                 let dest = sink_dest(&src, shell_path(&_psidestinationfolder), &pcw_string(_psznewname), shell_path(&_psinewlycreated));
+                if let Some(path) = &dest {
+                    crate::pane::native::clip::note_created(std::slice::from_ref(path));
+                }
                 crate::marks::follow::on_own_copy(&src, dest.as_deref().unwrap_or(""));
             }
         }
@@ -1075,6 +1079,7 @@ fn sink_dest(src: &str, folder: Option<String>, new_name: &str, created: Option<
 }
 
 pub(crate) unsafe fn perform_watched(op: &IFileOperation) -> Attempt {
+    crate::pane::native::enumerate::assert_fileop_off_ui();
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let failed = Arc::new(Mutex::new(Vec::new()));
     let sink: IFileOperationProgressSink = InUseSink { recorded: recorded.clone(), failed: failed.clone() }.into();

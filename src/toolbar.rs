@@ -1744,6 +1744,7 @@ pub(crate) unsafe fn note_clipboard() {
         state().clip_pasteable = v;
     }
     sync_enabled();
+    crate::pane::native::on_clipboard();
 }
 
 unsafe fn probe_clipboard() -> Option<bool> {

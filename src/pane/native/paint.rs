@@ -49,6 +49,8 @@ pub(crate) struct RowPaint {
     pub thumb_w: u32,
     pub thumb_h: u32,
     pub look: RowLook,
+    /// Clipboard cut. The icon and the name are drawn at half strength.
+    pub cut: bool,
     /// Keyboard focus. A 1px outline, including when the row is not selected.
     pub focused: bool,
     /// The list window has focus, so the outline uses the accent.
@@ -766,14 +768,14 @@ impl Renderer {
             if let Some(bitmap) = icon {
                 let y = top as f32 + (frame.row_h - frame.icon) as f32 / 2.0;
                 let dest = d2rect(text_left as f32, y, (text_left + frame.icon) as f32, y + frame.icon as f32);
-                let opacity = if row.hidden { super::icons::GHOST_OPACITY } else { 1.0 };
+                let opacity = if row.hidden || row.cut { super::icons::GHOST_OPACITY } else { 1.0 };
                 unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
             }
             text_left += frame.icon + frame.icon_gap;
         }
         let right = left + frame.widths[i] - frame.pad_x;
         let rect = d2rect(text_left as f32, top as f32, right as f32, (top + frame.row_h) as f32);
-        let brush = self.text.clone();
+        let brush = if row.cut { self.sub.clone() } else { self.text.clone() };
         let text = String::from_utf16_lossy(&row.name);
         self.draw_cached(&text, role_for(column, false), rect, &brush);
     }
@@ -944,7 +946,7 @@ impl Renderer {
         let text_left = left + icon + frame.icon_gap;
         let text_right = x + frame.cell_w - frame.pad_x;
         let rect = d2rect(text_left as f32, y as f32, text_right as f32, (y + frame.row_h) as f32);
-        let brush = self.text.clone();
+        let brush = if row.cut { self.sub.clone() } else { self.text.clone() };
         let text = String::from_utf16_lossy(&row.name);
         self.draw_cached(&text, TextRole::Tile, rect, &brush);
     }
@@ -958,7 +960,7 @@ impl Renderer {
         let text_top = super::grid::label_top(y, pad, icon, gap) as f32;
         let text_bottom = (y + frame.row_h - pad) as f32;
         let rect = d2rect((x + pad) as f32, text_top, (x + frame.cell_w - pad) as f32, text_bottom);
-        let brush = self.text.clone();
+        let brush = if row.cut { self.sub.clone() } else { self.text.clone() };
         let text = String::from_utf16_lossy(&row.name);
         if self.draw_ascii_label(&text, rect, &brush) {
             return;
@@ -1024,7 +1026,7 @@ impl Renderer {
                 let left = x + place.x as f32;
                 let top = y + place.y as f32;
                 let dest = d2rect(left, top, left + place.w as f32, top + place.h as f32);
-                let opacity = if row.hidden { super::icons::GHOST_OPACITY } else { 1.0 };
+                let opacity = if row.hidden || row.cut { super::icons::GHOST_OPACITY } else { 1.0 };
                 unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
                 hairline(&self.target, dest, &self.line);
                 return;
@@ -1034,7 +1036,7 @@ impl Renderer {
         let bitmap = shell.or_else(|| self.placeholder(row.dir, px));
         let Some(bitmap) = bitmap else { return };
         let dest = d2rect(x, y, x + icon as f32, y + icon as f32);
-        let opacity = if row.hidden { super::icons::GHOST_OPACITY } else { 1.0 };
+        let opacity = if row.hidden || row.cut { super::icons::GHOST_OPACITY } else { 1.0 };
         unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
     }
 

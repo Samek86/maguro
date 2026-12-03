@@ -86,6 +86,18 @@ pub(crate) fn assert_not_ui_thread() {
     }
 }
 
+/// `IFileOperation` stays on a worker. Tests panic with a `&str` payload.
+pub(crate) fn assert_fileop_off_ui() {
+    #[cfg(test)]
+    if is_ui_thread() {
+        panic!("IFileOperation on the UI thread");
+    }
+    #[cfg(not(test))]
+    {
+        debug_assert!(!is_ui_thread(), "IFileOperation on the UI thread");
+    }
+}
+
 /// Bumped on every navigation. Workers hold the value from when they started.
 #[derive(Clone, Debug)]
 pub(crate) struct Generation {
