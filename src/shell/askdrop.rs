@@ -517,7 +517,7 @@ impl AskDrop {
     unsafe fn destination(&self, pt: &POINTL) -> Option<String> {
         bind_hwnd(self.hwnd);
         match &self.where_ {
-            AskWhere::Pane(slot) => pane_destination(slot),
+            AskWhere::Pane(slot) => pane_destination(slot, pt),
             AskWhere::Tree => tree_destination(pt),
         }
     }
@@ -545,11 +545,48 @@ impl AskDrop {
     }
 }
 
-unsafe fn pane_destination(slot: &AtomicUsize) -> Option<String> {
+unsafe fn pane_destination(slot: &AtomicUsize, pt: &POINTL) -> Option<String> {
     let i = slot.load(Ordering::SeqCst);
     let cur = app(|a| a.s.paths.get(i).cloned()).unwrap_or_default();
+    // The drawn list is what is under the pointer. Its rows are not in the
+    // hidden Explorer view, and the cursor may not be the drop point.
+    if crate::pane::native::showing(i) {
+        let child = match crate::pane::native::native_drop_row(i, POINT { x: pt.x, y: pt.y }) {
+            crate::pane::DropRow::Folder(path) => Some(path),
+            crate::pane::DropRow::Here | crate::pane::DropRow::Shell => None,
+        };
+        return drop_folder(&cur, child.as_deref());
+    }
     let child = acc_name_at_cursor().and_then(|name| join_child(&cur, &name)).filter(|p| local_directory(p));
     drop_folder(&cur, child.as_deref())
+}
+
+/// The drawn list's inner target, wrapped so Always ask, Always copy, Windows
+/// rules, basket drops, and the worker copy all stay in [`AskDrop`].
+/// A second call leaves the registration that is already there.
+pub(crate) unsafe fn register_native_list(hwnd: HWND, slot: Arc<AtomicUsize>, inner: IDropTarget) -> Option<IDropTarget> {
+    if hwnd.0.is_null() || already_ours(hwnd) {
+        return None;
+    }
+    let dt: IDropTarget = AskDrop {
+        hwnd,
+        inner,
+        where_: AskWhere::Pane(slot),
+        srcs: RefCell::new(Vec::new()),
+        basket: Cell::new(false),
+        allowed: Cell::new(0),
+        shell_effect: Cell::new(0),
+        right: Cell::new(false),
+    }
+    .into();
+    if RegisterDragDrop(hwnd, &dt).is_err() {
+        return None;
+    }
+    let now = GetPropW(hwnd, w!("OleDropTargetInterface"));
+    if !now.0.is_null() {
+        let _ = SetPropW(hwnd, w!("MaguroAskDrop"), Some(now));
+    }
+    Some(dt)
 }
 
 /// Folder under a drop on the left tree. `pt` is the screen point from `IDropTarget`.

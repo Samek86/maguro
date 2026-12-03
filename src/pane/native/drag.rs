@@ -14,7 +14,9 @@
 //!
 //! A button mask of zero cancels on the first `QueryContinueDrag`, before a
 //! drop target is entered. The harness uses that. A live drag drops only when
-//! the button that started it is released.
+//! the button that started it is released. While `busy` is set, a drop onto a
+//! subfolder of this list still belongs to the list target. Nested messages
+//! must not start a second drag or fall back to Explorer.
 
 use std::cell::Cell;
 
@@ -116,6 +118,17 @@ unsafe fn offer(folder: &str, paths: &[String], owner: HWND) -> Option<Offer> {
         }
     };
     Some(Offer { data, _pidls: PidlFree(pidls) })
+}
+
+/// The shell object for a drag, with the child pidls kept alive for its lifetime.
+pub(crate) unsafe fn drag_data(folder: &str, paths: &[String], owner: HWND) -> Option<DragData> {
+    let offer = offer(folder, paths, owner)?;
+    Some(DragData { data: offer.data, _keep: offer._pidls })
+}
+
+pub(crate) struct DragData {
+    pub data: IDataObject,
+    _keep: PidlFree,
 }
 
 fn drag_format(name: PCWSTR) -> FORMATETC {
