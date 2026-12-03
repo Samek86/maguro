@@ -21,6 +21,8 @@
 //! {"v":1,"cmd":"char","text":"사과"}
 //! {"v":1,"cmd":"shot","path":"C:\\temp\\list.png","target":"main"}
 //! {"v":1,"cmd":"dragstart","image":"C:\\temp\\drag.png"}
+//! {"v":1,"cmd":"drophover","name":"inbox","paths":["C:\\\\work\\\\a.txt"],"shot":"C:\\\\temp\\\\hover.png"}
+//! {"v":1,"cmd":"dropon","name":"inbox","paths":["C:\\\\work\\\\a.txt"],"copy":true}
 //! ```
 
 use std::cell::Cell;
@@ -47,7 +49,7 @@ use windows::core::Interface;
 
 use crate::imports::*;
 use crate::pane::native::{
-    arm_counters, armed, channel_drag, channel_focus, channel_group, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_state, channel_toggle_group, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, selected_count, selected_paths, showing, ChannelPick, ChannelScroll, ChannelView,
+    arm_counters, armed, channel_drag, channel_drop_begin, channel_drop_commit, channel_drop_end, channel_focus, channel_group, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_state, channel_toggle_group, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, selected_count, selected_paths, showing, ChannelPick, ChannelScroll, ChannelView, DropAim, DropReport,
 };
 
 pub(crate) const WM_HARNESS: u32 = WM_APP + 142;
@@ -340,7 +342,7 @@ fn handle_line(line: &str) -> String {
             crate::pane::native::thumbs::reset_stats();
             thumbs_reply()
         }
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "dragstart" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "dragstart" | "drophover" | "dropon" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -638,6 +640,8 @@ fn dispatch_ui(line: &str) -> String {
         "toggle-group" => toggle_group_reply(&value),
         "shot" => shot_reply(&value),
         "dragstart" => dragstart_reply(&value),
+        "drophover" => drophover_reply(&value),
+        "dropon" => dropon_reply(&value),
         "point" => point_reply(&value),
         "rename" => rename_reply(),
         other => fail(&format!("unknown command: {other}")),
@@ -979,6 +983,18 @@ fn handle_band(value: &Value) -> String {
     if !post_mouse(hwnd, WM_MOUSEMOVE, x2, y2, ctrl, false, true) {
         return fail("the band could not be posted");
     }
+    if let Some(path) = value.get("shot").and_then(|item| item.as_str()).filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        if path_blocked(&path) {
+            let _ = post_mouse(hwnd, WM_LBUTTONUP, x2, y2, ctrl, false, false);
+            return fail("that path is not a place the channel may write");
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        if let Err(message) = capture_png(main_hwnd(), &path) {
+            let _ = post_mouse(hwnd, WM_LBUTTONUP, x2, y2, ctrl, false, false);
+            return fail(&message);
+        }
+    }
     if y1 < 0 || y2 < 0 || y1 > 4000 || y2 > 4000 {
         // Held past the edge so the one-shot autoscroll can run, then released.
         std::thread::sleep(Duration::from_millis(350));
@@ -1297,6 +1313,102 @@ fn dragstart_reply(value: &Value) -> String {
     }
     let native = showing(crate::active_pane());
     finish(json!({"native": native, "image": report.image, "count": report.count, "cancelled": true, "path": written}))
+}
+
+fn drop_aim(value: &Value) -> std::result::Result<DropAim, String> {
+    let index = value.get("index").and_then(|item| item.as_u64());
+    let name = value.get("name").and_then(|item| item.as_str()).filter(|name| !name.is_empty());
+    match (index, name) {
+        (Some(index), None) => Ok(DropAim::Index(index as usize)),
+        (None, Some(name)) => Ok(DropAim::Name(name.to_string())),
+        _ => Err("dropon needs a row index or a folder name".to_string()),
+    }
+}
+
+fn drop_paths(value: &Value) -> std::result::Result<Vec<String>, String> {
+    let Some(paths) = value.get("paths").and_then(|item| item.as_array()) else {
+        return Err("dropon needs paths".to_string());
+    };
+    let paths: Vec<String> = paths.iter().filter_map(|item| item.as_str().map(|path| path.to_string())).filter(|path| !path.is_empty()).collect();
+    if paths.is_empty() {
+        return Err("dropon needs paths".to_string());
+    }
+    Ok(paths)
+}
+
+fn drop_body(report: &DropReport) -> Value {
+    json!({
+        "native": report.native,
+        "effect": report.effect,
+        "dest": report.dest,
+        "hot": report.hot,
+        "kind": report.kind,
+        "selected": report.selected,
+        "dropped": report.dropped,
+    })
+}
+
+/// DragEnter and DragOver on the native list. A shot is taken while the row
+/// highlight is up, then DragLeave. Nothing is copied.
+fn drophover_reply(value: &Value) -> String {
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    let aim = match drop_aim(value) {
+        Ok(aim) => aim,
+        Err(message) => return fail(&message),
+    };
+    let paths = match drop_paths(value) {
+        Ok(paths) => paths,
+        Err(message) => return fail(&message),
+    };
+    let copy = value.get("copy").and_then(|item| item.as_bool()).unwrap_or(true);
+    let shot = value.get("shot").and_then(|item| item.as_str()).filter(|path| !path.is_empty()).map(PathBuf::from);
+    if let Some(path) = &shot {
+        if path_blocked(path) {
+            return fail("that path is not a place the channel may write");
+        }
+    }
+    let report = match unsafe { channel_drop_begin(hwnd, aim, &paths, copy) } {
+        Ok(report) => report,
+        Err(message) => return fail(&message),
+    };
+    flush_list(hwnd);
+    let shot_error = shot.as_ref().and_then(|path| capture_png(main_hwnd(), path).err());
+    unsafe { channel_drop_end(hwnd) };
+    if let Some(message) = shot_error {
+        return fail(&message);
+    }
+    let mut body = drop_body(&report);
+    if let Some(path) = shot {
+        if let Some(map) = body.as_object_mut() {
+            map.insert("shot".into(), json!(path.display().to_string()));
+        }
+    }
+    finish(body)
+}
+
+/// DragEnter, DragOver, and Drop into a row of the native list. The files must
+/// already sit under the test trees. Copy is the default.
+fn dropon_reply(value: &Value) -> String {
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    let aim = match drop_aim(value) {
+        Ok(aim) => aim,
+        Err(message) => return fail(&message),
+    };
+    let paths = match drop_paths(value) {
+        Ok(paths) => paths,
+        Err(message) => return fail(&message),
+    };
+    let copy = value.get("copy").and_then(|item| item.as_bool()).unwrap_or(true);
+    match unsafe { channel_drop_commit(hwnd, aim, &paths, copy) } {
+        Ok(report) => finish(drop_body(&report)),
+        Err(message) => fail(&message),
+    }
 }
 
 fn shot_reply(value: &Value) -> String {

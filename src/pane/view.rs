@@ -309,6 +309,7 @@ pub(crate) unsafe fn layout_pane(h: HWND) {
         }
         let _ = ShowWindow(list, SW_SHOWNA);
         let _ = SetWindowPos(list, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        super::native::sync_drop_target(list, true);
         crate::pane::native::paint_if_pending(list);
     } else {
         move_all(&moves, Some((&eb, pg.view)));
@@ -319,6 +320,7 @@ pub(crate) unsafe fn layout_pane(h: HWND) {
         }
         let hidden = app(|a| a.panes.iter().flatten().find(|p| p.hwnd == h).map(|p| p.native_hwnd).unwrap_or_default());
         if !hidden.0.is_null() {
+            super::native::sync_drop_target(hidden, false);
             let _ = ShowWindow(hidden, SW_HIDE);
         }
     }
@@ -2028,6 +2030,9 @@ pub(crate) fn drop_row(rows: Option<&[DropRowItem]>) -> DropRow {
 
 /// The row under a file drop at `pt` (screen) in pane `i`.
 pub(crate) unsafe fn drop_row_at(i: usize, pt: POINT) -> DropRow {
+    if super::native::showing(i) {
+        return super::native::native_drop_row(i, pt);
+    }
     let Some((item, mut child)) = list_item_at(pt) else { return drop_row(None) };
     let name = acc_label(&item, &child).or_else(|| acc_label(&item, &VARIANT::from(0i32)));
     _ = VariantClear(&mut child);

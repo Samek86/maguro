@@ -145,6 +145,12 @@ struct State {
     no_revert: bool,
     /// Directory watch for the folder this pane is showing.
     watch: watch::PaneWatch,
+    /// Folder row under a drop. Selection is separate and is not changed.
+    drop_hot: Option<usize>,
+    /// AskDrop registration while this list is showing.
+    drop_target: Option<IDropTarget>,
+    /// Files seen on DragEnter, so DragOver does not read the object again.
+    drop_sources: Vec<String>,
 }
 
 impl State {
@@ -211,6 +217,9 @@ impl State {
             right: None,
             no_revert: false,
             watch: watch::PaneWatch::new(),
+            drop_hot: None,
+            drop_target: None,
+            drop_sources: Vec::new(),
         }
     }
 
@@ -1535,6 +1544,7 @@ pub(crate) unsafe fn fallback(pane: usize) {
     });
     let list = native_hwnd(pane);
     if !list.0.is_null() {
+        super::filedrop::revoke(list);
         let _ = ShowWindow(list, SW_HIDE);
     }
     if !host.0.is_null() {
@@ -1572,6 +1582,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_DESTROY => {
             dismiss_rename(false);
+            super::filedrop::revoke(hwnd);
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut State;
             if !ptr.is_null() {
                 (*ptr).generation.bump();
@@ -3268,6 +3279,9 @@ unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
+    if super::drag::busy() {
+        return;
+    }
     let mut pane_active = None;
     let mut rows = Vec::new();
     let mut header = false;
@@ -3362,6 +3376,9 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
 }
 
 fn on_double(hwnd: HWND, (x, y): (i32, i32)) {
+    if super::drag::busy() {
+        return;
+    }
     let mut fit = None;
     let mut open_at = None;
     with_state(hwnd, |st| {
@@ -4637,7 +4654,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
             };
             let selected = st.rows.get(list_index).is_some_and(|id| st.sel.contains(*id));
             let is_focus = st.focus == list_index && !st.rows.is_empty();
-            let look = row_look(selected, focused, st.hover == Some(list_index));
+            let look = row_look(selected, focused, st.hover == Some(list_index) || st.drop_hot == Some(list_index));
             let cut = cuts.contains(&name_text.to_ascii_lowercase());
             // The paint brushes use this same look. The call keeps the colour table live.
             let _ = row_style(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed), look);
@@ -4803,6 +4820,119 @@ pub(crate) enum ChannelPick {
 
 pub(crate) fn list_hwnd(pane: usize) -> HWND {
     native_hwnd(pane)
+}
+
+/// A screen point over this list, and the row under it. `on_list` is false
+/// when the point misses the window, which a drop treats as the current folder.
+pub(crate) struct DropFacts {
+    pub on_list: bool,
+    pub current: String,
+    pub view: Option<usize>,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+pub(crate) fn drop_facts(hwnd: HWND, screen: POINT) -> DropFacts {
+    let empty = DropFacts { on_list: false, current: String::new(), view: None, path: String::new(), is_dir: false };
+    if hwnd.0.is_null() {
+        return empty;
+    }
+    let mut at = screen;
+    if unsafe { !ScreenToClient(hwnd, &mut at).as_bool() } {
+        return empty;
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() || at.x < 0 || at.y < 0 || at.x >= rc.right || at.y >= rc.bottom {
+        return empty;
+    }
+    with_state(hwnd, |st| {
+        let (view, path, is_dir) = match hit_of(hwnd, st, at.x, at.y) {
+            Hit::Row(view) => {
+                let (path, is_dir) = child_path(st, view).unwrap_or_else(|| (String::new(), false));
+                (Some(view), path, is_dir)
+            }
+            _ => (None, String::new(), false),
+        };
+        DropFacts { on_list: true, current: st.path.clone(), view, path, is_dir }
+    })
+    .unwrap_or(empty)
+}
+
+pub(crate) fn list_pane(hwnd: HWND) -> Option<usize> {
+    with_state(hwnd, |st| st.pane)
+}
+
+pub(crate) fn row_count_of(hwnd: HWND) -> Option<usize> {
+    with_state(hwnd, |st| st.rows.len())
+}
+
+pub(crate) fn view_named(hwnd: HWND, name: &str) -> Option<usize> {
+    with_state(hwnd, |st| find_name(st, name)).flatten()
+}
+
+/// Screen point at the middle of a row, after scrolling it into view.
+pub(crate) fn row_screen_point(hwnd: HWND, view: usize) -> Option<POINT> {
+    let client = with_state(hwnd, |st| {
+        if view >= st.rows.len() {
+            return None;
+        }
+        reveal_view(hwnd, st, view);
+        item_center(hwnd, st, view)
+    })
+    .flatten()?;
+    let mut pt = POINT { x: client.0, y: client.1 };
+    unsafe { let _ = ClientToScreen(hwnd, &mut pt); }
+    Some(pt)
+}
+
+pub(crate) fn set_drop_hot(hwnd: HWND, view: Option<usize>) {
+    let changed = with_state(hwnd, |st| {
+        if st.drop_hot == view {
+            return None;
+        }
+        let prev = st.drop_hot;
+        st.drop_hot = view;
+        let mut rows = Vec::new();
+        if let Some(prev) = prev {
+            rows.push(Some(if st.grouped() && !st.icon() { paint_token(st, prev) } else { prev }));
+        }
+        if let Some(view) = view {
+            rows.push(Some(if st.grouped() && !st.icon() { paint_token(st, view) } else { view }));
+        }
+        Some(rows)
+    });
+    let Some(rows) = changed.flatten() else { return };
+    if rows.is_empty() {
+        return;
+    }
+    invalidate_rows(hwnd, &rows, "drop");
+    unsafe { let _ = UpdateWindow(hwnd); }
+}
+
+pub(crate) fn drop_hot_name(hwnd: HWND) -> String {
+    with_state(hwnd, |st| {
+        let view = st.drop_hot?;
+        let (path, _) = child_path(st, view)?;
+        Some(path.rsplit(['\\', '/']).next().unwrap_or("").to_string())
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
+pub(crate) fn store_drop_target(hwnd: HWND, target: Option<IDropTarget>) {
+    with_state(hwnd, |st| st.drop_target = target);
+}
+
+pub(crate) fn clone_drop_target(hwnd: HWND) -> Option<IDropTarget> {
+    with_state(hwnd, |st| st.drop_target.clone()).flatten()
+}
+
+pub(crate) fn set_drop_sources(hwnd: HWND, srcs: Vec<String>) {
+    with_state(hwnd, |st| st.drop_sources = srcs);
+}
+
+pub(crate) fn drop_sources(hwnd: HWND) -> Vec<String> {
+    with_state(hwnd, |st| st.drop_sources.clone()).unwrap_or_default()
 }
 
 /// Client point for a harness click. `empty` is above the window, which hit-tests as no row.
