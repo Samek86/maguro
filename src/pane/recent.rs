@@ -353,9 +353,13 @@ pub(crate) unsafe fn show_item(i: usize, path: &str) {
         return;
     }
     if let Ok(mut rev) = REVEAL.lock() {
-        *rev = Some(Reveal { pane: i, folder: folder.clone(), name, left: 8, wait: 40 });
+        *rev = Some(Reveal { pane: i, folder: folder.clone(), name: name.clone(), left: 8, wait: 40 });
+    }
+    if super::native::wants_native(&folder) {
+        super::native::arm_reveal(i, &name);
     }
     if !navigate(i, &folder) {
+        super::native::clear_reveal(i);
         clear_reveal(i);
         _ = MessageBeep(MB_ICONWARNING);
         return;
@@ -543,6 +547,9 @@ unsafe fn step_reveal(i: usize, path: &str) -> bool {
 }
 
 unsafe fn select_child(i: usize, name: &str) -> bool {
+    if super::native::showing(i) {
+        return super::native::select_parsing_name(i, name);
+    }
     let Some(fv) = view_of::<IFolderView2>(i) else { return false };
     let Ok(folder) = fv.GetFolder::<IShellFolder>() else { return false };
     let mut pidl = std::ptr::null_mut();

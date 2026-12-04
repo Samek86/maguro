@@ -319,6 +319,19 @@ fn current_folders() -> Vec<String> {
     })
 }
 
+/// Folders the Ctrl+Alt+G menu would list. The active pane's folder comes from
+/// the live session, the same source an Explorer pane uses.
+pub(crate) fn folders_now() -> Vec<String> {
+    current_folders()
+}
+
+/// Show the jump menu on `dialog` and return the picked folder. Does not type
+/// into the dialog. The hotkey calls [`popup`] and then types; tests stop here.
+pub(crate) unsafe fn show_menu(dialog: HWND) -> Option<String> {
+    let folders = current_folders();
+    popup(dialog, &folders)
+}
+
 fn class_of(hwnd: HWND) -> String {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };

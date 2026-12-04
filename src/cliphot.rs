@@ -316,6 +316,15 @@ unsafe fn select_named(i: usize, name: &str) -> bool {
     if fv.count_all().unwrap_or(0) <= 0 {
         return false;
     }
+    // The hidden Explorer view is not the selection. Marks Jump and folder
+    // watch both land here after navigate.
+    if crate::pane::native::showing(i) {
+        let ok = crate::pane::native::select_parsing_name(i, name);
+        if ok {
+            crate::focus_view(i);
+        }
+        return ok;
+    }
     let Ok(folder) = fv.parent_folder() else { return false };
     let mut pidl = std::ptr::null_mut();
     let parsed = folder.ParseDisplayName(HWND::default(), None, &HSTRING::from(name), None, &mut pidl, std::ptr::null_mut());

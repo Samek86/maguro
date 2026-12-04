@@ -95,6 +95,13 @@ pub(crate) fn folder_is_share(path: &str, drive_type: Option<u32>, live_mount: b
     share_kind(unc_path(path) || live_mount, drive_type)
 }
 
+/// After the share worker has a connection, browse the drawn list for an ordinary
+/// drive or UNC path. Zip, cab, and other non-ordinary paths stay on Explorer.
+/// `native_on` is the Settings switch. This does not connect anything.
+pub(crate) fn drawn_after_reconnect(native_on: bool, path: &str) -> bool {
+    crate::pane::native::kind::list_kind(native_on, path) == crate::pane::native::kind::ListKind::Native
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +194,20 @@ mod tests {
         assert!(!folder_is_share(r"Z:\docs", None, false));
         assert!(!folder_is_share(r"D:\docs", Some(2), false));
         assert!(!folder_is_share("", None, false));
+    }
+
+    #[test]
+    fn an_ordinary_share_is_drawn_after_reconnect() {
+        assert!(drawn_after_reconnect(true, r"\\server\share"));
+        assert!(drawn_after_reconnect(true, r"\\server\share\dir"));
+        assert!(drawn_after_reconnect(true, r"C:\work"));
+        assert!(drawn_after_reconnect(true, r"Z:\docs"));
+        assert!(!drawn_after_reconnect(true, r"C:\work\a.zip"));
+        assert!(!drawn_after_reconnect(true, r"C:\work\a.cab"));
+        assert!(!drawn_after_reconnect(true, r"\\server\share\a.zip"));
+        assert!(!drawn_after_reconnect(true, "shell:Recent"));
+        assert!(!drawn_after_reconnect(false, r"\\server\share\dir"));
+        assert!(!drawn_after_reconnect(false, r"C:\work"));
     }
 
     #[test]
