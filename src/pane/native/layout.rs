@@ -789,16 +789,22 @@ mod tests {
 
     #[test]
     fn header_click_toggles_and_picks_explorers_first_direction() {
+        use crate::pane::native::model::FolderPlacement;
         let name = sort_name();
+        assert_eq!(name.folders, FolderPlacement::AlwaysFirst);
         let again = next_sort(name, Column::Name);
         assert_eq!(again.column, Column::Name);
         assert_eq!(again.direction, Direction::Descending);
+        assert_eq!(again.folders, FolderPlacement::AlwaysFirst);
         let date = next_sort(name, Column::DateModified);
         assert_eq!(date.direction, Direction::Descending);
+        assert_eq!(date.folders, FolderPlacement::AlwaysFirst);
         let size = next_sort(name, Column::Size);
         assert_eq!(size.direction, Direction::Descending);
+        assert_eq!(size.folders, FolderPlacement::AlwaysFirst);
         let flipped = next_sort(size, Column::Size);
         assert_eq!(flipped.direction, Direction::Ascending);
+        assert_eq!(flipped.folders, FolderPlacement::AlwaysFirst);
     }
 
     #[test]

@@ -144,8 +144,10 @@ pub(crate) fn assign_group(spec: &mut GroupSpec, echo: &mut Option<String>, text
     }
 }
 
+/// Column and direction from a stored folder view. Folders stay above files.
+/// `folder-views.json` records only the column and the direction.
 pub(crate) fn sort_of(column: Column, direction: Direction) -> SortSpec {
-    SortSpec { column, direction, folders: FolderPlacement::LikeExplorer }
+    SortSpec { column, direction, folders: FolderPlacement::AlwaysFirst }
 }
 
 #[cfg(test)]
@@ -184,6 +186,7 @@ mod tests {
         assert_eq!(widths[layout::col_index(Column::Size)], 220);
         assert_eq!(widths[layout::col_index(Column::Name)], 410);
         assert_eq!(sort, sort_of(Column::DateModified, Direction::Descending));
+        assert_eq!(sort.folders, FolderPlacement::AlwaysFirst);
         assert_eq!(text_from_shown(&shown, &widths, Some(sort)), text);
     }
 
