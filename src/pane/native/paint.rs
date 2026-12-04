@@ -22,13 +22,12 @@ use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN};
 
 use super::textcache::{self, TextCache};
-use windows::Win32::Graphics::DirectWrite::IDWriteInlineObject;
 use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
 use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHSTOCKICONINFO, SHGSI_ICON, SHGSI_SMALLICON, SIID_DOCNOASSOC, SIID_FOLDER};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
 
-use super::layout::{col_index, detail_row_fill, explorer_font_px, shown_left, shown_width, ListColors, PxRect, RowLook};
-use crate::{LIST_FONT_BODY, LIST_FONT_META};
+use super::layout::{col_index, detail_row_fill, empty_text_band, explorer_font_px, shown_left, shown_width, ListColors, PxRect, RowLook};
+use crate::{px, LIST_FONT_BODY, LIST_FONT_META, LIST_SEL_BAR_DIP};
 use super::model::{Column, Direction, SortSpec};
 use crate::ui_face;
 
@@ -132,8 +131,13 @@ pub(crate) struct Renderer {
     sub: ID2D1SolidColorBrush,
     line: ID2D1SolidColorBrush,
     hover: ID2D1SolidColorBrush,
+    header_hover: ID2D1SolidColorBrush,
     sel_focus: ID2D1SolidColorBrush,
     sel_idle: ID2D1SolidColorBrush,
+    sel_focus_hover: ID2D1SolidColorBrush,
+    sel_idle_hover: ID2D1SolidColorBrush,
+    bar_focus: ID2D1SolidColorBrush,
+    bar_idle: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     folder: Option<ID2D1Bitmap>,
     file: Option<ID2D1Bitmap>,
@@ -144,7 +148,7 @@ pub(crate) struct Renderer {
     /// Fitted thumbnails for this device. Dropped with the shell bitmaps on a mode change.
     thumbs: std::collections::HashMap<String, ID2D1Bitmap>,
     dpi: i32,
-    dark_bg: u32,
+    colors: ListColors,
     w: u32,
     h: u32,
     /// Layouts for strings this list has already measured. UI thread only.
@@ -272,7 +276,7 @@ fn build_formats(dpi: i32, face: &'static str, version: u64) -> windows::core::R
         dpi,
         face,
         version,
-        body: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, body_px)?,
+        body: empty_line(body_px)?,
         name: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, name_px)?,
         meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, meta_px)?,
         head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, false, body_px)?,
@@ -312,6 +316,15 @@ fn centered_line(dip: f32) -> windows::core::Result<IDWriteTextFormat> {
         if let Ok(sign) = dw_factory().CreateEllipsisTrimmingSign(&format) {
             let _ = format.SetTrimming(&trim, &sign);
         }
+    }
+    Ok(format)
+}
+
+/// Empty-folder line. Centred in the short band under the header.
+fn empty_line(dip: f32) -> windows::core::Result<IDWriteTextFormat> {
+    let format = text_format(DWRITE_FONT_WEIGHT_NORMAL, false, dip)?;
+    unsafe {
+        let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     }
     Ok(format)
 }
@@ -358,7 +371,9 @@ fn text_format(weight: DWRITE_FONT_WEIGHT, align_right: bool, dip: f32) -> windo
         let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         let _ = format.SetTextAlignment(if align_right { DWRITE_TEXT_ALIGNMENT_TRAILING } else { DWRITE_TEXT_ALIGNMENT_LEADING });
         let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
-        let _ = format.SetTrimming(&trim, None::<&IDWriteInlineObject>);
+        if let Ok(sign) = dw_factory().CreateEllipsisTrimmingSign(&format) {
+            let _ = format.SetTrimming(&trim, &sign);
+        }
     }
     Ok(format)
 }
@@ -402,8 +417,13 @@ impl Renderer {
         let sub = solid(&target, colors.sub)?;
         let line = solid(&target, colors.line)?;
         let hover = solid(&target, colors.hover)?;
+        let header_hover = solid(&target, colors.header_hover)?;
         let sel_focus = solid(&target, colors.sel_focus)?;
         let sel_idle = solid(&target, colors.sel_idle)?;
+        let sel_focus_hover = solid(&target, colors.sel_focus_hover)?;
+        let sel_idle_hover = solid(&target, colors.sel_idle_hover)?;
+        let bar_focus = solid(&target, colors.bar_focus.unwrap_or(colors.accent))?;
+        let bar_idle = solid(&target, colors.bar_idle.unwrap_or(colors.accent))?;
         let accent = solid(&target, colors.accent)?;
         let icon_px = crate::ui::px(dpi, 16).max(1) as u32;
         super::timing::mark("stock_icons_begin");
@@ -427,8 +447,13 @@ impl Renderer {
             sub,
             line,
             hover,
+            header_hover,
             sel_focus,
             sel_idle,
+            sel_focus_hover,
+            sel_idle_hover,
+            bar_focus,
+            bar_idle,
             accent,
             folder,
             file,
@@ -436,7 +461,7 @@ impl Renderer {
             shell: std::collections::HashMap::new(),
             thumbs: std::collections::HashMap::new(),
             dpi,
-            dark_bg: colors.bg,
+            colors: *colors,
             w,
             h,
             cache: TextCache::new(),
@@ -573,10 +598,15 @@ impl Renderer {
         self.sub = solid(&self.target, colors.sub)?;
         self.line = solid(&self.target, colors.line)?;
         self.hover = solid(&self.target, colors.hover)?;
+        self.header_hover = solid(&self.target, colors.header_hover)?;
         self.sel_focus = solid(&self.target, colors.sel_focus)?;
         self.sel_idle = solid(&self.target, colors.sel_idle)?;
+        self.sel_focus_hover = solid(&self.target, colors.sel_focus_hover)?;
+        self.sel_idle_hover = solid(&self.target, colors.sel_idle_hover)?;
+        self.bar_focus = solid(&self.target, colors.bar_focus.unwrap_or(colors.accent))?;
+        self.bar_idle = solid(&self.target, colors.bar_idle.unwrap_or(colors.accent))?;
         self.accent = solid(&self.target, colors.accent)?;
-        self.dark_bg = colors.bg;
+        self.colors = *colors;
         Ok(())
     }
 
@@ -584,7 +614,7 @@ impl Renderer {
         if dpi != self.dpi || w == 0 || h == 0 {
             return false;
         }
-        if colors.bg != self.dark_bg {
+        if colors != &self.colors {
             if self.recolor(colors).is_err() {
                 return false;
             }
@@ -690,6 +720,7 @@ impl Renderer {
         if let Some(brush) = self.look_brush(look) {
             fill(&self.target, &rect, brush);
         }
+        self.paint_bar(look, rect.left, rect.top, rect.right, rect.bottom, frame.dpi);
     }
 
     fn look_brush(&self, look: RowLook) -> Option<&ID2D1SolidColorBrush> {
@@ -697,7 +728,27 @@ impl Renderer {
             RowLook::Normal => None,
             RowLook::Hover => Some(&self.hover),
             RowLook::SelectedFocus => Some(&self.sel_focus),
+            RowLook::SelectedFocusHover => Some(&self.sel_focus_hover),
             RowLook::SelectedIdle => Some(&self.sel_idle),
+            RowLook::SelectedIdleHover => Some(&self.sel_idle_hover),
+        }
+    }
+
+    fn bar_brush(&self, look: RowLook) -> Option<&ID2D1SolidColorBrush> {
+        match look {
+            RowLook::SelectedFocus | RowLook::SelectedFocusHover if self.colors.bar_focus.is_some() => Some(&self.bar_focus),
+            RowLook::SelectedIdle | RowLook::SelectedIdleHover if self.colors.bar_idle.is_some() => Some(&self.bar_idle),
+            _ => None,
+        }
+    }
+
+    /// 3 DIP bar on the left of a dark selection. Light rows have none.
+    fn paint_bar(&self, look: RowLook, left: f32, top: f32, right: f32, bottom: f32, dpi: i32) {
+        let Some(brush) = self.bar_brush(look) else { return };
+        let width = px(dpi, LIST_SEL_BAR_DIP).max(1) as f32;
+        let bar = d2rect(left, top, (left + width).min(right), bottom);
+        if bar.right > bar.left && bar.bottom > bar.top {
+            fill(&self.target, &bar, brush);
         }
     }
 
@@ -843,8 +894,11 @@ impl Renderer {
         self.draw_cached(text, role_for(column, false), rect, &brush);
     }
 
+    /// Explorer draws the empty line in a short band under the header, centred
+    /// across the list. Not the vertical middle of the whole body.
     fn centered(&mut self, text: &str, frame: &Frame) {
-        let rect = d2rect(0.0, frame.header_h as f32, self.w as f32, self.h as f32);
+        let (top, band) = empty_text_band(frame.dpi, frame.header_h);
+        let rect = d2rect(0.0, top as f32, self.w as f32, (top + band) as f32);
         let brush = self.sub.clone();
         self.draw_cached(text, TextRole::Body, rect, &brush);
     }
@@ -886,7 +940,7 @@ impl Renderer {
             }
             let bottom = header.y.saturating_add(header.h);
             if header.hot || header.focused {
-                let fill = if header.focused { &self.sel_focus } else { &self.hover };
+                let fill = if header.focused { &self.sel_focus } else { &self.header_hover };
                 let rr = D2D1_ROUNDED_RECT {
                     rect: d2rect(1.0, header.y as f32 + 1.0, frame.client_w.max(1) as f32 - 1.0, bottom as f32 - 1.0),
                     radiusX: frame.radius as f32,
@@ -969,6 +1023,7 @@ impl Renderer {
         if let Some(fill) = self.look_brush(look) {
             unsafe { self.target.FillRoundedRectangle(&rr, fill) };
         }
+        self.paint_bar(look, x as f32, (y + 1) as f32, (x + frame.cell_w) as f32, (y + frame.row_h - 1) as f32, frame.dpi);
         if focused && focus_live {
             self.focus_outline(&rr, true);
         }

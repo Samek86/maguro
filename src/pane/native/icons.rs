@@ -28,7 +28,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_OVERLAYINDEX, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE, SHIL_LARGE,
+    SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_OVERLAYINDEX, SHGFI_SYSICONINDEX, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE, SHIL_LARGE,
     SHIL_SMALL,
 };
 
@@ -1060,6 +1060,35 @@ fn shell_lookup(path: &str, attr: u32, real: bool) -> Option<IconId> {
         let index = (raw & 0x00FF_FFFF) as i32;
         let overlay = if real { (raw >> 24) as u8 } else { 0 };
         Some(IconId { index, overlay })
+    }
+}
+
+/// Localized type name for a name that may not exist. `SHGFI_USEFILEATTRIBUTES`
+/// keeps this off the disk. The same gate as icon lookup, because
+/// `SHGetFileInfoW` is process-wide.
+pub(crate) fn file_type_name(pseudo: &str) -> Option<String> {
+    assert_not_ui_thread();
+    let _gate = shell_gate().lock().unwrap_or_else(|err| err.into_inner());
+    unsafe {
+        let wide = HSTRING::from(pseudo);
+        let mut info = SHFILEINFOW::default();
+        let flags = SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES;
+        let ret = SHGetFileInfoW(
+            &wide,
+            FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_NORMAL.0),
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            flags,
+        );
+        if !info.hIcon.is_invalid() {
+            let _ = DestroyIcon(info.hIcon);
+        }
+        if ret == 0 {
+            return None;
+        }
+        let end = info.szTypeName.iter().position(|&unit| unit == 0).unwrap_or(info.szTypeName.len());
+        let text = String::from_utf16_lossy(&info.szTypeName[..end]).trim().to_string();
+        (!text.is_empty()).then_some(text)
     }
 }
 

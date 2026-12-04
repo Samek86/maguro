@@ -16,7 +16,10 @@ use windows::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_DIR
 use windows::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, CPS_COMPLETE, GCS_COMPSTR, GCS_RESULTSTR, HIMC, ImmGetCandidateWindow, ImmGetCompositionStringW, ImmGetContext, ImmGetDefaultIMEWnd, ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionStringW, ImmSetCompositionWindow, NI_COMPOSITIONSTR, SCS_SETSTR,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
+use windows::Win32::Foundation::{FreeLibrary, HINSTANCE};
+use windows::Win32::System::LibraryLoader::LoadLibraryW;
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, LoadStringW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
+use windows::core::PWSTR;
 use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, Kind, ListingRequest, Phase, ReadLimits, StreamTiming};
 use crate::pane::native::icons::{self, IconState, RowAsk, WM_NATIVE_ICON};
 use crate::pane::native::thumbs::{self, ThumbAsk, ThumbState, WM_NATIVE_THUMB};
@@ -25,7 +28,7 @@ use crate::pane::native::kind::{self, list_kind, ListKind};
 use crate::pane::native::grid::{self, Mode};
 use crate::pane::native::group::{self, Flow, GroupKey, GroupSpec, Place, SlotKey};
 use crate::pane::native::layout::{
-    self, anchor_row, autofit_span, clamp_hscroll, clamp_top, hit_shown, hit_test, hover_rows, invalidate_rects, list_colors, metrics, next_sort, page_rows, row_invalidate_rect, row_look, row_style,
+    self, anchor_row, autofit_span, clamp_hscroll, clamp_top, hit_shown, hit_test, hover_rows, invalidate_rects, list_colors_accent, metrics, next_sort, page_rows, row_invalidate_rect, row_look, row_style,
     rows_touching, scroll_paint, shown_width, update_covers_most, visible_band, wheel_rows, BlitBand, FullReason, Hit, PxRect, ScrollBox, ScrollPaint,
 };
 use crate::pane::native::snap;
@@ -1016,13 +1019,19 @@ fn start_listing(hwnd: HWND, path: &str) {
     invalidate_full(hwnd, "data");
 }
 
+fn paint_colors() -> layout::ListColors {
+    let dark = crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed);
+    let accent = crate::app_try(|app| app.s.accent_now()).unwrap_or(crate::ACCENT);
+    list_colors_accent(dark, accent)
+}
+
 fn ensure_renderer(hwnd: HWND) {
     let Some(rc) = client_box(hwnd) else { return };
     with_state(hwnd, |st| {
         if st.renderer.is_some() {
             return;
         }
-        let colors = list_colors(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed));
+        let colors = paint_colors();
         timing::mark("render_target_begin");
         st.renderer = Renderer::new(hwnd, st.dpi, &colors, rc.right as u32, rc.bottom as u32).ok();
         timing::mark("render_target_end");
@@ -5747,7 +5756,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
     let empty = if st.failed {
         Some(crate::tr(crate::Key::CanTOpenThisFolder).to_string())
     } else if st.complete && st.rows.is_empty() {
-        Some(crate::tr(crate::Key::FolderEmpty).to_string())
+        Some(shell_folder_empty())
     } else {
         None
     };
@@ -5770,7 +5779,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
         columns: g.as_ref().map(|g| g.columns).unwrap_or(1),
         cell_w: g.as_ref().map(|g| g.cell_w).unwrap_or(0),
         label_lines: g.as_ref().map(|g| g.lines).unwrap_or(1),
-        colors: list_colors(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed)),
+        colors: paint_colors(),
         sort: st.sort,
         headers: header_texts(),
         empty,
@@ -5794,6 +5803,31 @@ fn group_header_paint(st: &State, band: usize, y: i32, h: i32) -> Option<GroupHe
         y,
         h,
     })
+}
+
+/// `shell32` string 4159, the sentence the hosted Explorer list shows
+/// ("This folder is empty." / "이 폴더는 비어 있습니다."). Maguro's own Korean
+/// line is a different sentence, so the drawn list uses the shell one.
+const SHELL_EMPTY_FOLDER: u32 = 4159;
+
+fn shell_folder_empty() -> String {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| load_shell_string(SHELL_EMPTY_FOLDER).unwrap_or_else(|| crate::tr(crate::Key::FolderEmpty).to_string())).clone()
+}
+
+fn load_shell_string(id: u32) -> Option<String> {
+    unsafe {
+        let lib = LoadLibraryW(windows::core::w!("shell32.dll")).ok()?;
+        let mut buf = [0u16; 256];
+        let n = LoadStringW(Some(HINSTANCE(lib.0)), id, PWSTR(buf.as_mut_ptr()), buf.len() as i32);
+        let _ = FreeLibrary(lib);
+        if n <= 0 {
+            return None;
+        }
+        let n = (n as usize).min(buf.len());
+        let text = String::from_utf16_lossy(&buf[..n]).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
 }
 
 fn header_texts() -> [String; 4] {
@@ -7045,6 +7079,13 @@ mod tests {
     use super::{batch_plan, on_enum, on_model, with_state, BatchPlan, Inflight, WM_NATIVE_ENUM, WM_NATIVE_MODEL};
     use crate::pane::native::enumerate::{EnumNote, Generation, Listing, Phase};
     use crate::pane::native::model::{request_model, ModelRequest, SortSpec};
+
+    #[test]
+    fn empty_folder_text_is_the_shell_sentence() {
+        let text = super::shell_folder_empty();
+        assert!(!text.is_empty(), "{text}");
+        assert_ne!(text, "이 폴더는 비어 있어요.");
+    }
 
     #[test]
     fn the_first_screen_uses_the_earliest_partial() {
