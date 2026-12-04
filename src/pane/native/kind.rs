@@ -113,6 +113,15 @@ fn path_has_archive(path: &str) -> bool {
     path.split(['\\', '/']).filter(|seg| !seg.is_empty()).any(archive_segment)
 }
 
+/// A `.zip` or `.cab` file. Explorer browses these as folders. The drawn list
+/// must not: Win32 reports them as files, so a double-click would launch them.
+/// A path inside the archive (`a.zip\inner`) is not the file itself.
+pub(crate) fn shell_archive_file(path: &str) -> bool {
+    let path = plain_body(path.trim());
+    let name = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("");
+    ends_ext(name, ".zip") || ends_ext(name, ".cab")
+}
+
 fn archive_segment(seg: &str) -> bool {
     if seg.len() == 2 && seg.as_bytes().get(1) == Some(&b':') {
         return false;
@@ -191,5 +200,18 @@ mod tests {
         assert_eq!(parent_path(r"\\server\share"), None);
         assert_eq!(parent_path("shell:Recent"), None);
         assert_eq!(parent_path(r"C:\a.zip\inner"), None);
+    }
+
+    #[test]
+    fn zip_and_cab_files_stay_on_the_explorer_list() {
+        assert!(shell_archive_file(r"C:\data\a.zip"));
+        assert!(shell_archive_file(r"C:\data\a.CAB"));
+        assert!(shell_archive_file(r"\\server\share\notes.zip"));
+        assert!(!shell_archive_file(r"C:\data\a.zip\inner"));
+        assert!(!shell_archive_file(r"C:\data\notes.txt"));
+        assert!(!shell_archive_file(r"C:\data\folder.zip.txt"));
+        assert_eq!(list_kind(true, r"C:\data\a.zip"), ListKind::Shell);
+        assert_eq!(list_kind(true, r"C:\data\a.cab"), ListKind::Shell);
+        assert_eq!(list_kind(true, r"C:\data"), ListKind::Native);
     }
 }

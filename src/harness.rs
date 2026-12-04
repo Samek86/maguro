@@ -349,7 +349,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "reconnect" | "jump-folders" | "dialog-menu" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -669,6 +669,11 @@ fn dispatch_ui(line: &str) -> String {
         "pane-tab" => pane_tab_reply(&value),
         "win-tab" => win_tab_reply(&value),
         "session" => session_reply(&value),
+        "locate" => locate_reply(&value),
+        "nav-up" => nav_up_reply(),
+        "reconnect" => reconnect_reply(&value),
+        "jump-folders" => jump_folders_reply(),
+        "dialog-menu" => dialog_menu_reply(&value),
         "new-folder" => new_item_reply(true),
         "new-file" => new_item_reply(false),
         "ime" => ime_reply(&value),
@@ -1263,6 +1268,234 @@ fn column_reply(value: &Value) -> String {
         return state_reply();
     }
     finish(json!({"kind": "explorer", "id": id, "width": width}))
+}
+
+fn locate_reply(value: &Value) -> String {
+    let Some(path) = value.get("path").and_then(|item| item.as_str()).filter(|path| !path.is_empty()) else {
+        return fail("locate needs a path");
+    };
+    let pane = crate::active_pane();
+    let opened = unsafe { crate::open_hit_location(pane, path) };
+    let kind = kind_name(showing(pane));
+    let here = crate::app(|app| app.s.paths.get(pane).cloned().unwrap_or_default());
+    finish(json!({
+        "opened": opened,
+        "kind": kind,
+        "path": here,
+        "fallback": crate::pane::native::fallback_count(),
+    }))
+}
+
+/// Up button. Same `browse(SBSP_PARENT)` the pane button uses, including a zip
+/// folder that is on the Explorer list.
+fn nav_up_reply() -> String {
+    let pane = crate::active_pane();
+    unsafe { crate::browse(pane, SBSP_PARENT) };
+    let (path, kind) = crate::app(|app| {
+        let path = app.s.paths.get(pane).cloned().unwrap_or_default();
+        let kind = app.panes.get(pane).and_then(|slot| slot.as_ref()).is_some_and(|slot| slot.list.is_native());
+        (path, kind)
+    });
+    finish(json!({
+        "kind": kind_name(kind),
+        "path": path,
+        "fallback": crate::pane::native::fallback_count(),
+    }))
+}
+
+/// The browse `WM_NET` runs after a share reconnects. Does not call WNet.
+/// An ordinary path opens on the drawn list. A zip path reports `drawn: false`.
+fn reconnect_reply(value: &Value) -> String {
+    let pane = crate::active_pane();
+    let path = value.get("path").and_then(|item| item.as_str()).filter(|path| !path.is_empty()).map(|path| path.to_string()).unwrap_or_else(|| {
+        crate::app(|app| app.s.paths.get(pane).cloned().unwrap_or_default())
+    });
+    let native_on = crate::settings::native_list();
+    let drawn = crate::drawn_after_reconnect(native_on, &path);
+    let held = crate::pane::native::shell_held(pane);
+    let navigated = if drawn && !held && !path.is_empty() {
+        unsafe { crate::navigate(pane, &path) }
+    } else {
+        false
+    };
+    let here = crate::app(|app| app.s.paths.get(pane).cloned().unwrap_or_default());
+    finish(json!({
+        "drawn": drawn,
+        "held": held,
+        "navigated": navigated,
+        "kind": kind_name(showing(pane)),
+        "path": here,
+        "asked": path,
+        "fallback": crate::pane::native::fallback_count(),
+    }))
+}
+
+fn jump_folders_reply() -> String {
+    let folders = crate::dialogjump::folders_now();
+    let (active, path) = crate::app(|app| {
+        let active = app.s.active;
+        let path = app.s.paths.get(active).cloned().unwrap_or_default();
+        (active, path)
+    });
+    finish(json!({
+        "folders": folders,
+        "active": active,
+        "path": path,
+        "kind": kind_name(showing(active)),
+        "fallback": crate::pane::native::fallback_count(),
+    }))
+}
+
+fn dialog_menu_reply(value: &Value) -> String {
+    let shot = value.get("shot").and_then(|item| item.as_str()).filter(|path| !path.is_empty()).map(PathBuf::from);
+    if let Some(path) = &shot {
+        if path_blocked(path) {
+            return fail("that path is not a place the channel may write");
+        }
+    }
+    let folders = crate::dialogjump::folders_now();
+    if folders.is_empty() {
+        return fail("no folders to show");
+    }
+    let dialog = unsafe { own_file_dialog() };
+    if dialog.0.is_null() {
+        return fail("the file dialog could not be created");
+    }
+    let mut pid = 0u32;
+    unsafe { let _ = GetWindowThreadProcessId(dialog, Some(&mut pid)); }
+    let title = window_title(dialog);
+    if pid != unsafe { GetCurrentProcessId() } || title != "Maguro native-connect" {
+        unsafe { let _ = DestroyWindow(dialog); }
+        return fail("the dialog pid or title did not match");
+    }
+    if let Some(path) = shot.clone() {
+        MENU_SHOT.with(|slot| *slot.borrow_mut() = Some(path));
+        MENU_TICKS.with(|cell| cell.set(0));
+        unsafe { let _ = SetTimer(Some(dialog), MENU_SHOT_TIMER, 40, Some(menu_shot_timer)); }
+    }
+    let picked = unsafe { crate::dialogjump::show_menu(dialog) };
+    unsafe {
+        let _ = KillTimer(Some(dialog), MENU_SHOT_TIMER);
+        let _ = DestroyWindow(dialog);
+    }
+    let wrote = shot.as_ref().is_some_and(|path| path.is_file());
+    MENU_SHOT.with(|slot| *slot.borrow_mut() = None);
+    finish(json!({
+        "folders": folders,
+        "picked": picked,
+        "shot": wrote,
+        "pid": pid,
+        "title": title,
+        "fallback": crate::pane::native::fallback_count(),
+    }))
+}
+
+const MENU_SHOT_TIMER: usize = 0x4D_47_44_31;
+
+thread_local! {
+    static MENU_SHOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static MENU_TICKS: Cell<u32> = const { Cell::new(0) };
+}
+
+unsafe extern "system" fn menu_shot_timer(hwnd: HWND, _msg: u32, id: usize, _time: u32) {
+    if id != MENU_SHOT_TIMER {
+        return;
+    }
+    let ticks = MENU_TICKS.with(|cell| {
+        let next = cell.get().saturating_add(1);
+        cell.set(next);
+        next
+    });
+    if let Some(menu) = find_popup_menu() {
+        let path = MENU_SHOT.with(|slot| slot.borrow().clone());
+        if let Some(path) = path {
+            let _ = capture_png(menu, &path, false);
+        }
+        MENU_SHOT.with(|slot| *slot.borrow_mut() = None);
+        MENU_TICKS.with(|cell| cell.set(0));
+        let _ = KillTimer(Some(hwnd), MENU_SHOT_TIMER);
+        let _ = EndMenu();
+        return;
+    }
+    // About two seconds. Close the menu even if its class was not the one we know.
+    if ticks >= 50 {
+        MENU_TICKS.with(|cell| cell.set(0));
+        let _ = KillTimer(Some(hwnd), MENU_SHOT_TIMER);
+        let _ = EndMenu();
+    }
+}
+
+fn find_popup_menu() -> Option<HWND> {
+    let mut found = None;
+    unsafe {
+        let _ = EnumWindows(Some(enum_popup_menu), LPARAM(&mut found as *mut Option<HWND> as isize));
+    }
+    found
+}
+
+unsafe extern "system" fn enum_popup_menu(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let slot = &mut *(lp.0 as *mut Option<HWND>);
+    let mut buf = [0u16; 32];
+    let n = GetClassNameW(hwnd, &mut buf);
+    if n <= 0 {
+        return TRUE;
+    }
+    let class = String::from_utf16_lossy(&buf[..n as usize]);
+    if class != "#32768" {
+        return TRUE;
+    }
+    let mut pid = 0u32;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == GetCurrentProcessId() && IsWindowVisible(hwnd).as_bool() {
+        *slot = Some(hwnd);
+        return FALSE;
+    }
+    TRUE
+}
+
+unsafe fn own_file_dialog() -> HWND {
+    let dialog = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        windows::core::w!("#32770"),
+        windows::core::w!("Maguro native-connect"),
+        WS_POPUP | WS_CAPTION | WS_VISIBLE,
+        60,
+        60,
+        440,
+        200,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap_or_default();
+    if dialog.0.is_null() {
+        return dialog;
+    }
+    let _ = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        windows::core::w!("Edit"),
+        windows::core::w!(""),
+        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x80),
+        16,
+        48,
+        400,
+        24,
+        Some(dialog),
+        Some(HMENU(0x480isize as _)),
+        None,
+        None,
+    );
+    dialog
+}
+
+fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
 }
 
 fn open_reply(value: &Value) -> String {

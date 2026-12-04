@@ -293,6 +293,71 @@ thread_local! {
     static NO_REVERT: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Panes that left the drawn list on purpose (list, tiles, content). A later
+/// shell navigation must not pull those folders back onto the drawn list.
+fn shell_hold_slot() -> &'static [std::sync::atomic::AtomicBool; crate::MAXP] {
+    static SLOT: std::sync::OnceLock<Box<[std::sync::atomic::AtomicBool; crate::MAXP]>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Box::new(std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)))).as_ref()
+}
+
+pub(crate) fn shell_held(pane: usize) -> bool {
+    pane < crate::MAXP && shell_hold_slot()[pane].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn hold_shell(pane: usize) {
+    if pane < crate::MAXP {
+        shell_hold_slot()[pane].store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn clear_shell_hold(pane: usize) {
+    if pane < crate::MAXP {
+        shell_hold_slot()[pane].store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Select and scroll `name` once the next listing has rows.
+pub(crate) fn arm_reveal(pane: usize, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    set_recall_pane(pane, open::Recall::reveal(name.to_string()));
+}
+
+pub(crate) fn clear_reveal(pane: usize) {
+    clear_recall_pane(pane);
+}
+
+/// Hide the drawn list so a shell folder (zip, cab, This PC) can show.
+/// This is not [`fallback`]: the folder was never one the drawn list claims.
+pub(crate) unsafe fn yield_shell(pane: usize) {
+    if !showing(pane) {
+        return;
+    }
+    let host = crate::app(|a| {
+        if let Some(p) = a.panes.get_mut(pane).and_then(|p| p.as_mut()) {
+            p.list.set_native(false);
+            p.hwnd
+        } else {
+            HWND::default()
+        }
+    });
+    with_state(native_hwnd(pane), |st| {
+        st.generation.bump();
+        st.inflight = None;
+        st.queued = None;
+        st.watch.stop();
+    });
+    let list = native_hwnd(pane);
+    if !list.0.is_null() {
+        super::filedrop::revoke(list);
+        let _ = ShowWindow(list, SW_HIDE);
+    }
+    if !host.0.is_null() {
+        crate::layout_pane(host);
+    }
+}
+
 fn set_how(how: How) {
     HOW.with(|cell| cell.set(how as u8));
 }
@@ -616,7 +681,9 @@ pub(crate) unsafe fn go_forward(pane: usize) -> bool {
 }
 
 fn travel(pane: usize, back: bool) -> bool {
-    if !crate::settings::native_list() || pane >= crate::MAXP {
+    // A zip, cab, or other shell folder owns Back and Forward. The drawn list's
+    // log would skip that visit. `false` leaves the Explorer log in charge.
+    if !crate::settings::native_list() || !showing(pane) || pane >= crate::MAXP {
         return false;
     }
     let dest = {
@@ -686,6 +753,7 @@ fn note_arrival(pane: usize, path: &str) {
 }
 
 pub(crate) unsafe fn open_folder(pane: usize, path: &str) -> windows::core::Result<()> {
+    clear_shell_hold(pane);
     if timing::origin() == 0 {
         timing::begin(path);
     }
@@ -1825,6 +1893,7 @@ pub(crate) fn fallback_count() -> u64 {
 
 pub(crate) unsafe fn fallback(pane: usize) {
     fallback_hits().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    hold_shell(pane);
     let name = top_name(pane);
     if let Some(name) = name {
         *PENDING_TOP.lock().unwrap_or_else(|err| err.into_inner()) = Some((pane, name));
@@ -2312,6 +2381,12 @@ unsafe fn run_open(pane: usize, folder: &str, name: &str, is_dir: bool, immediat
         crate::archive::begin_open(pane, &path);
         return;
     }
+    // Explorer opens a zip or cab as a folder. The file attributes say it is a
+    // file, so the drawn list would launch it instead of browsing in.
+    if !is_dir && kind::shell_archive_file(&path) {
+        let _ = crate::navigate(pane, &path);
+        return;
+    }
     let link_target = if crate::folderapp::link_file(&path) { crate::folder_link_target(&path) } else { None };
     let folder_row = is_dir || link_target.is_some() || crate::local_directory(&path);
     let probe_at = link_target.as_deref().unwrap_or(path.as_str());
@@ -2358,6 +2433,14 @@ fn land_recall(hwnd: HWND, st: &mut State, recall: &open::Recall) -> bool {
     if !recall.focus.is_empty() {
         if let Some(index) = find_name(st, &recall.focus) {
             st.focus = index;
+            // A reveal (Up, a search hit, Show in folder) selects that row.
+            // History recall keeps the selection it stored.
+            if recall.top.is_none() && recall.kept.is_none() {
+                if let Some(&id) = st.rows.get(index) {
+                    let len = st.model.as_ref().map(|model| model.listing().len()).unwrap_or(0);
+                    st.sel.click_one(len, id);
+                }
+            }
         } else if !st.complete {
             return false;
         }

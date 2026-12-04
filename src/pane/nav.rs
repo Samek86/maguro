@@ -13,7 +13,7 @@ use windows::Win32::NetworkManagement::WNet::{
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES};
 use windows::Win32::UI::Controls::LVS_SHOWSELALWAYS;
 
-use super::reconnect::{cached_kind, folder_is_share, needs_credentials, next_resume_wait, share_root_of, RESUME_RETRIES};
+use super::reconnect::{cached_kind, drawn_after_reconnect, folder_is_share, needs_credentials, next_resume_wait, share_root_of, RESUME_RETRIES};
 
 // ---------- navigation ----------
 
@@ -1233,6 +1233,20 @@ pub(crate) unsafe fn net_done(h: HWND, id: usize) {
         }
         return;
     }
+    // One browse. An ordinary drive or UNC path is the drawn list. BrowseToIDList
+    // here would show the Explorer list and then browse again. A pane that chose
+    // list, tiles, or content stays on Explorer (`shell_held`).
+    if drawn_after_reconnect(crate::settings::native_list(), &done.path) && !super::native::shell_held(i) {
+        free_pidl(done.pidl);
+        let ok = navigate(i, &done.path);
+        if ok {
+            focus_view(i);
+        } else {
+            show_link_fail(i, h, id, &done.path, false);
+        }
+        return;
+    }
+    super::native::yield_shell(i);
     let ok = eb_of(i).is_some_and(|eb| browse_id(&eb, pidl, SBSP_ABSOLUTE).is_ok());
     free_pidl(done.pidl);
     if ok {
@@ -1349,6 +1363,9 @@ pub(crate) unsafe fn try_nav(i: usize, path: &str) -> Result<()> {
     if super::native::wants_native(path) {
         return super::native::open_folder(i, path);
     }
+    // Zip, cab, and other shell folders. The drawn list must not stay on top
+    // of the Explorer view, and this is not a fallback of an ordinary folder.
+    super::native::yield_shell(i);
     if share_path(path) {
         // Accepted: BrowseToIDList runs on WM_NET, after the worker has a PIDL or the wait ends.
         return if start_share(i, path, false, None, None, false, None) { Ok(()) } else { Err(Error::from(E_FAIL)) };
@@ -1604,6 +1621,7 @@ pub(crate) unsafe fn browse_item(i: usize, si: &IShellItem) {
         let _ = navigate(i, &path);
         return;
     }
+    super::native::yield_shell(i);
     if let Some(h) = pane_hwnd(i) {
         end_share(i, h);
     }
@@ -2069,6 +2087,7 @@ pub(crate) unsafe fn go_edit(i: usize) {
                     if super::native::wants_native(&target) {
                         navigate(i, &target).then_some(true)
                     } else {
+                        super::native::yield_shell(i);
                         eb_of(i).is_some_and(|eb| browse_id(&eb, pidl, SBSP_ABSOLUTE).is_ok()).then_some(true)
                     }
                 } else {
@@ -3786,6 +3805,26 @@ unsafe fn scroll_shell_to_name(i: usize, want: &str) {
     }
 }
 
+/// The archive file a shell folder just left, when `parent` is the ordinary folder
+/// that contains it. `C:\sample2` is not a child of `C:\sample`.
+fn shell_child_name(left: &str, parent: &str) -> Option<String> {
+    let left = left.trim().trim_end_matches(['\\', '/']);
+    let parent = parent.trim().trim_end_matches(['\\', '/']);
+    if parent.is_empty() || left.len() <= parent.len() {
+        return None;
+    }
+    if !left[..parent.len()].eq_ignore_ascii_case(parent) {
+        return None;
+    }
+    let sep = left.as_bytes().get(parent.len()).copied()?;
+    if sep != b'\\' && sep != b'/' {
+        return None;
+    }
+    let rest = left[parent.len() + 1..].trim_start_matches(['\\', '/']);
+    let first = rest.split(['\\', '/']).next().filter(|seg| !seg.is_empty())?;
+    super::native::kind::shell_archive_file(first).then(|| first.to_string())
+}
+
 pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
     let ran = crate::crash::guard(std::panic::AssertUnwindSafe(|| unsafe { on_nav_impl(i, pidl) }));
     if ran.is_err() {
@@ -3824,7 +3863,7 @@ unsafe fn on_nav_impl(i: usize, pidl: *const ITEMIDLIST) {
         }
     }
     let mut forked = false;
-    let landed = app(|a| {
+    let (landed, left) = app(|a| {
         // A pane-tab click stores the destination in `paths` before this browse.
         // The folder that was on screen is `tab_left`; visiting from `paths` would
         // see the destination twice and record nothing.
@@ -3863,7 +3902,8 @@ unsafe fn on_nav_impl(i: usize, pidl: *const ITEMIDLIST) {
         });
         let refreshing = packed.as_ref().map(|item| item.3).unwrap_or(false);
         let chosen = bind_open_view(a, i, &path, refreshing);
-        packed.map(|(hwnd, browser, ticket, _)| (hwnd, browser, (chosen.mode, chosen.icon), chosen.columns, chosen.group, ticket))
+        let landed = packed.map(|(hwnd, browser, ticket, _)| (hwnd, browser, (chosen.mode, chosen.icon), chosen.columns, chosen.group, ticket));
+        (landed, old)
     });
     if forked {
         repaint_pane_tabs(i);
@@ -3945,6 +3985,15 @@ unsafe fn on_nav_impl(i: usize, pidl: *const ITEMIDLIST) {
     super::native::note_shell_arrival(i, &parse);
     if let Some(name) = super::native::take_pending_top(i) {
         scroll_shell_to_name(i, &name);
+    }
+    // The shell landed on an ordinary folder (Up out of a zip, Back from a cab).
+    // Show the drawn list for that folder. One listing, not a second Explorer browse.
+    // A view the drawn list cannot draw (`shell_held`) stays on Explorer.
+    if !theme_same && super::native::wants_native(&parse) && !super::native::showing(i) && !super::native::shell_held(i) {
+        if let Some(name) = shell_child_name(&left, &parse) {
+            super::native::arm_reveal(i, &name);
+        }
+        let _ = super::native::open_folder(i, &parse);
     }
     super::recent::on_arrived(i, &parse);
     crate::shell::listsync::retarget(app(|a| a.main));
@@ -5387,6 +5436,21 @@ impl IDropTarget_Impl for PaneDrop_Impl {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shell_child_tests {
+    use super::shell_child_name;
+
+    #[test]
+    fn leaving_a_zip_names_the_archive_in_the_parent() {
+        assert_eq!(shell_child_name(r"C:\sample\a.zip", r"C:\sample").as_deref(), Some("a.zip"));
+        assert_eq!(shell_child_name(r"C:\sample\a.cab\inner", r"C:\sample").as_deref(), Some("a.cab"));
+        assert_eq!(shell_child_name(r"C:\sample2\a.zip", r"C:\sample"), None);
+        assert_eq!(shell_child_name(r"C:\sample\notes.txt", r"C:\sample"), None);
+        assert_eq!(shell_child_name(r"C:\sample", r"C:\sample"), None);
+        assert_eq!(shell_child_name(r"C:\sample\a.zip", r"C:\sample\").as_deref(), Some("a.zip"));
     }
 }
 

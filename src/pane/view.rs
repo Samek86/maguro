@@ -2062,6 +2062,9 @@ pub(crate) unsafe fn drop_row_at(i: usize, pt: POINT) -> DropRow {
 }
 
 pub(crate) unsafe fn select_named(i: usize, name: &str) -> bool {
+    if crate::pane::native::showing(i) {
+        return crate::pane::native::select_parsing_name(i, name);
+    }
     let Some(fv) = view_of::<IFolderView2>(i) else { return false };
     let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0);
     let flags = (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0) as u32;

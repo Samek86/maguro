@@ -886,13 +886,12 @@ unsafe fn activate_hit(i: usize, hit: &FindHit) {
             navigate(i, &p);
         }
         FindHitOpen::File { path, folder } => {
-            let cur = app(|a| a.s.paths.get(i).cloned().unwrap_or_default());
             let share = share_path(&path);
             launch_file(i, &path);
             // A share that was labelled a file can still be a folder. The handoff browses it
             // in this pane; moving to the parent afterwards would undo that.
-            if !(share && crate::folderapp::shown_on()) && !folder.is_empty() && !same_dir(&folder, &cur) {
-                navigate(i, &folder);
+            if !(share && crate::folderapp::shown_on()) {
+                let _ = reveal_file_folder(i, &path, &folder);
             }
         }
     }
@@ -971,6 +970,40 @@ unsafe fn open_find_dbl(i: usize, hit: &FindHit) {
 
 fn same_dir(a: &str, b: &str) -> bool {
     a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'))
+}
+
+fn path_leaf(path: &str) -> &str {
+    path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("")
+}
+
+/// Open `folder` and, on the drawn list, select `path`'s name. The Explorer list
+/// is unchanged: it does not select after Enter on a hit. The hidden shell view
+/// is not the selection, so the drawn list selects the name itself.
+pub(crate) unsafe fn open_hit_location(i: usize, path: &str) -> bool {
+    let dir = local_directory(path);
+    match hit_open(path, dir) {
+        FindHitOpen::Folder(folder) => navigate(i, &folder),
+        FindHitOpen::File { path, folder } => reveal_file_folder(i, &path, &folder),
+    }
+}
+
+unsafe fn reveal_file_folder(i: usize, path: &str, folder: &str) -> bool {
+    if folder.is_empty() {
+        return false;
+    }
+    let cur = app(|a| a.s.paths.get(i).cloned().unwrap_or_default());
+    let leaf = path_leaf(path);
+    if same_dir(folder, &cur) {
+        return if super::native::showing(i) && !leaf.is_empty() { super::native::select_parsing_name(i, leaf) } else { true };
+    }
+    if super::native::wants_native(folder) && !leaf.is_empty() {
+        super::native::arm_reveal(i, leaf);
+    }
+    let ok = navigate(i, folder);
+    if !ok {
+        super::native::clear_reveal(i);
+    }
+    ok
 }
 
 fn publish(hwnd: isize, gen: usize, hits: Vec<FindHit>, more: bool, done: bool, engine: FindEngine) {
