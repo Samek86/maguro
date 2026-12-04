@@ -1,7 +1,9 @@
 //! Sort and filter for one in-memory [`Listing`].
 //!
-//! Each name gets one Windows sort key, built with
+//! Each display name gets one Windows sort key, built with
 //! `LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_SORTKEY | NORM_IGNORECASE | SORT_DIGITSASNUMBERS)`.
+//! [`make_keys`] keys whatever UTF-16 it is given, which tests pass as the real
+//! file name. The model worker keys [`super::display`] instead.
 //! `LOCALE_NAME_USER_DEFAULT` is a null locale name. Keys live only in memory:
 //! a Windows update can change them, so they are never written out. The bytes
 //! sit in one buffer with a sentinel offset table, the same shape as the
@@ -32,6 +34,7 @@ use windows::Win32::Globalization::{
 use windows::Win32::UI::Shell::{AssocQueryStringW, PathMatchSpecW, ASSOCF_NONE, ASSOCSTR_FRIENDLYDOCNAME};
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
 
+use super::display::DisplayNames;
 use super::enumerate::{assert_not_ui_thread, Item, Listing};
 
 /// Below this many new names, sort keys are built on the calling thread.
@@ -195,8 +198,15 @@ impl TypeKeys {
 }
 
 /// Sorted indices for one listing. `view` is `sorted` after the current filter.
+/// `display` is what paint, name order, and the filter read. Identity means
+/// the real file name.
 pub(crate) struct ListModel {
     listing: Arc<Listing>,
+    display: Arc<DisplayNames>,
+    /// `a.s.ext` captured when `display` was built.
+    show_ext: bool,
+    /// Folder the names were listed from. Empty for a synthetic listing.
+    dir: String,
     keys: NameKeys,
     types: Option<TypeKeys>,
     sort: SortSpec,
@@ -214,6 +224,9 @@ impl ListModel {
         let keys = make_keys_mode(&listing, base, KeyMode::Auto);
         let mut model = Self {
             listing,
+            display: Arc::new(DisplayNames::identity()),
+            show_ext: true,
+            dir: String::new(),
             keys,
             types: None,
             sort,
@@ -223,6 +236,22 @@ impl ListModel {
         };
         model.rebuild(false);
         model
+    }
+
+    /// The string paint draws. The real file name when no display cache was built.
+    pub(crate) fn shown_units(&self, index: usize) -> &[u16] {
+        if let Some(units) = self.display.units(index) {
+            return units;
+        }
+        self.listing.name_units(index).unwrap_or(&[])
+    }
+
+    pub(crate) fn shown_name(&self, index: usize) -> String {
+        String::from_utf16_lossy(self.shown_units(index))
+    }
+
+    pub(crate) fn display(&self) -> &Arc<DisplayNames> {
+        &self.display
     }
 
     pub(crate) fn view(&self) -> &[u32] {
@@ -278,16 +307,18 @@ impl ListModel {
     /// New `PathMatchSpecW` spec, applied to the full sorted order. `""` keeps every row.
     pub(crate) fn refilter(&mut self, spec: &str) {
         self.filter = spec.to_string();
-        self.view = filter(&self.listing, &self.sorted, &self.filter);
+        self.view = filter_rows(&self.listing, &self.display, &self.sorted, &self.filter);
     }
 
-    /// `listing` is a later snapshot. Keys for a matching prefix are kept.
+    /// `listing` is a later snapshot. Keys for a matching display-name prefix are kept.
     pub(crate) fn extend(&mut self, listing: Arc<Listing>) {
+        let display = Arc::new(super::display::build(std::path::Path::new(&self.dir), &listing, self.show_ext));
         let old = std::mem::replace(&mut self.keys, NameKeys::empty());
-        self.keys = make_keys_mode(&listing, Some(old), KeyMode::Auto);
+        self.keys = keys_from(display.as_ref(), Some(old), KeyMode::Auto);
         if let Some(types) = self.types.take() {
             self.types = Some(type_keys(&listing, Some(types)));
         }
+        self.display = display;
         self.listing = listing;
         self.rebuild(false);
     }
@@ -307,7 +338,33 @@ impl ListModel {
         }
         self.sorted = sort(&self.listing, &self.keys, self.types.as_ref(), self.sort);
         super::timing::mark_worker_extra("sort_done", &format!("items={count}"));
-        self.view = filter(&self.listing, &self.sorted, &self.filter);
+        self.view = filter_rows(&self.listing, &self.display, &self.sorted, &self.filter);
+    }
+}
+
+/// UTF-16 the sort key is built from. The listing's real name, or a display name.
+trait NameAt: Sync {
+    fn name_at(&self, index: usize) -> &[u16];
+    fn name_len(&self) -> usize;
+}
+
+impl NameAt for Listing {
+    fn name_at(&self, index: usize) -> &[u16] {
+        self.name_units(index).unwrap_or(&[])
+    }
+
+    fn name_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl NameAt for DisplayNames {
+    fn name_at(&self, index: usize) -> &[u16] {
+        self.units(index).unwrap_or(&[])
+    }
+
+    fn name_len(&self) -> usize {
+        self.len()
     }
 }
 
@@ -317,24 +374,28 @@ pub(crate) fn make_keys(listing: &Listing, base: Option<NameKeys>) -> NameKeys {
 }
 
 pub(crate) fn make_keys_mode(listing: &Listing, base: Option<NameKeys>, mode: KeyMode) -> NameKeys {
+    keys_from(listing, base, mode)
+}
+
+fn keys_from(names: &impl NameAt, base: Option<NameKeys>, mode: KeyMode) -> NameKeys {
     assert_not_ui_thread();
-    let mut keys = reuse_prefix(listing, base);
+    let mut keys = reuse_prefix(names, base);
     let start = keys.count();
-    let end = listing.len();
+    let end = names.name_len();
     if start >= end {
         return keys;
     }
     let n = end - start;
     let workers = worker_count(n, mode);
     if workers == 1 {
-        append_chunk(&mut keys, fill_chunk(listing, start, end));
+        append_chunk(&mut keys, fill_chunk(names, start, end));
     } else {
         let chunks = std::thread::scope(|scope| {
             let mut joins = Vec::with_capacity(workers);
             for w in 0..workers {
                 let a = start + n * w / workers;
                 let b = start + n * (w + 1) / workers;
-                joins.push(scope.spawn(move || fill_chunk(listing, a, b)));
+                joins.push(scope.spawn(move || fill_chunk(names, a, b)));
             }
             joins.into_iter().map(|join| join.join().expect("sort key thread")).collect::<Vec<_>>()
         });
@@ -342,7 +403,7 @@ pub(crate) fn make_keys_mode(listing: &Listing, base: Option<NameKeys>, mode: Ke
             append_chunk(&mut keys, chunk);
         }
     }
-    keys.prefix_hash = hash_names(listing, keys.count());
+    keys.prefix_hash = hash_units(names, keys.count());
     keys
 }
 
@@ -355,7 +416,14 @@ pub(crate) fn sort(listing: &Listing, keys: &NameKeys, types: Option<&TypeKeys>,
 }
 
 /// Keep `order`'s sequence. Folders stay. `spec` is a `PathMatchSpecW` pattern (`*.txt;*.md`). Empty keeps everything.
+/// This path matches the real file name. The model matches the display name as well.
 pub(crate) fn filter(listing: &Listing, order: &[u32], spec: &str) -> Vec<u32> {
+    filter_rows(listing, &DisplayNames::identity(), order, spec)
+}
+
+/// Folders stay, as before. A file stays when the pattern hits the name on screen
+/// or, when that differs, the real file name (`*.txt` still finds `a.txt` shown as `a`).
+fn filter_rows(listing: &Listing, display: &DisplayNames, order: &[u32], spec: &str) -> Vec<u32> {
     assert_not_ui_thread();
     if spec.is_empty() {
         return order.to_vec();
@@ -369,16 +437,20 @@ pub(crate) fn filter(listing: &Listing, order: &[u32], spec: &str) -> Vec<u32> {
             out.push(index);
             continue;
         }
-        let Some(units) = listing.name_units(index as usize) else { continue };
-        name.clear();
-        name.extend_from_slice(units);
-        name.push(0);
-        let hit = unsafe { PathMatchSpecW(PCWSTR(name.as_ptr()), &pattern).as_bool() };
-        if hit {
+        let raw = listing.name_units(index as usize).unwrap_or(&[]);
+        let shown = display.units(index as usize).unwrap_or(raw);
+        if spec_hit(&mut name, shown, &pattern) || (shown != raw && spec_hit(&mut name, raw, &pattern)) {
             out.push(index);
         }
     }
     out
+}
+
+fn spec_hit(name: &mut Vec<u16>, units: &[u16], pattern: &HSTRING) -> bool {
+    name.clear();
+    name.extend_from_slice(units);
+    name.push(0);
+    unsafe { PathMatchSpecW(PCWSTR(name.as_ptr()), pattern).as_bool() }
 }
 
 /// Friendly type name for an extension (`.txt`) or `""` when the name has none.
@@ -448,6 +520,10 @@ pub(crate) struct ModelRequest {
     pub t0: u64,
     /// Skip type-name queries so the first screen can paint first.
     pub defer_types: bool,
+    /// `a.s.ext` for this build. Display names and name keys use it.
+    pub show_ext: bool,
+    /// Folder that was listed. Empty skips localized names.
+    pub dir: String,
 }
 
 /// Safe on the UI thread. Key making, sorting, and filtering run on `maguro-sort`.
@@ -465,13 +541,14 @@ fn model_worker(req: ModelRequest) {
         return;
     }
     let count = req.listing.len();
-    let keys = make_keys_mode(&req.listing, req.base_keys, KeyMode::Auto);
+    let display = Arc::new(super::display::build(std::path::Path::new(&req.dir), &req.listing, req.show_ext));
+    let keys = keys_from(display.as_ref(), req.base_keys, KeyMode::Auto);
     super::timing::mark_worker_extra("keys_done", &format!("items={count}"));
     if stale(&req.token, req.generation) {
         super::timing::set_clock(0);
         return;
     }
-    let model = ListModel::from_ready(req.listing, keys, req.sort, req.filter, req.defer_types);
+    let model = ListModel::from_ready(req.listing, display, req.show_ext, req.dir, keys, req.sort, req.filter, req.defer_types);
     if stale(&req.token, req.generation) {
         super::timing::set_clock(0);
         return;
@@ -485,8 +562,17 @@ fn model_worker(req: ModelRequest) {
 }
 
 impl ListModel {
-    fn from_ready(listing: Arc<Listing>, keys: NameKeys, sort: SortSpec, filter: String, defer_types: bool) -> Self {
-        let mut model = Self { listing, keys, types: None, sort, filter, sorted: Vec::new(), view: Vec::new() };
+    fn from_ready(
+        listing: Arc<Listing>,
+        display: Arc<DisplayNames>,
+        show_ext: bool,
+        dir: String,
+        keys: NameKeys,
+        sort: SortSpec,
+        filter: String,
+        defer_types: bool,
+    ) -> Self {
+        let mut model = Self { listing, display, show_ext, dir, keys, types: None, sort, filter, sorted: Vec::new(), view: Vec::new() };
         model.rebuild(defer_types);
         model
     }
@@ -529,10 +615,10 @@ struct Chunk {
     len: Vec<u32>,
 }
 
-fn fill_chunk(listing: &Listing, start: usize, end: usize) -> Chunk {
+fn fill_chunk(names: &impl NameAt, start: usize, end: usize) -> Chunk {
     let mut chunk = Chunk { bytes: Vec::with_capacity((end - start) * 24), len: Vec::with_capacity(end - start) };
     for index in start..end {
-        let units = listing.name_units(index).unwrap_or(&[]);
+        let units = names.name_at(index);
         let before = chunk.bytes.len();
         if map_sort_key(units, &mut chunk.bytes) {
             let n = chunk.bytes.len() - before;
@@ -574,12 +660,12 @@ fn append_chunk(keys: &mut NameKeys, chunk: Chunk) {
     }
 }
 
-fn reuse_prefix(listing: &Listing, base: Option<NameKeys>) -> NameKeys {
+fn reuse_prefix(names: &impl NameAt, base: Option<NameKeys>) -> NameKeys {
     let Some(base) = base else { return NameKeys::empty() };
-    if base.count() == 0 || base.count() > listing.len() {
+    if base.count() == 0 || base.count() > names.name_len() {
         return NameKeys::empty();
     }
-    if base.prefix_hash != hash_names(listing, base.count()) {
+    if base.prefix_hash != hash_units(names, base.count()) {
         return NameKeys::empty();
     }
     base
@@ -761,11 +847,11 @@ fn fold_ascii(unit: u16) -> u16 {
     }
 }
 
-fn hash_names(listing: &Listing, count: usize) -> u64 {
+fn hash_units(names: &impl NameAt, count: usize) -> u64 {
     let mut hash = hash_names_n(0);
-    let count = count.min(listing.len());
+    let count = count.min(names.name_len());
     for index in 0..count {
-        let units = listing.name_units(index).unwrap_or(&[]);
+        let units = names.name_at(index);
         for &unit in units {
             hash ^= u64::from(unit);
             hash = hash.wrapping_mul(0x100000001b3);
@@ -1425,6 +1511,56 @@ mod tests {
     }
 
     #[test]
+    fn name_order_follows_the_display_name_and_keeps_folders_first() {
+        let mut listing = Listing::new();
+        listing.push_synthetic("n.txt", 1, 1, false);
+        listing.push_synthetic("n.a.zzq", 1, 1, false);
+        listing.push_synthetic("dir", 1, 0, true);
+        let listing = Arc::new(listing);
+        let hidden = Arc::new(super::super::display::build(Path::new(""), &listing, false));
+        let shown = Arc::new(super::super::display::build(Path::new(""), &listing, true));
+        assert_eq!(hidden.text(&listing, 0), "n");
+        assert_eq!(hidden.text(&listing, 1), "n.a.zzq");
+        assert_eq!(shown.text(&listing, 0), "n.txt");
+        let order_of = |display: &Arc<super::super::display::DisplayNames>| {
+            let keys = keys_from(display.as_ref(), None, KeyMode::Single);
+            sort(&listing, &keys, None, SortSpec::default())
+        };
+        let hidden_order = order_of(&hidden);
+        let shown_order = order_of(&shown);
+        assert_eq!(listing.name(hidden_order[0] as usize).as_deref(), Some("dir"));
+        assert_eq!(listing.name(shown_order[0] as usize).as_deref(), Some("dir"));
+        let pos = |order: &[u32], name: &str| order.iter().position(|&index| listing.name(index as usize).as_deref() == Some(name)).unwrap();
+        assert!(pos(&hidden_order, "n.txt") < pos(&hidden_order, "n.a.zzq"));
+        assert!(pos(&shown_order, "n.a.zzq") < pos(&shown_order, "n.txt"));
+        let desc = spec_of(Column::Name, Direction::Descending, FolderPlacement::AlwaysFirst);
+        let down = sort(&listing, &keys_from(hidden.as_ref(), None, KeyMode::Single), None, desc);
+        assert_eq!(listing.name(down[0] as usize).as_deref(), Some("dir"));
+    }
+
+    #[test]
+    fn the_filter_matches_the_name_on_screen_and_the_real_name() {
+        let mut listing = Listing::new();
+        listing.push_synthetic("a.txt", 1, 1, false);
+        listing.push_synthetic("note.zzq", 1, 1, false);
+        listing.push_synthetic("dir", 1, 0, true);
+        let listing = Arc::new(listing);
+        let display = Arc::new(super::super::display::build(Path::new(""), &listing, false));
+        assert_eq!(display.text(&listing, 0), "a");
+        assert_eq!(display.text(&listing, 1), "note.zzq");
+        let order: Vec<u32> = (0..listing.len() as u32).collect();
+        let by_screen = filter_rows(&listing, &display, &order, "*a*");
+        let screen_names = names(&listing, &by_screen);
+        assert!(screen_names.iter().any(|name| name == "a.txt"), "{screen_names:?}");
+        assert!(screen_names.iter().any(|name| name == "dir"), "{screen_names:?}");
+        assert!(!screen_names.iter().any(|name| name == "note.zzq"), "{screen_names:?}");
+        let by_raw = filter_rows(&listing, &display, &order, "*.txt");
+        let raw_names = names(&listing, &by_raw);
+        assert!(raw_names.iter().any(|name| name == "a.txt"), "{raw_names:?}");
+        assert!(!raw_names.iter().any(|name| name == "note.zzq"), "{raw_names:?}");
+    }
+
+    #[test]
     fn resort_and_refilter_do_not_read_the_folder() {
         let (temp, listing) = sample_folder();
         let mut model = ListModel::open(listing, SortSpec::default(), "");
@@ -1569,6 +1705,8 @@ mod tests {
             slot: Arc::clone(&slot),
             t0: 0,
             defer_types: false,
+            show_ext: true,
+            dir: String::new(),
         });
         handle.join().unwrap();
         let notes = slot.drain();
@@ -1598,6 +1736,8 @@ mod tests {
             slot: Arc::clone(&slot),
             t0: 0,
             defer_types: true,
+            show_ext: true,
+            dir: String::new(),
         });
         handle.join().unwrap();
         let notes = slot.drain();
@@ -1629,6 +1769,8 @@ mod tests {
                 slot: Arc::clone(&slot),
                 t0: 0,
                 defer_types,
+                show_ext: true,
+                dir: String::new(),
             })
         };
         request(true, None).join().unwrap();
@@ -1674,6 +1816,8 @@ mod tests {
             slot: Arc::clone(&slot),
             t0: 0,
             defer_types: false,
+            show_ext: true,
+            dir: String::new(),
         });
         handle.join().unwrap();
         assert!(slot.drain().is_empty());

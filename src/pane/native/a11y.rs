@@ -86,6 +86,8 @@ pub(super) struct Live {
     pub scroll_y: i32,
     pub columns: Vec<(String, i32)>,
     pub listing: Option<Arc<Listing>>,
+    /// Names on screen. Identity falls back to the real file name.
+    pub display: Arc<super::display::DisplayNames>,
     pub rows: Vec<u32>,
     pub sel: Selection,
     pub focus: Option<usize>,
@@ -103,7 +105,7 @@ struct Col {
 
 enum Names {
     Plain(Vec<String>),
-    Live(Arc<Listing>, Vec<u32>),
+    Live(Arc<Listing>, Arc<super::display::DisplayNames>, Vec<u32>),
 }
 
 enum Marks {
@@ -172,7 +174,7 @@ struct NodeInfo {
 impl Book {
     fn from_live(live: Live) -> Self {
         let names = match live.listing {
-            Some(listing) => Names::Live(listing, live.rows),
+            Some(listing) => Names::Live(listing, live.display, live.rows),
             None => Names::Plain(Vec::new()),
         };
         Self {
@@ -202,21 +204,23 @@ impl Book {
     fn len(&self) -> usize {
         match &self.names {
             Names::Plain(names) => names.len(),
-            Names::Live(_, rows) => rows.len(),
+            Names::Live(_, _, rows) => rows.len(),
         }
     }
 
     fn name(&self, view: usize) -> String {
         match &self.names {
             Names::Plain(names) => names.get(view).cloned().unwrap_or_default(),
-            Names::Live(listing, rows) => rows.get(view).and_then(|id| listing.name(*id as usize)).unwrap_or_default(),
+            Names::Live(listing, display, rows) => {
+                rows.get(view).map(|id| display.text(listing, *id as usize)).unwrap_or_default()
+            }
         }
     }
 
     fn listing_id(&self, view: usize) -> Option<u32> {
         match &self.names {
             Names::Plain(_) => (view < self.len()).then_some(view as u32),
-            Names::Live(_, rows) => rows.get(view).copied(),
+            Names::Live(_, _, rows) => rows.get(view).copied(),
         }
     }
 
@@ -1519,6 +1523,20 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_uia_item_name_is_the_display_name() {
+        let mut listing = Listing::new();
+        listing.push_synthetic("link.lnk", 1, 1, false);
+        listing.push_synthetic("a.txt", 1, 1, false);
+        let listing = Arc::new(listing);
+        let display = Arc::new(super::super::display::build(std::path::Path::new(""), &listing, true));
+        let mut book = details_book();
+        book.names = Names::Live(Arc::clone(&listing), display, vec![0, 1]);
+        assert_eq!(book.name(0), "link");
+        assert_eq!(book.name(1), "a.txt");
+        assert_eq!(listing.name(0).as_deref(), Some("link.lnk"));
     }
 
     fn details_book() -> Book {

@@ -50,6 +50,7 @@ struct Inflight {
     ptr: usize,
     sort: SortSpec,
     filter: String,
+    show_ext: bool,
 }
 
 struct ColDrag {
@@ -71,6 +72,8 @@ struct State {
     sort: SortSpec,
     filter: String,
     show_hidden: bool,
+    /// `a.s.ext`. Display names are rebuilt when this changes.
+    show_ext: bool,
     model: Option<ListModel>,
     rows: Vec<u32>,
     anchor: Option<u32>,
@@ -181,6 +184,7 @@ impl State {
             sort: SortSpec::default(),
             filter: String::new(),
             show_hidden: false,
+            show_ext: true,
             model: None,
             rows: Vec::new(),
             anchor: None,
@@ -947,6 +951,7 @@ fn publish_folder(pane: usize, path: &str, list: HWND) {
 
 fn start_listing(hwnd: HWND, path: &str) {
     timing::mark("listing_start");
+    let show_ext = crate::app(|a| a.s.ext);
     let pane_for_recall = with_state(hwnd, |st| st.pane).unwrap_or(crate::MAXP);
     let recall = take_recall_pane(pane_for_recall).or_else(|| kept_recall(hwnd, path));
     let no_revert = NO_REVERT.with(|cell| cell.replace(false));
@@ -992,6 +997,7 @@ fn start_listing(hwnd: HWND, path: &str) {
         icons::bump_pixel_generation();
         thumbs::bump_generation();
         st.show_hidden = unsafe { crate::hidden() };
+        st.show_ext = show_ext;
         st.filter = crate::filter_of(st.pane);
         st.inflight = None;
         st.pending = false;
@@ -1105,6 +1111,16 @@ pub(crate) unsafe fn reload(pane: usize) {
     start_listing(hwnd, &path);
     ensure_renderer(hwnd);
     pump_first_paint(hwnd);
+}
+
+pub(crate) unsafe fn on_ext_changed() {
+    let show = crate::app(|a| a.s.ext);
+    let hwnds = crate::app(|a| a.panes.iter().flatten().filter(|p| p.list.is_native()).map(|p| p.native_hwnd).collect::<Vec<_>>());
+    for hwnd in hwnds {
+        with_state(hwnd, |st| st.show_ext = show);
+        kick_model(hwnd);
+        invalidate_full(hwnd, "data");
+    }
 }
 
 pub(crate) unsafe fn on_hidden_changed() {
@@ -1572,7 +1588,9 @@ fn type_text(hwnd: HWND, typed: &str) {
         let mut finder = std::mem::take(&mut st.finder);
         let next = super::keys::seek(&mut finder, count, focus, typed, now, |index| {
             let id = *st.rows.get(index)?;
-            st.model.as_ref()?.listing().name_units(id as usize)
+            let model = st.model.as_ref()?;
+            let units = model.shown_units(id as usize);
+            (!units.is_empty()).then_some(units)
         });
         st.finder = finder;
         let Some(next) = next else { return None };
@@ -2916,6 +2934,7 @@ fn apply_group(st: &mut State, focus_id: Option<u32>) {
     let started = std::time::Instant::now();
     let (items, bands) = {
         let model = st.model.as_ref().unwrap();
+        let display = std::sync::Arc::clone(model.display());
         let listing = model.listing();
         group::partition(
             &st.rows,
@@ -2924,7 +2943,8 @@ fn apply_group(st: &mut State, focus_id: Option<u32>) {
                 let index = index as usize;
                 match spec.key {
                     GroupKey::Name => {
-                        let ch = listing.name_units(index).and_then(group::first_char).unwrap_or('\0');
+                        let units = display.units(index).unwrap_or_else(|| listing.name_units(index).unwrap_or(&[]));
+                        let ch = group::first_char(units).unwrap_or('\0');
                         SlotKey::Name(group::name_bucket(ch))
                     }
                     GroupKey::Date => {
@@ -3037,7 +3057,8 @@ fn kick_model(hwnd: HWND) {
         let ptr = std::sync::Arc::as_ptr(&listing) as usize;
         let sort = st.sort;
         let filter = st.filter.clone();
-        if st.inflight.as_ref().is_some_and(|job| job.ptr == ptr && job.sort == sort && job.filter == filter) {
+        let show_ext = st.show_ext;
+        if st.inflight.as_ref().is_some_and(|job| job.ptr == ptr && job.sort == sort && job.filter == filter && job.show_ext == show_ext) {
             return;
         }
         if st.inflight.is_some() {
@@ -3046,7 +3067,7 @@ fn kick_model(hwnd: HWND) {
             return;
         }
         let base = st.model.as_ref().map(|model| model.keys().clone());
-        st.inflight = Some(Inflight { ptr, sort, filter: filter.clone() });
+        st.inflight = Some(Inflight { ptr, sort, filter: filter.clone(), show_ext });
         st.queued = Some(std::sync::Arc::clone(&listing));
         req = Some(ModelRequest {
             listing,
@@ -3060,6 +3081,8 @@ fn kick_model(hwnd: HWND) {
             slot: Arc::clone(&st.model_slot),
             t0: st.t0,
             defer_types: !st.saw_first && st.sort.column != Column::Type,
+            show_ext: st.show_ext,
+            dir: st.path.clone(),
         });
     });
     if let Some(req) = req {
@@ -3422,7 +3445,7 @@ fn listed_size(st: &State, view: usize) -> Option<ListedSize> {
 fn label_of(st: &State, view: usize) -> Option<(String, String)> {
     let model = st.model.as_ref()?;
     let index = *st.rows.get(view)? as usize;
-    let name = model.listing().name(index)?;
+    let name = model.shown_name(index);
     let row = listed_size(st, view)?;
     (!name.is_empty()).then_some((row.path, name))
 }
@@ -5410,6 +5433,7 @@ fn a11y_live(hwnd: HWND, st: &mut State) -> super::a11y::Live {
         scroll_y: if icon { st.scroll_y } else { 0 },
         columns,
         listing: st.model.as_ref().map(|model| model.listing().clone()),
+        display: st.model.as_ref().map(|model| std::sync::Arc::clone(model.display())).unwrap_or_else(|| std::sync::Arc::new(super::display::DisplayNames::identity())),
         rows: st.rows.clone(),
         sel: st.sel.clone(),
         focus,
@@ -5660,6 +5684,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
     let marked_names = super::stars::ok_names(&st.path);
     let (shell_mode, shell_icon) = st.view.shell();
     if let Some(model) = st.model.as_ref() {
+        let display = std::sync::Arc::clone(model.display());
         let listing = model.listing();
         let cuts = super::clip::names_in(&st.path);
         for &row in rows_to_draw {
@@ -5688,14 +5713,18 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
             let index = st.rows[list_index] as usize;
             let item = listing.items().get(index);
             let dir = item.is_some_and(|item| item.is_dir != 0);
-            let name = listing.name_units(index).unwrap_or_default().to_vec();
+            let raw = listing.name_units(index).unwrap_or_default();
+            let name = match display.units(index) {
+                Some(units) => units.to_vec(),
+                None => raw.to_vec(),
+            };
             let written = item.map(|item| item.written).unwrap_or(0);
             let attrs = item.map(|item| item.attrs).unwrap_or(0);
             let link = item.is_some_and(|item| item.kind == Kind::Link);
             let hidden = icons::is_hidden(attrs);
             let px = icon_edge(st);
             let file_size = item.map(|item| item.size).unwrap_or(0);
-            let name_text = String::from_utf16_lossy(&name);
+            let name_text = String::from_utf16_lossy(raw);
             let icon = row_icon(&st.path, &name_text, attrs, link, px);
             let (icon_index, icon_overlay, icon_ready) = match icon {
                 IconState::Ready(id) => (id.index, id.overlay, true),
@@ -6318,12 +6347,14 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
 
 fn state_item(st: &State, index: usize) -> Option<serde_json::Value> {
     let model = st.model.as_ref()?;
+    let display = std::sync::Arc::clone(model.display());
     let listing = model.listing();
     let item_index = *st.rows.get(index)? as usize;
     let item = listing.items().get(item_index);
     let folder = item.is_some_and(|item| item.is_dir != 0);
-    let name = listing.name(item_index).unwrap_or_default();
-    let star = super::stars::name_marked(&super::stars::ok_names(&st.path), &name);
+    let raw = listing.name(item_index).unwrap_or_default();
+    let name = display.units(item_index).map(|units| String::from_utf16_lossy(units)).unwrap_or_else(|| raw.clone());
+    let star = super::stars::name_marked(&super::stars::ok_names(&st.path), &raw);
     Some(serde_json::json!({
         "kind": "item",
         "index": index,
@@ -6478,8 +6509,16 @@ pub(crate) fn channel_focus(hwnd: HWND, how: ChannelPick) -> std::result::Result
 
 fn find_name(st: &State, name: &str) -> Option<usize> {
     let model = st.model.as_ref()?;
-    let listing = model.listing();
-    st.rows.iter().position(|&index| listing.name(index as usize).is_some_and(|row| row.eq_ignore_ascii_case(name)))
+    // Real name first, so a path and a saved focus still land on the file.
+    // The name on screen is the fallback (a hidden extension, a localized folder).
+    let raw_hit = {
+        let listing = model.listing();
+        st.rows.iter().position(|&index| listing.name(index as usize).is_some_and(|row| row.eq_ignore_ascii_case(name)))
+    };
+    if let Some(index) = raw_hit {
+        return Some(index);
+    }
+    st.rows.iter().position(|&index| model.shown_name(index as usize).eq_ignore_ascii_case(name))
 }
 
 fn on_screen(top: usize, body_h: i32, row_h: i32, count: usize) -> (usize, usize) {
@@ -6520,23 +6559,25 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
     let marked_names = super::stars::ok_names(&st.path);
     let mut rows = Vec::new();
     if let Some(model) = st.model.as_ref() {
+        let display = std::sync::Arc::clone(model.display());
         let listing = model.listing();
         for row in slots {
             let Some(&index) = st.rows.get(row) else { continue };
             let index = index as usize;
             let item = listing.items().get(index);
             let folder = item.is_some_and(|item| item.is_dir != 0);
-            let name = listing.name(index).unwrap_or_default();
+            let raw = listing.name(index).unwrap_or_default();
+            let name = display.units(index).map(|units| String::from_utf16_lossy(units)).unwrap_or_else(|| raw.clone());
             let written = item.map(|item| item.written).unwrap_or(0);
             let (cell_row, cell_col) = if columns <= 1 { (row, 0) } else { grid::cell_of(row, columns) };
             let file_size = item.map(|item| item.size).unwrap_or(0);
             let px = icon_edge(st);
             let link = item.is_some_and(|item| item.kind == Kind::Link);
             let attrs = item.map(|item| item.attrs).unwrap_or(0);
-            let icon = row_icon(&st.path, &name, attrs, link, px);
-            let thumb = thumbs::lookup(&st.path, &name, file_size, written, px, folder, st.view);
+            let icon = row_icon(&st.path, &raw, attrs, link, px);
+            let thumb = thumbs::lookup(&st.path, &raw, file_size, written, px, folder, st.view);
             let show = thumbs::cell_face(matches!(icon, IconState::Ready(_)), thumb).to_string();
-            let star = super::stars::name_marked(&marked_names, &name);
+            let star = super::stars::name_marked(&marked_names, &raw);
             rows.push(ChannelRow {
                 index: row,
                 name,
@@ -6557,7 +6598,7 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
     let focus_name = if st.rows.is_empty() {
         String::new()
     } else {
-        st.model.as_ref().and_then(|model| st.rows.get(st.focus).and_then(|&index| model.listing().name(index as usize))).unwrap_or_default()
+        st.model.as_ref().and_then(|model| st.rows.get(st.focus).map(|&index| model.shown_name(index as usize))).unwrap_or_default()
     };
     let types_ready = st.failed || st.rows.is_empty() || st.model.as_ref().is_some_and(|model| model.types_ready());
     let painted = st.painted_rows || st.timed_draw;
@@ -7158,6 +7199,8 @@ mod tests {
                 slot: Arc::clone(&slot),
                 t0: 0,
                 defer_types,
+                show_ext: true,
+                dir: String::new(),
             })
             .join()
             .unwrap();
@@ -7174,7 +7217,7 @@ mod tests {
             st.sort = SortSpec::default();
             st.filter.clear();
             st.queued = Some(Arc::clone(&listing));
-            st.inflight = Some(Inflight { ptr, sort: st.sort, filter: st.filter.clone() });
+            st.inflight = Some(Inflight { ptr, sort: st.sort, filter: st.filter.clone(), show_ext: st.show_ext });
             (st.generation.current(), Arc::clone(&st.model_slot))
         })
         .unwrap();

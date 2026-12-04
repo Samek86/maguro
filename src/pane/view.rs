@@ -1547,6 +1547,8 @@ pub(crate) unsafe fn apply_ext(show: bool) {
             }
         }
     });
+    // The hosted list refreshes above. The drawn list keeps its own names.
+    super::native::on_ext_changed();
 }
 
 pub(crate) unsafe fn prime_theme(dark: bool) {
