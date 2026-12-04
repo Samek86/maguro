@@ -157,15 +157,22 @@ pub(crate) struct Recall {
     pub top: Option<usize>,
     pub scroll_x: i32,
     pub scroll_y: Option<i32>,
+    /// Selection from a folder this list already showed. History recall leaves it empty.
+    pub kept: Option<super::keep::Kept>,
 }
 
 impl Recall {
     pub(crate) fn restore(place: &Place) -> Self {
-        Self { focus: place.focus.clone(), top: Some(place.top), scroll_x: place.scroll_x, scroll_y: Some(place.scroll_y) }
+        Self { focus: place.focus.clone(), top: Some(place.top), scroll_x: place.scroll_x, scroll_y: Some(place.scroll_y), kept: None }
     }
 
     pub(crate) fn reveal(name: String) -> Self {
-        Self { focus: name, top: None, scroll_x: 0, scroll_y: None }
+        Self { focus: name, top: None, scroll_x: 0, scroll_y: None, kept: None }
+    }
+
+    /// Scroll, focus, and selection from a folder the drawn list already showed.
+    pub(crate) fn kept(kept: super::keep::Kept) -> Self {
+        Self { focus: kept.focus.clone(), top: Some(kept.top), scroll_x: kept.scroll_x, scroll_y: Some(kept.scroll_y), kept: Some(kept) }
     }
 }
 
