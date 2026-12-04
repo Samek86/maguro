@@ -1954,6 +1954,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_DESTROY => {
             dismiss_rename(false);
             super::filedrop::revoke(hwnd);
+            super::a11y::disconnect(hwnd);
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut State;
             if !ptr.is_null() {
                 // The scroll was stored when this tab was parked. Destroy runs
@@ -2160,6 +2161,39 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 return lr;
             }
             DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_GETOBJECT => {
+            note_a11y(hwnd, true);
+            if let Some(result) = super::a11y::return_object(hwnd, wp, lp) {
+                return result;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        super::a11y::WM_NATIVE_A11Y => {
+            let index = lp.0;
+            if index >= 0 {
+                let index = index as usize;
+                let pane = with_state(hwnd, |st| st.pane);
+                if let Some(pane) = pane {
+                    match wp.0 {
+                        super::a11y::OP_INVOKE => activate_row(hwnd, index, false),
+                        super::a11y::OP_SELECT => {
+                            select_view_flags(pane, index as i32, select::F_SELECT | select::F_OTHERS | select::F_FOCUS | select::F_VISIBLE);
+                        }
+                        super::a11y::OP_ADD => {
+                            select_view_flags(pane, index as i32, select::F_SELECT | select::F_FOCUS);
+                        }
+                        super::a11y::OP_REMOVE => {
+                            select_view_flags(pane, index as i32, 0);
+                        }
+                        super::a11y::OP_REVEAL => {
+                            select_view_flags(pane, index as i32, select::F_FOCUS | select::F_VISIBLE);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -5321,7 +5355,73 @@ fn icons_ready(hwnd: HWND, st: &State) -> bool {
     (v0..v1).all(|row| icons::icon_settled(icon_at(st, row, px)))
 }
 
+fn note_a11y(hwnd: HWND, force: bool) {
+    let listening = force || super::a11y::clients_listening();
+    if !super::a11y::publish_allowed(listening, force) {
+        return;
+    }
+    let Some(live) = with_state(hwnd, |st| a11y_live(hwnd, st)) else { return };
+    super::a11y::publish(hwnd, live);
+}
+
+fn a11y_live(hwnd: HWND, st: &mut State) -> super::a11y::Live {
+    if st.grouped() {
+        ensure_flow(hwnd, st);
+    }
+    let m = metrics(st.dpi);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let mut origin = POINT { x: 0, y: 0 };
+    let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
+    let icon = st.icon();
+    let geom = icon.then(|| icon_geom(hwnd, st));
+    let columns = if icon {
+        Vec::new()
+    } else {
+        shown_of(st)
+            .iter()
+            .map(|column| {
+                let index = layout::col_index(*column);
+                (header_texts()[index].clone(), st.widths[index])
+            })
+            .collect()
+    };
+    let focus = if st.rows.is_empty() { None } else { Some(st.focus.min(st.rows.len() - 1)) };
+    super::a11y::Live {
+        path: st.path.clone(),
+        details: !icon,
+        row_h: if icon { geom.as_ref().map(|g| g.grid.cell_h).unwrap_or(m.row_h) } else { m.row_h },
+        header_h: if icon { 0 } else { m.header_h },
+        client_w: rc.right.max(0),
+        client_h: rc.bottom.max(0),
+        origin_x: origin.x,
+        origin_y: origin.y,
+        scroll_x: st.scroll_x,
+        top: st.top,
+        scroll_y: if icon { st.scroll_y } else { 0 },
+        columns,
+        listing: st.model.as_ref().map(|model| model.listing().clone()),
+        rows: st.rows.clone(),
+        sel: st.sel.clone(),
+        focus,
+        window_focused: unsafe { GetFocus() } == hwnd,
+        icon_columns: geom.as_ref().map(|g| g.grid.columns.max(1)).unwrap_or(1),
+        cell_w: geom.as_ref().map(|g| g.grid.cell_w).unwrap_or(rc.right.max(0)),
+        cell_h: geom.as_ref().map(|g| g.grid.cell_h).unwrap_or(m.row_h),
+        flow: st.grouped().then(|| st.flow.clone()),
+    }
+}
+
+pub(crate) fn channel_uia(hwnd: HWND) -> Option<serde_json::Value> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    note_a11y(hwnd, true);
+    Some(super::a11y::dump(hwnd))
+}
+
 fn paint(hwnd: HWND) {
+    note_a11y(hwnd, false);
     schedule_icons(hwnd);
     let Some(rc) = client_box(hwnd) else {
         counters::note_paint(0);

@@ -54,7 +54,7 @@ use windows::core::Interface;
 
 use crate::imports::*;
 use crate::pane::native::{
-    arm_counters, armed, channel_drag, channel_drop_begin, channel_drop_commit, channel_drop_end, channel_focus, channel_group, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_state, channel_toggle_group, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, selected_count, selected_paths, showing, ChannelPick, ChannelScroll, ChannelView, DropAim, DropReport,
+    arm_counters, armed, channel_drag, channel_drop_begin, channel_drop_commit, channel_drop_end, channel_focus, channel_group, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_state, channel_toggle_group, channel_uia, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, selected_count, selected_paths, showing, ChannelPick, ChannelScroll, ChannelView, DropAim, DropReport,
 };
 
 pub(crate) const WM_HARNESS: u32 = WM_APP + 142;
@@ -349,7 +349,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "reconnect" | "jump-folders" | "dialog-menu" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -674,6 +674,7 @@ fn dispatch_ui(line: &str) -> String {
         "reconnect" => reconnect_reply(&value),
         "jump-folders" => jump_folders_reply(),
         "dialog-menu" => dialog_menu_reply(&value),
+        "uia" => uia_reply(),
         "new-folder" => new_item_reply(true),
         "new-file" => new_item_reply(false),
         "ime" => ime_reply(&value),
@@ -1141,6 +1142,17 @@ fn visible_reply() -> String {
         return finish(json!({"kind": "explorer", "start": 0, "count": 0, "total": 0, "rows": []}));
     };
     finish(visible_body(&view))
+}
+
+fn uia_reply() -> String {
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    match channel_uia(hwnd) {
+        Some(body) => finish(body),
+        None => fail("native list is not showing"),
+    }
 }
 
 fn info_reply() -> String {
