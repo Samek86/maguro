@@ -128,6 +128,61 @@ pub(crate) fn press_act(press: Press, double: bool) -> PressAct {
     }
 }
 
+/// What the hosted list calls a row when it decides a multi-selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowClass {
+    Folder,
+    File,
+}
+
+/// Plain Enter / double-click, or Ctrl / middle-click, over `classes`.
+/// Index 0 is the focused row, or the row under the pointer. The rest are the
+/// other selected rows. A folder at index 0 is browsed in this pane and the
+/// files are launched. A file at index 0 with a folder later only launches the
+/// files. Ctrl or middle never browses this pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultiOpen {
+    Browse { folder: usize },
+    Files,
+    NewTab,
+}
+
+/// `wide` is Enter, or a selection of more than one row. The primary row stays
+/// first even when it is not one of `selected`.
+pub(crate) fn activation_views(primary: usize, selected: &[usize], wide: bool) -> Vec<usize> {
+    if !wide {
+        return vec![primary];
+    }
+    let mut out = Vec::with_capacity(selected.len() + 1);
+    out.push(primary);
+    for &view in selected {
+        if view != primary {
+            out.push(view);
+        }
+    }
+    out
+}
+
+pub(crate) fn multi_open(new_tab: bool, classes: &[RowClass]) -> MultiOpen {
+    if new_tab {
+        return MultiOpen::NewTab;
+    }
+    // A folder at the focused row is browsed here. A file there, even with a
+    // folder selected behind it, only launches files. Same split as
+    // `list_activation` once every row is a folder or a file.
+    if classes.first() == Some(&RowClass::Folder) {
+        MultiOpen::Browse { folder: 0 }
+    } else {
+        MultiOpen::Files
+    }
+}
+
+/// Blank double-click goes to the parent only when the session allows it and
+/// neither Ctrl nor Shift is held. A row, the header, and a scrollbar are not blank.
+pub(crate) fn empty_double_up(dblup: bool, ctrl: bool, shift: bool) -> bool {
+    dblup && !ctrl && !shift
+}
+
 /// Second click. The item or header from the first click wins, so a header
 /// that collapses and reveals a row underneath does not open that row.
 pub(crate) fn double_act(down: Press, here: Press) -> PressAct {
@@ -338,6 +393,40 @@ mod tests {
         assert_eq!(double_act(Press::Divider(1), Press::Empty), PressAct::Fit(1));
         let header = [press_act(Press::Group, false), double_act(Press::Group, Press::Group)];
         assert_eq!(header, [PressAct::Toggle, PressAct::Ignore]);
+    }
+
+    #[test]
+    fn activation_opens_the_focused_row_then_the_other_selected_rows() {
+        assert_eq!(activation_views(2, &[0, 2, 4], true), vec![2, 0, 4]);
+        assert_eq!(activation_views(1, &[1], false), vec![1]);
+        assert_eq!(activation_views(1, &[1], true), vec![1]);
+        // Enter still names the focused row when it is not part of the selection.
+        assert_eq!(activation_views(3, &[0, 1], true), vec![3, 0, 1]);
+        assert_eq!(activation_views(0, &[], false), vec![0]);
+    }
+
+    #[test]
+    fn multi_open_matches_the_hosted_list() {
+        use RowClass::*;
+        assert_eq!(multi_open(false, &[Folder]), MultiOpen::Browse { folder: 0 });
+        assert_eq!(multi_open(false, &[File]), MultiOpen::Files);
+        assert_eq!(multi_open(false, &[Folder, File, Folder]), MultiOpen::Browse { folder: 0 });
+        // Focused file: launch the files, leave the selected folder closed.
+        assert_eq!(multi_open(false, &[File, Folder]), MultiOpen::Files);
+        assert_eq!(multi_open(false, &[File, File]), MultiOpen::Files);
+        assert_eq!(multi_open(false, &[]), MultiOpen::Files);
+        assert_eq!(multi_open(true, &[Folder]), MultiOpen::NewTab);
+        assert_eq!(multi_open(true, &[File, Folder]), MultiOpen::NewTab);
+        assert_eq!(multi_open(true, &[Folder, File]), MultiOpen::NewTab);
+    }
+
+    #[test]
+    fn a_blank_double_click_goes_up_only_when_dblup_is_on_and_no_modifier_is_held() {
+        assert!(empty_double_up(true, false, false));
+        assert!(!empty_double_up(false, false, false));
+        assert!(!empty_double_up(true, true, false));
+        assert!(!empty_double_up(true, false, true));
+        assert!(!empty_double_up(true, true, true));
     }
 
     #[test]
