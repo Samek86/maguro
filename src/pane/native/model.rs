@@ -8,9 +8,10 @@
 //! listing's name buffer. The view is `Vec<u32>` item indices. Rows and names
 //! are not copied.
 //!
-//! Explorer (Windows 7 and later) orders names on this collation. Ascending
-//! puts the folder block first; descending puts it last. [`FolderPlacement::AlwaysFirst`]
-//! keeps folders first in both directions so that choice can move later.
+//! Explorer (Windows 7 and later) orders names on this collation.
+//! [`FolderPlacement::LikeExplorer`] puts the folder block first when ascending
+//! and last when descending. The default is [`FolderPlacement::AlwaysFirst`],
+//! which keeps folders above files in both directions.
 //!
 //! Nothing in the window calls this yet.
 
@@ -95,7 +96,7 @@ pub(crate) struct SortSpec {
 
 impl Default for SortSpec {
     fn default() -> Self {
-        Self { column: Column::Name, direction: Direction::Ascending, folders: FolderPlacement::LikeExplorer }
+        Self { column: Column::Name, direction: Direction::Ascending, folders: FolderPlacement::AlwaysFirst }
     }
 }
 
@@ -1272,6 +1273,40 @@ mod tests {
         let always = spec_of(Column::Name, Direction::Descending, FolderPlacement::AlwaysFirst);
         let pinned = names(&listing, &sort(&listing, &keys, None, always));
         assert!(pinned[0].starts_with("dir_") && pinned[1].starts_with("dir_"), "{pinned:?}");
+    }
+
+    /// The default and a restored column sort keep the folder block above the files.
+    #[test]
+    fn default_and_restored_sort_keep_folders_first() {
+        let mut listing = Listing::new();
+        listing.push_synthetic("zeta", 100, 1, true);
+        listing.push_synthetic("inbox", 500, 1, true);
+        listing.push_synthetic("alpha.txt", 400, 10, false);
+        listing.push_synthetic("bravo.dat", 50, 20, false);
+        let keys = make_keys(&listing, None);
+        let order = |spec: SortSpec| names(&listing, &sort(&listing, &keys, None, spec));
+        let def = SortSpec::default();
+        assert_eq!(def.column, Column::Name);
+        assert_eq!(def.direction, Direction::Ascending);
+        assert_eq!(def.folders, FolderPlacement::AlwaysFirst);
+        assert_eq!(order(def), ["inbox", "zeta", "alpha.txt", "bravo.dat"]);
+
+        let name_desc = super::super::snap::sort_of(Column::Name, Direction::Descending);
+        assert_eq!(name_desc.folders, FolderPlacement::AlwaysFirst);
+        assert_eq!(order(name_desc), ["zeta", "inbox", "bravo.dat", "alpha.txt"]);
+
+        let date_desc = super::super::snap::sort_of(Column::DateModified, Direction::Descending);
+        assert_eq!(date_desc.column, Column::DateModified);
+        assert_eq!(date_desc.direction, Direction::Descending);
+        assert_eq!(date_desc.folders, FolderPlacement::AlwaysFirst);
+        assert_eq!(order(date_desc), ["inbox", "zeta", "alpha.txt", "bravo.dat"]);
+
+        let clicked = super::super::layout::next_sort(def, Column::DateModified);
+        assert_eq!(clicked, date_desc);
+        assert_eq!(order(clicked), order(date_desc));
+
+        let explorer = spec_of(Column::DateModified, Direction::Descending, FolderPlacement::LikeExplorer);
+        assert_eq!(order(explorer), ["alpha.txt", "bravo.dat", "inbox", "zeta"]);
     }
 
     #[test]
