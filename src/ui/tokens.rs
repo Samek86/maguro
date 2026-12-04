@@ -156,25 +156,26 @@ pub(crate) const LIST_INFLATE_DIP: i32 = 2;
 pub(crate) const LIST_FONT_BODY: i32 = 13;
 /// Date, type, and size em size, DIP.
 pub(crate) const LIST_FONT_META: i32 = 12;
-/// Sheet width of a selection bar, DIP. The native list does not paint one.
-#[allow(dead_code)]
+/// Sheet width of a selection bar, DIP. The dark native list paints one.
 pub(crate) const LIST_SEL_BAR_DIP: i32 = 3;
 /// List surface, light `#FFFFFF`. The window behind it stays [`BG_LIGHT`].
 pub(crate) const LIST_BG_LIGHT: u32 = 0xFFFFFF;
 /// List surface, dark `#202020`.
 pub(crate) const LIST_BG_DARK: u32 = 0x202020;
-/// Row hover, light `#F3F1EC`.
-pub(crate) const LIST_HOVER_LIGHT: u32 = 0xF3F1EC;
-/// Row hover, dark `#32363C`.
-pub(crate) const LIST_HOVER_DARK: u32 = 0x32363C;
-/// Focused selection fill, light `#D8EFF8`.
-pub(crate) const LIST_SEL_FOCUS_LIGHT: u32 = 0xD8EFF8;
-/// Focused selection fill, dark `#19475A`.
-pub(crate) const LIST_SEL_FOCUS_DARK: u32 = 0x19475A;
-/// Unfocused selection fill, light `#E8E6E1`.
-pub(crate) const LIST_SEL_IDLE_LIGHT: u32 = 0xE8E6E1;
-/// Unfocused selection fill, dark `#3F4349`.
-pub(crate) const LIST_SEL_IDLE_DARK: u32 = 0x3F4349;
+/// Row hover, light `#E5F3FF`. Measured on the embedded Explorer list.
+pub(crate) const LIST_HOVER_LIGHT: u32 = 0xE5F3FF;
+/// Row hover, dark `#202020`. An unselected row on the embedded list stays the background.
+pub(crate) const LIST_HOVER_DARK: u32 = 0x202020;
+/// Group-header hover, light `#F3F1EC`. Not the row hover.
+pub(crate) const LIST_HEADER_HOVER_LIGHT: u32 = 0xF3F1EC;
+/// Group-header hover, dark `#32363C`. Not the row hover.
+pub(crate) const LIST_HEADER_HOVER_DARK: u32 = 0x32363C;
+/// Focused selection with the pointer elsewhere, light `#CDE8FF`.
+pub(crate) const LIST_SEL_FOCUS_LIGHT: u32 = 0xCDE8FF;
+/// Focused selection under the pointer, light `#CCE8FF`.
+pub(crate) const LIST_SEL_HOT_LIGHT: u32 = 0xCCE8FF;
+/// Unfocused selection, light `#CCE8FF`. Hover does not change it.
+pub(crate) const LIST_SEL_IDLE_LIGHT: u32 = 0xCCE8FF;
 /// Unfocused selection bar, light `#7C776F`. Unused by the native list.
 #[allow(dead_code)]
 pub(crate) const LIST_BAR_IDLE_LIGHT: u32 = 0x7C776F;
@@ -385,12 +386,13 @@ mod tests {
         assert_eq!(LIST_SEL_BAR_DIP, 3);
         assert_eq!(LIST_BG_LIGHT, 0xFFFFFF);
         assert_eq!(LIST_BG_DARK, 0x202020);
-        assert_eq!(LIST_HOVER_LIGHT, 0xF3F1EC);
-        assert_eq!(LIST_HOVER_DARK, 0x32363C);
-        assert_eq!(LIST_SEL_FOCUS_LIGHT, 0xD8EFF8);
-        assert_eq!(LIST_SEL_FOCUS_DARK, 0x19475A);
-        assert_eq!(LIST_SEL_IDLE_LIGHT, 0xE8E6E1);
-        assert_eq!(LIST_SEL_IDLE_DARK, 0x3F4349);
+        assert_eq!(LIST_HOVER_LIGHT, 0xE5F3FF);
+        assert_eq!(LIST_HOVER_DARK, 0x202020);
+        assert_eq!(LIST_HEADER_HOVER_LIGHT, 0xF3F1EC);
+        assert_eq!(LIST_HEADER_HOVER_DARK, 0x32363C);
+        assert_eq!(LIST_SEL_FOCUS_LIGHT, 0xCDE8FF);
+        assert_eq!(LIST_SEL_HOT_LIGHT, 0xCCE8FF);
+        assert_eq!(LIST_SEL_IDLE_LIGHT, 0xCCE8FF);
         assert_eq!(LIST_BAR_IDLE_LIGHT, 0x7C776F);
         assert_eq!(LIST_BAR_IDLE_DARK, 0x9AA0A8);
         assert_eq!(LIST_LINE_STRONG_LIGHT, 0xC9C4BA);

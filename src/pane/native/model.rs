@@ -891,13 +891,16 @@ fn label_for_cache_key(key: &str) -> String {
     label
 }
 
+/// Shell type name when `AssocQueryStringW` has none. A Japanese or Korean
+/// Windows says `ZZQ ファイル` / `ZZQ 파일`, not the English `ZZQ File`.
 fn fallback_type_name(ext: &str) -> String {
-    let bare = ext.trim_start_matches('.');
-    if bare.is_empty() {
-        "File".to_string()
-    } else {
-        format!("{} File", bare.to_uppercase())
+    let bare = ext.trim().trim_start_matches('.');
+    if !bare.is_empty() {
+        if let Some(name) = super::icons::file_type_name(&format!("file.{bare}")) {
+            return name;
+        }
     }
+    super::icons::file_type_name("file").unwrap_or_default()
 }
 
 fn query_assoc(assoc: &str) -> Option<String> {
@@ -1354,8 +1357,11 @@ mod tests {
         }
         let zzq = type_name(".zzq");
         assert!(zzq.to_ascii_uppercase().contains("ZZQ"), "{zzq}");
-        assert_eq!(fallback_type_name(".zzq"), "ZZQ File");
-        assert_eq!(fallback_type_name(""), "File");
+        assert_ne!(fallback_type_name(".txt"), "TXT File");
+        assert!(!fallback_type_name(".txt").is_empty());
+        assert_ne!(fallback_type_name(".zzq"), "ZZQ File");
+        assert_ne!(fallback_type_name(""), "File");
+        assert!(!fallback_type_name("").is_empty());
         let keys = make_keys(&listing, None);
         let types = type_keys(&listing, None);
         let spec = spec_of(Column::Type, Direction::Ascending, FolderPlacement::LikeExplorer);
