@@ -159,6 +159,11 @@ struct State {
     recall: Option<open::Recall>,
     /// What the last button-down hit, so a header double-click cannot open a row.
     down: Option<open::Press>,
+    /// Rows a double-click should open. Captured on the way down, after that
+    /// click's selection change and before mouse-up collapses a multi-selection.
+    /// View indexes, primary first. The hosted list still has this set when the
+    /// default command runs.
+    held_open: Option<Vec<usize>>,
     /// Right button is down. Mouse up opens the shell menu unless the pointer dragged.
     right: Option<RightPress>,
     /// This listing is the undo of a failed open. A second failure stays put.
@@ -240,6 +245,7 @@ impl State {
             pending_clear: Vec::new(),
             recall: None,
             down: None,
+            held_open: None,
             right: None,
             no_revert: false,
             watch: watch::PaneWatch::new(),
@@ -1239,7 +1245,7 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
     }
     if !ctrl && !alt && key == VK_RETURN {
         if !repeat {
-            activate_focused(hwnd, false);
+            activate_focused(hwnd);
         }
         return true;
     }
@@ -2079,8 +2085,13 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             on_band_tick(hwnd);
             LRESULT(0)
         }
+        WM_MBUTTONDOWN => {
+            let _ = SetFocus(Some(hwnd));
+            on_middle(hwnd, xy(lp));
+            LRESULT(0)
+        }
         WM_LBUTTONDBLCLK => {
-            on_double(hwnd, xy(lp));
+            on_double(hwnd, xy(lp), wp.0 as u32);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -2203,7 +2214,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let pane = with_state(hwnd, |st| st.pane);
                 if let Some(pane) = pane {
                     match wp.0 {
-                        super::a11y::OP_INVOKE => activate_row(hwnd, index, false),
+                        super::a11y::OP_INVOKE => activate_row(hwnd, index),
                         super::a11y::OP_SELECT => {
                             select_view_flags(pane, index as i32, select::F_SELECT | select::F_OTHERS | select::F_FOCUS | select::F_VISIBLE);
                         }
@@ -2402,88 +2413,213 @@ unsafe fn show_open_error() {
     crate::update_status();
 }
 
-fn activate_focused(hwnd: HWND, immediate: bool) {
-    let index = with_state(hwnd, |st| (!st.rows.is_empty()).then(|| st.focus.min(st.rows.len() - 1))).flatten();
-    if let Some(index) = index {
-        activate_row(hwnd, index, immediate);
-    }
-}
-
-fn activate_row(hwnd: HWND, index: usize, immediate: bool) {
-    if route::route(Gesture::Activate) != Route::Handle {
-        return;
-    }
-    let picked = with_state(hwnd, |st| {
-        if index >= st.rows.len() {
+fn activate_focused(hwnd: HWND) {
+    let views = with_state(hwnd, |st| {
+        if st.rows.is_empty() {
             return None;
         }
-        let old = st.focus;
-        st.focus = index;
-        let listed = *st.rows.get(index)? as usize;
-        let model = st.model.as_ref()?;
-        let name = model.listing().name(listed)?;
-        let is_dir = model.listing().items().get(listed).is_some_and(|item| item.is_dir != 0);
-        Some((st.pane, st.path.clone(), name, is_dir, old != index, old))
+        let focus = st.focus.min(st.rows.len() - 1);
+        let selected = selected_views(st);
+        Some(open::activation_views(focus, &selected, true))
     })
     .flatten();
-    let Some((pane, folder, name, is_dir, moved, old)) = picked else { return };
-    if moved {
-        invalidate_rows(hwnd, &[Some(old), Some(index)], "focus");
+    if let Some(views) = views {
+        activate_indexes(hwnd, &views, false, false);
     }
-    unsafe { run_open(pane, &folder, &name, is_dir, immediate) };
 }
 
-unsafe fn run_open(pane: usize, folder: &str, name: &str, is_dir: bool, immediate: bool) {
-    let Some(path) = crate::join_child(folder, name) else {
-        show_open_error();
-        return;
-    };
+/// One row. UIA invoke keeps this: the invoked row only, in this pane.
+fn activate_row(hwnd: HWND, index: usize) {
+    activate_indexes(hwnd, &[index], false, false);
+}
+
+struct OpenSpec {
+    pane: usize,
+    folder: String,
+    /// Real listing name. Display text is not a path.
+    name: String,
+    is_dir: bool,
+}
+
+struct Classified {
+    class: open::RowClass,
+    browse: Option<String>,
+    launch: Option<String>,
+    /// A 7z/tar/iso this pane extracts. A zip or cab is a folder instead.
+    archive: bool,
+    error: bool,
+}
+
+fn selected_views(st: &State) -> Vec<usize> {
+    st.rows.iter().enumerate().filter(|(_, id)| st.sel.contains(**id)).map(|(view, _)| view).collect()
+}
+
+fn gather_open(st: &State, views: &[usize]) -> Vec<OpenSpec> {
+    let Some(model) = st.model.as_ref() else { return Vec::new() };
+    let listing = model.listing();
+    let mut out = Vec::new();
+    for &view in views {
+        let Some(&id) = st.rows.get(view) else { continue };
+        let listed = id as usize;
+        let Some(name) = listing.name(listed) else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        let is_dir = listing.items().get(listed).is_some_and(|item| item.is_dir != 0);
+        out.push(OpenSpec { pane: st.pane, folder: st.path.clone(), name, is_dir });
+    }
+    out
+}
+
+unsafe fn classify_spec(spec: &OpenSpec) -> Option<Classified> {
+    let path = crate::join_child(&spec.folder, &spec.name)?;
     if !crate::folderapp::link_file(&path) && crate::archive::wants_folder(&path) {
-        crate::archive::begin_open(pane, &path);
-        return;
+        return Some(Classified { class: open::RowClass::File, browse: None, launch: Some(path), archive: true, error: false });
     }
     // Explorer opens a zip or cab as a folder. The file attributes say it is a
     // file, so the drawn list would launch it instead of browsing in.
-    if !is_dir && kind::shell_archive_file(&path) {
-        let _ = crate::navigate(pane, &path);
-        return;
+    if !spec.is_dir && kind::shell_archive_file(&path) {
+        return Some(Classified { class: open::RowClass::Folder, browse: Some(path), launch: None, archive: false, error: false });
     }
     let link_target = if crate::folderapp::link_file(&path) { crate::folder_link_target(&path) } else { None };
-    let folder_row = is_dir || link_target.is_some() || crate::local_directory(&path);
+    let folder_row = spec.is_dir || link_target.is_some() || crate::local_directory(&path);
     let probe_at = link_target.as_deref().unwrap_or(path.as_str());
     let blocked = folder_row && open::folder_stays(probe_folder(probe_at));
     let row = open::RowInput { path: path.as_str(), folder: folder_row && link_target.is_none(), link_target: link_target.as_deref(), blocked };
-    match open::decide_row(&row) {
-        open::Decision::Browse(target) => {
-            let _ = crate::navigate(pane, &target);
+    Some(match open::decide_row(&row) {
+        open::Decision::Browse(target) => Classified { class: open::RowClass::Folder, browse: Some(target), launch: None, archive: false, error: false },
+        open::Decision::Launch(target) => Classified { class: open::RowClass::File, browse: None, launch: Some(target), archive: false, error: false },
+        open::Decision::Stay => Classified {
+            class: if folder_row { open::RowClass::Folder } else { open::RowClass::File },
+            browse: None,
+            launch: crate::folderapp::link_file(&path).then(|| path),
+            archive: false,
+            error: true,
+        },
+    })
+}
+
+fn activate_indexes(hwnd: HWND, views: &[usize], immediate: bool, new_tab: bool) {
+    if views.is_empty() || route::route(Gesture::Activate) != Route::Handle {
+        return;
+    }
+    let primary = views[0];
+    let ready = with_state(hwnd, |st| {
+        if primary >= st.rows.len() {
+            return None;
         }
-        open::Decision::Launch(target) => launch_path(&target, immediate),
-        open::Decision::Stay => {
-            show_open_error();
-            if crate::folderapp::link_file(&path) {
-                launch_path(&path, immediate);
-            }
+        let old = st.focus;
+        st.focus = primary;
+        Some((old != primary, old))
+    });
+    let Some((moved, old)) = ready.flatten() else { return };
+    if moved {
+        invalidate_rows(hwnd, &[Some(old), Some(primary)], "focus");
+    }
+    let specs = with_state(hwnd, |st| gather_open(st, views)).unwrap_or_default();
+    if specs.is_empty() {
+        return;
+    }
+    let pane = specs[0].pane;
+    let main = crate::app(|a| a.main.0 as isize);
+    crate::folderapp::note_activate(main, pane, new_tab);
+    let items: Vec<Classified> = specs.iter().filter_map(|spec| unsafe { classify_spec(spec) }).collect();
+    if items.is_empty() {
+        unsafe { show_open_error() };
+        return;
+    }
+    // One archive file extracts in this pane. A mix stays on the normal open,
+    // and Ctrl / middle leaves the file to its own program.
+    if !new_tab && items.len() == 1 && items[0].archive {
+        if let Some(path) = items[0].launch.clone() {
+            unsafe { crate::archive::begin_open(pane, &path) };
+        }
+        return;
+    }
+    let classes: Vec<open::RowClass> = items.iter().map(|item| item.class).collect();
+    let act = open::multi_open(new_tab, &classes);
+    let files: Vec<String> = items.iter().filter(|item| item.class == open::RowClass::File).filter_map(|item| item.launch.clone()).collect();
+    match act {
+        open::MultiOpen::Files => launch_files(&files, immediate),
+        open::MultiOpen::Browse { folder } => {
+            launch_files(&files, immediate);
+            browse_item(pane, items.get(folder), immediate);
+        }
+        open::MultiOpen::NewTab => {
+            launch_files(&files, immediate);
+            open_folders_in_tabs(&items, immediate);
         }
     }
 }
 
-fn launch_path(path: &str, immediate: bool) {
-    let Some(file) = crate::shell::fileopen::prepare(path) else {
-        unsafe { show_open_error() };
+fn browse_item(pane: usize, item: Option<&Classified>, immediate: bool) {
+    let Some(item) = item else { return };
+    if let Some(path) = item.browse.clone() {
+        let _ = unsafe { crate::navigate(pane, &path) };
         return;
-    };
-    let file = if immediate { crate::shell::fileopen::for_double_click(file) } else { file };
-    let owner = crate::app(|a| a.main.0 as isize);
-    let source = if immediate { "dblclick" } else { "enter" };
-    let started = if immediate {
-        crate::shell::fileopen::launch_soon(source, owner, vec![file])
-    } else {
-        crate::shell::fileopen::launch(source, owner, vec![file])
-    };
-    if !started {
-        unsafe {
-            let _ = ShellExecuteW(None, windows::core::w!("open"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+    if item.error {
+        unsafe { show_open_error() };
+        if let Some(path) = item.launch.clone() {
+            launch_files(&[path], immediate);
         }
+    }
+}
+
+/// Folders follow the hosted list's Ctrl / middle path: note the new-tab intent,
+/// then the same handoff a second `maguro.exe` would deliver. A file was already
+/// launched. This does not start Explorer.
+fn open_folders_in_tabs(items: &[Classified], immediate: bool) {
+    let mut erred = false;
+    for item in items.iter().filter(|item| item.class == open::RowClass::Folder) {
+        if let Some(path) = item.browse.clone() {
+            let _ = unsafe { crate::open_forwarded(std::process::id(), vec![path]) };
+        } else if item.error {
+            erred = true;
+            if let Some(path) = item.launch.clone() {
+                launch_files(&[path], immediate);
+            }
+        }
+    }
+    if erred {
+        unsafe { show_open_error() };
+    }
+}
+
+fn launch_files(paths: &[String], immediate: bool) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut batch = Vec::new();
+    let mut leftover = Vec::new();
+    for path in paths {
+        match crate::shell::fileopen::prepare(path) {
+            Some(file) => batch.push(if immediate { crate::shell::fileopen::for_double_click(file) } else { file }),
+            None => leftover.push(path.clone()),
+        }
+    }
+    if !batch.is_empty() {
+        let owner = crate::app(|a| a.main.0 as isize);
+        let source = if immediate { "dblclick" } else { "enter" };
+        let started = if immediate {
+            crate::shell::fileopen::launch_soon(source, owner, batch.clone())
+        } else {
+            crate::shell::fileopen::launch(source, owner, batch.clone())
+        };
+        if !started {
+            for file in &batch {
+                shell_open(&file.path);
+            }
+        }
+    }
+    for path in &leftover {
+        shell_open(path);
+    }
+}
+
+fn shell_open(path: &str) {
+    unsafe {
+        let _ = ShellExecuteW(None, windows::core::w!("open"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
 }
 
@@ -4253,6 +4389,7 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
     let mut capture = false;
     with_state(hwnd, |st| {
         pane_active = Some(st.pane);
+        st.held_open = None;
         let hit = hit_of(hwnd, st, x, y);
         match hit {
             Hit::Divider(index) => {
@@ -4289,6 +4426,8 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
                         rows.push(Some(paint_token(st, row)));
                     }
                 }
+                let selected = selected_views(st);
+                st.held_open = Some(open::activation_views(row, &selected, selected.len() > 1));
             }
             Hit::Group(band) => {
                 st.down = Some(open::Press::Group);
@@ -4346,15 +4485,19 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
     }
 }
 
-fn on_double(hwnd: HWND, (x, y): (i32, i32)) {
+fn on_double(hwnd: HWND, (x, y): (i32, i32), wp: u32) {
     if super::drag::busy() {
         return;
     }
+    let (ctrl, shift) = chord_down(wp);
+    let dblup = crate::app(|a| a.s.dblup);
     let mut fit = None;
     let mut open_at = None;
+    let mut go_up = false;
     with_state(hwnd, |st| {
         let down = st.down.unwrap_or(open::Press::Empty);
-        let here = match hit_of(hwnd, st, x, y) {
+        let hit = hit_of(hwnd, st, x, y);
+        let here = match hit {
             Hit::Divider(index) => open::Press::Divider(index),
             Hit::Row(row) => open::Press::Item(row),
             Hit::Group(_) => open::Press::Group,
@@ -4365,6 +4508,7 @@ fn on_double(hwnd: HWND, (x, y): (i32, i32)) {
         match open::double_act(down, here) {
             open::PressAct::Open(row) => open_at = Some(row),
             open::PressAct::Fit(index) => fit = Some(index),
+            _ if blank_double(st, down, hit, y, ctrl, shift, dblup) => go_up = true,
             _ => {}
         }
         st.drag = None;
@@ -4382,9 +4526,64 @@ fn on_double(hwnd: HWND, (x, y): (i32, i32)) {
         }
         return;
     }
-    if let Some(row) = open_at {
-        activate_row(hwnd, row, true);
+    if go_up {
+        if let Some(pane) = with_state(hwnd, |st| st.pane) {
+            unsafe { go_parent(pane) };
+        }
+        return;
     }
+    let Some(row) = open_at else { return };
+    let views = with_state(hwnd, |st| {
+        st.held_open.take().unwrap_or_else(|| {
+            let selected = selected_views(st);
+            open::activation_views(row, &selected, selected.len() > 1)
+        })
+    })
+    .unwrap_or_else(|| vec![row]);
+    let new_tab = ctrl || middle_down(wp);
+    activate_indexes(hwnd, &views, true, new_tab);
+}
+
+fn on_middle(hwnd: HWND, (x, y): (i32, i32)) {
+    if super::drag::busy() {
+        return;
+    }
+    let row = with_state(hwnd, |st| match hit_of(hwnd, st, x, y) {
+        Hit::Row(row) => Some(row),
+        _ => None,
+    });
+    let Some(row) = row.flatten() else { return };
+    let views = with_state(hwnd, |st| {
+        let selected = selected_views(st);
+        let wide = selected.len() > 1 && selected.contains(&row);
+        open::activation_views(row, &selected, wide)
+    })
+    .unwrap_or_else(|| vec![row]);
+    activate_indexes(hwnd, &views, true, true);
+}
+
+fn chord_down(wp: u32) -> (bool, bool) {
+    let ctrl = wp & MK_CONTROL.0 != 0 || unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 || KEY_CTRL.with(|cell| cell.get());
+    let shift = wp & MK_SHIFT.0 != 0 || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 || KEY_SHIFT.with(|cell| cell.get());
+    (ctrl, shift)
+}
+
+fn middle_down(wp: u32) -> bool {
+    // MK_MBUTTON is 0x0010. This crate's windows bindings do not export that name.
+    const MK_MBUTTON: u32 = 0x0010;
+    wp & MK_MBUTTON != 0 || unsafe { GetKeyState(VK_MBUTTON.0 as i32) } < 0
+}
+
+/// Empty body, not the header band, not a row, not a group, not a divider.
+/// The scrollbar is non-client, so it never arrives as this click.
+fn blank_double(st: &State, down: open::Press, hit: Hit, y: i32, ctrl: bool, shift: bool, dblup: bool) -> bool {
+    if !matches!(down, open::Press::Empty) || !matches!(hit, Hit::None) {
+        return false;
+    }
+    if !st.icon() && y < metrics(st.dpi).header_h {
+        return false;
+    }
+    open::empty_double_up(dblup, ctrl, shift)
 }
 
 fn fit_column(hwnd: HWND, index: usize) {
@@ -6161,7 +6360,12 @@ pub(crate) fn channel_open(hwnd: HWND, index: usize) -> std::result::Result<Chan
     if count == 0 || index >= count {
         return Err(format!("row {index} is outside 0..{count}"));
     }
-    activate_row(hwnd, index, true);
+    let views = with_state(hwnd, |st| {
+        let selected = selected_views(st);
+        open::activation_views(index, &selected, selected.len() > 1)
+    })
+    .unwrap_or_else(|| vec![index]);
+    activate_indexes(hwnd, &views, true, false);
     flush_list(hwnd);
     channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
 }
