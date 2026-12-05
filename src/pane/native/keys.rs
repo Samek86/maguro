@@ -837,6 +837,21 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_shift_n_reaches_file_dir() {
+        // The list does not navigate on this chord, including while a band is down,
+        // so the shortcut table can create the folder. Argument order is ctrl, alt, shift.
+        assert!(!eat_keydown(0x4E, true, false, true, false, false), "details");
+        assert!(!eat_keydown(0x4E, true, false, true, true, false), "icons");
+        assert!(!eat_keydown(0x4E, true, false, true, false, true), "banding");
+        assert_eq!(crate::keys::lookup(0x4E, true, true, false, false).map(crate::keys::id_of), Some("file.dir"));
+        assert_ne!(crate::keys::lookup(0x4E, true, false, false, false).map(crate::keys::id_of), Some("file.dir"));
+        assert_ne!(crate::keys::lookup(0x4E, true, false, true, false).map(crate::keys::id_of), Some("file.dir"));
+        assert_ne!(crate::keys::lookup(0x4E, true, true, true, false).map(crate::keys::id_of), Some("file.dir"));
+        assert_ne!(crate::keys::lookup(0x4E, true, true, false, true).map(crate::keys::id_of), Some("file.dir"));
+        assert!(!eat_keydown(0x4E, false, false, false, false, false), "plain N is type-to-find");
+    }
+
+    #[test]
     fn a_thousand_downs_on_a_hundred_thousand_rows_stay_under_a_millisecond_each() {
         let order: Vec<u32> = (0..100_000).map(|index| index).collect();
         let mut sel = Selection::new();

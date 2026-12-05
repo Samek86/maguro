@@ -505,6 +505,8 @@ pub(crate) struct PendingNew {
 pub(crate) static PENDING_NEW: Mutex<Option<PendingNew>> = Mutex::new(None);
 
 /// "New folder", then "New folder (2)", "New folder (3)", … The first free name wins.
+/// `taken` is the filesystem check. On NTFS that check is case-insensitive, which is
+/// what `PathYetAnotherMakeUniqueName` does for Explorer's New folder.
 pub(crate) fn fresh_folder(base: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(base) {
         return base.to_string();
@@ -516,6 +518,46 @@ pub(crate) fn fresh_folder(base: &str, taken: impl Fn(&str) -> bool) -> String {
             return name;
         }
         n += 1;
+    }
+}
+
+#[cfg(test)]
+mod fresh_folder_tests {
+    use super::fresh_folder;
+
+    fn ntfs<'a>(have: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
+        move |name| have.iter().any(|item| item.eq_ignore_ascii_case(name))
+    }
+
+    #[test]
+    fn numbering_matches_explorer_new_folder() {
+        assert_eq!(fresh_folder("New folder", |_| false), "New folder");
+        assert_eq!(fresh_folder("새 폴더", |_| false), "새 폴더");
+        assert_eq!(fresh_folder("New folder", |n| n == "New folder"), "New folder (2)");
+        assert_eq!(fresh_folder("새 폴더", |n| n == "새 폴더"), "새 폴더 (2)");
+        assert_eq!(fresh_folder("New folder", |n| n == "New folder" || n == "New folder (2)"), "New folder (3)");
+        assert_eq!(fresh_folder("새 폴더", |n| n == "새 폴더" || n == "새 폴더 (2)"), "새 폴더 (3)");
+        // (2) is free. Explorer fills the gap instead of skipping to (4).
+        assert_eq!(fresh_folder("New folder", |n| n == "New folder" || n == "New folder (3)"), "New folder (2)");
+        assert_eq!(fresh_folder("새 폴더", |n| n == "새 폴더" || n == "새 폴더 (4)"), "새 폴더 (2)");
+        // A later number does not hide the base name.
+        assert_eq!(fresh_folder("New folder", |n| n == "New folder (2)"), "New folder");
+        assert_eq!(fresh_folder("새 폴더", |n| n == "새 폴더 (2)"), "새 폴더");
+        assert_eq!(
+            fresh_folder("New folder", |n| matches!(n, "New folder" | "New folder (2)" | "New folder (3)" | "New folder (4)")),
+            "New folder (5)"
+        );
+        // The cap still returns a name when every candidate is taken.
+        assert_eq!(fresh_folder("X", |_| true), "X (9999)");
+    }
+
+    #[test]
+    fn ntfs_case_fold_skips_a_different_case_of_the_same_name() {
+        assert_eq!(fresh_folder("New folder", ntfs(&["NEW FOLDER"])), "New folder (2)");
+        assert_eq!(fresh_folder("New folder", ntfs(&["NEW FOLDER", "new folder (2)"])), "New folder (3)");
+        assert_eq!(fresh_folder("New folder", ntfs(&["new folder (2)"])), "New folder");
+        // Hangul has no ASCII case. A different spelling is a different folder.
+        assert_eq!(fresh_folder("새 폴더", ntfs(&["새폴더"])), "새 폴더");
     }
 }
 
