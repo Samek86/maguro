@@ -173,8 +173,9 @@ pub(crate) fn full_rows(body_h: i32, cell_h: i32) -> usize {
     if cell_h <= 0 { 1 } else { (body_h.max(0) / cell_h).max(1) as usize }
 }
 
-/// Rows a Page Down moves. One full cell row stays on screen when the body is taller than a cell,
-/// so the scroll can blit that row instead of repainting the grid.
+/// Rows a scrollbar page and a wheel "one screen" move. One full cell row stays on screen
+/// when the body is taller than a cell, so the scroll can blit that row. Keyboard Page Up
+/// and Page Down use [`full_rows`] instead, matching the fully visible page.
 pub(crate) fn page_step(body_h: i32, cell_h: i32) -> usize {
     let full = full_rows(body_h, cell_h);
     if cell_h <= 0 || body_h <= cell_h {
@@ -276,24 +277,70 @@ pub(crate) enum Step {
     End,
 }
 
-pub(crate) fn move_item(focus: usize, count: usize, columns: usize, page_rows: usize, step: Step) -> usize {
+pub(crate) fn move_item(focus: usize, top: usize, count: usize, columns: usize, page_rows: usize, step: Step) -> usize {
     if count == 0 {
         return 0;
     }
     let columns = columns.max(1);
     let last = count - 1;
     let focus = focus.min(last);
-    let page = page_rows.max(1).saturating_mul(columns).max(1);
     match step {
         Step::Left => focus.saturating_sub(1),
         Step::Right => (focus + 1).min(last),
         Step::Up => focus.saturating_sub(columns),
         Step::Down => (focus + columns).min(last),
-        Step::PageUp => focus.saturating_sub(page),
-        Step::PageDown => (focus + page).min(last),
+        Step::PageUp => page_item(focus, top, count, columns, page_rows, false),
+        Step::PageDown => page_item(focus, top, count, columns, page_rows, true),
         Step::Home => 0,
         Step::End => last,
     }
+}
+
+/// Icon Page Up / Page Down. `full_rows` is fully visible grid rows. The column is kept.
+/// The first press lands on that edge row. The next press scrolls one page of rows.
+pub(crate) fn page_item(focus: usize, top: usize, count: usize, columns: usize, full_rows: usize, down: bool) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let columns = columns.max(1);
+    let full = full_rows.max(1);
+    let last = count - 1;
+    let focus = focus.min(last);
+    let grid_rows = count.div_ceil(columns);
+    let top_row = (top / columns).min(grid_rows - 1);
+    let focus_row = focus / columns;
+    let col = focus % columns;
+    let max_top_row = grid_rows.saturating_sub(full.min(grid_rows));
+    let edge_row = top_row.saturating_add(full - 1).min(grid_rows - 1);
+    // One grid row stays, matching details: the old edge row becomes the new top row.
+    let span = full.saturating_sub(1).max(1);
+    let dest_row = if down {
+        if focus_row < edge_row {
+            edge_row
+        } else if top_row >= max_top_row {
+            grid_rows - 1
+        } else {
+            let new_top = top_row.saturating_add(span).min(max_top_row);
+            new_top.saturating_add(full - 1).min(grid_rows - 1)
+        }
+    } else if focus_row != top_row {
+        top_row
+    } else {
+        top_row.saturating_sub(span)
+    };
+    item_on_row(dest_row, col, columns, count)
+}
+
+fn item_on_row(row: usize, col: usize, columns: usize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let columns = columns.max(1);
+    let grid_rows = count.div_ceil(columns).max(1);
+    let row = row.min(grid_rows - 1);
+    let start = row.saturating_mul(columns);
+    let len = (count - start).min(columns).max(1);
+    start + col.min(len - 1)
 }
 
 pub(crate) fn hit_cell(x: i32, y: i32, top: usize, g: &Grid) -> Option<usize> {
@@ -553,6 +600,30 @@ mod tests {
     }
 
     #[test]
+    fn icon_page_lands_on_the_visible_row_then_the_next_page() {
+        // 4 columns, 3 fully visible rows. Focus on row 0 column 1 moves to row 2, same column.
+        assert_eq!(page_item(1, 0, 40, 4, 3, true), 9);
+        assert_eq!(reveal_top(9, 0, 40, 4, 3), 0);
+        // Already on that edge: one page of rows, focus on the new bottom row, same column.
+        assert_eq!(page_item(9, 0, 40, 4, 3, true), 17);
+        assert_eq!(reveal_top(17, 0, 40, 4, 3), 8);
+        // 10 items, 2 fully visible rows. The third item-row is not fully visible, so it is not the edge.
+        assert_eq!(page_item(0, 0, 10, 4, 2, true), 4);
+        assert_ne!(page_item(0, 0, 10, 4, 2, true), 8);
+        // Next page clamps the column onto the short last row.
+        assert_eq!(page_item(5, 0, 10, 4, 2, true), 9);
+        assert_eq!(reveal_top(9, 0, 10, 4, 2), 4);
+        // Page Up mirror, and the tail stays put.
+        assert_eq!(page_item(9, 4, 10, 4, 2, false), 5);
+        assert_eq!(page_item(5, 4, 10, 4, 2, false), 1);
+        let rows = 10usize;
+        let full = 3usize;
+        let top = (rows - full) * 4;
+        assert_eq!(page_item(top + 1, top, 40, 4, full, true), 37);
+        assert_eq!(page_item(37, top, 40, 4, full, true), 37);
+    }
+
+    #[test]
     fn a_mode_change_keeps_the_focus_item_on_screen() {
         // 100 items, 5 columns, 3 fully visible rows. Focus 73 is row 14.
         let top = top_for_focus(73, 100, 5, 3);
@@ -576,8 +647,8 @@ mod tests {
         assert!(matches!(page, ScrollPaint::Full(FullReason::Jump)), "{page:?}");
         let skew = scroll_delta(1, 5, 4, 160, 800, 640, 2, None);
         assert!(matches!(skew, ScrollPaint::Full(FullReason::Unaligned)));
-        // 700 px body, 160 px cells: a 4-row jump leaves only a partial cell, so Page Down
-        // moves 3 rows and a full cell row stays to be blitted.
+        // 700 px body, 160 px cells: a 4-row jump leaves only a partial cell, so the
+        // scrollbar page moves 3 rows and a full cell row stays to be blitted.
         assert_eq!(page_step(700, 160), 3);
         let kept = scroll_delta(0, 3 * 4, 4, 160, 800, 700, 2, None);
         assert!(matches!(kept, ScrollPaint::Blit(_)), "{kept:?}");
