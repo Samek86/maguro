@@ -31,6 +31,7 @@ mod a11y;
 mod ime;
 mod open;
 mod paint;
+mod rename_click;
 mod route;
 pub(crate) mod timing;
 mod watch;

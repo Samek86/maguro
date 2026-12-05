@@ -125,7 +125,6 @@ impl Pointer {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn dragging(&self) -> bool {
         matches!(self.phase, Phase::Dragging)
     }

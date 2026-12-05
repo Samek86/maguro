@@ -1073,13 +1073,14 @@ mod tests {
             include_str!("keys.rs"),
             include_str!("clip.rs"),
         );
-        // Rubber-band autoscroll is the only timer. It is a one-shot: the
-        // handler kills it, and arms it again only while the button is still
-        // down. Mouse up and capture loss both kill it, so a repaint never
-        // waits on a clock. Count the calls, not a comment that names the API.
+        // Two one-shot timers, and neither is a repaint clock. The rubber band
+        // is killed in its handler and armed again only while the button is
+        // down. Slow-click rename is killed in its handler and on every cancel.
+        // Count the calls, not a comment that names the API.
         let timers: Vec<_> = src.lines().filter(|line| line.contains("SetTimer(")).collect();
-        assert_eq!(timers.len(), 1, "unexpected SetTimer:\n{}", timers.join("\n"));
-        assert!(timers[0].contains("BAND_TIMER"), "the one timer must be the band autoscroll: {}", timers[0]);
+        assert_eq!(timers.len(), 2, "unexpected SetTimer:\n{}", timers.join("\n"));
+        assert!(timers.iter().any(|line| line.contains("BAND_TIMER")), "band autoscroll missing:\n{}", timers.join("\n"));
+        assert!(timers.iter().any(|line| line.contains("RENAME_TIMER")), "slow-click rename missing:\n{}", timers.join("\n"));
     }
 
     fn box_at(dpi: i32, client_w: i32, client_h: i32) -> ScrollBox {
