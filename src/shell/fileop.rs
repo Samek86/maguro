@@ -2,6 +2,7 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, IWICBitmapEncoder, IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
     WICDecodeMetadataCacheOnDemand,
 };
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{STREAM_SEEK_END, STREAM_SEEK_SET};
 use windows::Win32::System::DataExchange::{GetClipboardSequenceNumber, IsClipboardFormatAvailable};
 use windows::Win32::System::Memory::GlobalSize;
@@ -766,6 +767,57 @@ pub(crate) fn rename_flags(pass: Pass) -> FILEOPERATION_FLAGS {
     super::inuse::pass_flags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOF_NOCONFIRMATION | FOFX_ADDUNDORECORD, pass)
 }
 
+/// A new folder or an empty file on the shell undo stack. Same undo bits as a
+/// rename, which is what Explorer's Ctrl+Z sees from inside Maguro. `FOF_SILENT`
+/// created the folder and left that stack unchanged.
+pub(crate) fn new_item_flags() -> FILEOPERATION_FLAGS {
+    FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOFX_ADDUNDORECORD
+}
+
+/// Create `name` in `dir`. `directory` is a folder; otherwise an empty file.
+///
+/// `NewItem` on Maguro's window thread creates the item and leaves the shell
+/// undo stack unchanged. The same flags on a fresh STA thread publish the
+/// record Explorer's Ctrl+Z uses (`'Name' 만들기 취소` on this machine). The
+/// caller waits so the item exists before the rename edit opens.
+pub(crate) unsafe fn run_new_item(dir: &str, name: &str, directory: bool) -> Result<()> {
+    if dir.is_empty() || name.is_empty() {
+        return Err(Error::from(E_INVALIDARG));
+    }
+    let dir = dir.to_string();
+    let name = name.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("maguro-new".into()).spawn(move || {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        let result = unsafe { new_item_here(&dir, &name, directory) };
+        if com {
+            unsafe { CoUninitialize() };
+        }
+        let _ = tx.send(result);
+    });
+    if spawned.is_err() {
+        return Err(Error::from(E_FAIL));
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap_or(Err(Error::from(E_ABORT)))
+}
+
+unsafe fn new_item_here(dir: &str, name: &str, directory: bool) -> Result<()> {
+    crate::pane::native::enumerate::assert_fileop_off_ui();
+    let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+    op.SetOperationFlags(new_item_flags())?;
+    let dest: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(dir), None)?;
+    let wide = HSTRING::from(name);
+    let name_ptr = PCWSTR(wide.as_ptr());
+    let template = PCWSTR::null();
+    let attrs = if directory { FILE_ATTRIBUTE_DIRECTORY.0 } else { FILE_ATTRIBUTE_NORMAL.0 };
+    op.NewItem(&dest, attrs, name_ptr, template, None)?;
+    op.PerformOperations()?;
+    if op.GetAnyOperationsAborted().unwrap_or(BOOL(0)).as_bool() {
+        return Err(Error::from(E_ABORT));
+    }
+    Ok(())
+}
+
 /// The elevated pass shows Windows' own prompts. An owner keeps them in front of Maguro.
 unsafe fn own_elevated(op: &IFileOperation, pass: Pass, owner: HWND) -> Result<()> {
     if pass == Pass::Elevated && !owner.0.is_null() {
@@ -1524,6 +1576,9 @@ mod tests {
         let r = delete_flags(false, false, Pass::Elevated);
         assert!(has(r, FOF_ALLOWUNDO) && has(r, FOFX_ADDUNDORECORD) && has(r, FOF_NOCONFIRMATION) && has(r, FOFX_SHOWELEVATIONPROMPT) && !has(r, FOF_NOERRORUI));
         assert!(has(rename_flags(Pass::Quiet), FOF_NOERRORUI));
+        let made = new_item_flags();
+        assert!(has(made, FOF_ALLOWUNDO) && has(made, FOFX_ADDUNDORECORD) && has(made, FOF_NOERRORUI) && has(made, FOF_NOCONFIRMATION));
+        assert!(!has(made, FOF_SILENT));
         let r = rename_flags(Pass::Elevated);
         assert!(!has(r, FOF_NOERRORUI) && has(r, FOFX_SHOWELEVATIONPROMPT) && has(r, FOF_NOCONFIRMATION));
     }

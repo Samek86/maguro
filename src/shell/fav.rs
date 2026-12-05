@@ -2452,12 +2452,19 @@ pub(crate) unsafe fn new_folder(i: usize) {
     }
     let base = tr(crate::Key::NewFolder);
     let name = fresh_folder(base, |n| Path::new(&dir).join(n).exists());
-    if std::fs::create_dir(Path::new(&dir).join(&name)).is_err() {
+    let native = crate::pane::native::showing(i);
+    // The drawn list's New folder goes through IFileOperation so Explorer's
+    // Ctrl+Z can remove it. The shell list keeps the direct create.
+    let created_ok = if native {
+        super::run_new_item(&dir, &name, true).is_ok()
+    } else {
+        std::fs::create_dir(Path::new(&dir).join(&name)).is_ok()
+    };
+    if !created_ok {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
     let full = Path::new(&dir).join(&name);
-    let native = crate::pane::native::showing(i);
     if native {
         let created = full.to_string_lossy().into_owned();
         crate::pane::native::clip::note_created(std::slice::from_ref(&created));
