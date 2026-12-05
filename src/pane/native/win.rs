@@ -62,6 +62,34 @@ struct ColDrag {
 /// Rubber-band autoscroll. One-shot: killed in the timer, armed again only
 /// while the button is still down.
 const BAND_TIMER: usize = 0x5E1;
+/// Slow-click rename. One-shot: killed in the handler and on every cancel.
+const RENAME_TIMER: usize = 0x5E2;
+
+/// Left press captured before the click changes selection. Mouse up decides.
+struct RenameDown {
+    x: i32,
+    y: i32,
+    id: u32,
+    part: super::rename_click::Part,
+    was_single_selected_focused: bool,
+    pane_was_active: bool,
+    list_had_focus: bool,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+}
+
+/// Snapshot taken when the rename timer is armed. The timer starts the edit
+/// only while this is still true.
+struct RenameWait {
+    id: u32,
+    focus: usize,
+    top: usize,
+    scroll_x: i32,
+    scroll_y: i32,
+    path: String,
+    pane: usize,
+}
 
 struct State {
     pane: usize,
@@ -176,6 +204,10 @@ struct State {
     drop_target: Option<IDropTarget>,
     /// Files seen on DragEnter, so DragOver does not read the object again.
     drop_sources: Vec<String>,
+    /// This left press, captured before it changes the selection.
+    rename_down: Option<RenameDown>,
+    /// Armed slow-click. The timer is one-shot.
+    rename_wait: Option<RenameWait>,
 }
 
 impl State {
@@ -252,6 +284,8 @@ impl State {
             drop_hot: None,
             drop_target: None,
             drop_sources: Vec::new(),
+            rename_down: None,
+            rename_wait: None,
         }
     }
 
@@ -591,6 +625,7 @@ pub(crate) fn selected_neighbour(pane: usize, cur: i32, prev: bool) -> Option<i3
 /// `SelectItem` flags. See [`select::F_SELECT`].
 pub(crate) fn select_view_flags(pane: usize, index: i32, flags: u32) -> bool {
     let hwnd = native_hwnd(pane);
+    interrupt_rename(hwnd, super::rename_click::Interrupt::SelectionChanged);
     let rows = with_state(hwnd, |st| {
         if index < 0 || index as usize >= st.rows.len() {
             return None;
@@ -967,6 +1002,7 @@ fn start_listing(hwnd: HWND, path: &str) {
         st.recall = recall;
         st.no_revert = no_revert;
         if !same {
+            drop_rename_for(st, hwnd, super::rename_click::Interrupt::FolderChanged);
             st.anchor = None;
             st.top = 0;
             st.focus = 0;
@@ -1993,6 +2029,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_DESTROY => {
+            kill_rename_timer(hwnd);
             dismiss_rename(false);
             super::filedrop::revoke(hwnd);
             super::a11y::disconnect(hwnd);
@@ -2074,17 +2111,24 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            // The click that activates the pane is not a rename click. Read
+            // both before SetFocus and set_active move them.
+            let had_focus = GetFocus() == hwnd;
+            let pane_active = with_state(hwnd, |st| crate::active_pane() == st.pane).unwrap_or(false);
+            interrupt_rename(hwnd, super::rename_click::Interrupt::SelectionChanged);
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
             let _ = SetFocus(Some(hwnd));
-            on_down(hwnd, xy(lp), mods_of(wp.0 as u32));
+            on_down(hwnd, xy(lp), mods_of(wp.0 as u32), alt, pane_active, had_focus);
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
+            interrupt_rename(hwnd, super::rename_click::Interrupt::RightClick);
             let _ = SetFocus(Some(hwnd));
             on_right_down(hwnd, xy(lp), wp.0 as u32);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            on_up(hwnd);
+            on_up(hwnd, xy(lp));
             LRESULT(0)
         }
         WM_TIMER if wp.0 == BAND_TIMER => {
@@ -2093,12 +2137,21 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             on_band_tick(hwnd);
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == RENAME_TIMER => {
+            // One-shot. Cancel paths kill it too, so a stale message is a no-op.
+            kill_rename_timer(hwnd);
+            on_rename_timer(hwnd);
+            LRESULT(0)
+        }
         WM_MBUTTONDOWN => {
+            interrupt_rename(hwnd, super::rename_click::Interrupt::MiddleClick);
             let _ = SetFocus(Some(hwnd));
             on_middle(hwnd, xy(lp));
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
+            // The second press of a double-click opens. It must not rename.
+            interrupt_rename(hwnd, super::rename_click::Interrupt::DoubleClick);
             on_double(hwnd, xy(lp), wp.0 as u32);
             LRESULT(0)
         }
@@ -2124,6 +2177,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
+            interrupt_rename(hwnd, super::rename_click::Interrupt::Scrolled);
             let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as i32;
             let keys = (wp.0 & 0xffff) as u32;
             if keys & MK_CONTROL.0 != 0 {
@@ -2134,14 +2188,17 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             LRESULT(0)
         }
         WM_VSCROLL => {
+            interrupt_rename(hwnd, super::rename_click::Interrupt::Scrolled);
             on_vscroll(hwnd, (wp.0 & 0xffff) as u32);
             LRESULT(0)
         }
         WM_HSCROLL => {
+            interrupt_rename(hwnd, super::rename_click::Interrupt::Scrolled);
             on_hscroll(hwnd, (wp.0 & 0xffff) as u32);
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            interrupt_rename(hwnd, super::rename_click::Interrupt::KeyPressed);
             IME_SKIP.with(|cell| cell.set(0));
             EAT_CHAR.with(|cell| cell.set(false));
             let vk = wp.0 as u16;
@@ -2163,7 +2220,12 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             note_mod(wp.0 as u16, false);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        WM_SYSKEYDOWN => {
+            interrupt_rename(hwnd, super::rename_click::Interrupt::KeyPressed);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_CHAR | WM_IME_CHAR => {
+            interrupt_rename(hwnd, super::rename_click::Interrupt::KeyPressed);
             // An open rename edit owns composition. These messages on the list
             // are type-to-find, and must not run while that edit is up.
             if rename_owns(hwnd) {
@@ -2181,7 +2243,12 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
-        WM_SETFOCUS | WM_KILLFOCUS => {
+        WM_SETFOCUS => {
+            invalidate_chrome(hwnd);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            interrupt_rename(hwnd, super::rename_click::Interrupt::FocusLeft);
             invalidate_chrome(hwnd);
             LRESULT(0)
         }
@@ -3039,6 +3106,7 @@ fn apply_model(hwnd: HWND, st: &mut State, model: ListModel) {
     note_timing(st);
     st.icon_force = true;
     schedule_from(hwnd, st);
+    drop_rename_if_stale(hwnd, st);
 }
 
 fn rebuild_rows(st: &mut State) {
@@ -3423,7 +3491,215 @@ fn kill_band_timer(hwnd: HWND) {
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), BAND_TIMER) };
 }
 
-fn on_up(hwnd: HWND) {
+fn kill_rename_timer(hwnd: HWND) {
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), RENAME_TIMER) };
+}
+
+fn arm_rename_timer(hwnd: HWND) {
+    let ms = unsafe { GetDoubleClickTime() }.max(1);
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), RENAME_TIMER, ms, None) };
+}
+
+/// Kill a slow-click that this event does not leave armed. Safe when no timer
+/// is running. Do not call this from inside `with_state`: it borrows the state.
+fn interrupt_rename(hwnd: HWND, why: super::rename_click::Interrupt) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let waiting = with_state(hwnd, |st| st.rename_wait.is_some()).unwrap_or(false);
+    if super::rename_click::still_waiting(waiting, why) {
+        return;
+    }
+    let _ = with_state(hwnd, |st| {
+        st.rename_down = None;
+        st.rename_wait = None;
+    });
+    kill_rename_timer(hwnd);
+}
+
+/// Clear a slow-click from inside `with_state`. Every interrupt kills it.
+fn drop_rename_for(st: &mut State, hwnd: HWND, why: super::rename_click::Interrupt) {
+    if super::rename_click::still_waiting(st.rename_wait.is_some(), why) {
+        return;
+    }
+    st.rename_down = None;
+    st.rename_wait = None;
+    kill_rename_timer(hwnd);
+}
+
+fn drop_rename_if_stale(hwnd: HWND, st: &mut State) {
+    let stale = st.rename_wait.as_ref().is_some_and(|wait| !rename_wait_intact(st, wait));
+    if stale {
+        st.rename_down = None;
+        st.rename_wait = None;
+        kill_rename_timer(hwnd);
+    }
+}
+
+fn rename_wait_intact(st: &State, wait: &RenameWait) -> bool {
+    st.path.eq_ignore_ascii_case(&wait.path)
+        && st.top == wait.top
+        && st.scroll_x == wait.scroll_x
+        && st.scroll_y == wait.scroll_y
+        && rename_item_same(st, wait)
+}
+
+fn rename_item_same(st: &State, wait: &RenameWait) -> bool {
+    let Some(view) = st.rows.iter().position(|id| *id == wait.id) else {
+        return false;
+    };
+    st.focus == view && st.focus == wait.focus && st.sel.count_order(&st.rows) == 1 && row_selected(st, view)
+}
+
+fn maybe_arm_rename(hwnd: HWND, down: RenameDown, x: i32, y: i32, dragged: bool) {
+    let cx = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
+    let cy = unsafe { GetSystemMetrics(SM_CYDRAG) }.max(4);
+    let moved = dragged || super::rename_click::beyond_drag(x - down.x, y - down.y, cx, cy);
+    let release = super::rename_click::Release {
+        was_single_selected_focused: down.was_single_selected_focused,
+        pane_was_active: down.pane_was_active,
+        list_had_focus: down.list_had_focus,
+        part: down.part,
+        mods: super::rename_click::Mods { ctrl: down.ctrl, shift: down.shift, alt: down.alt },
+        moved_beyond_drag: moved,
+    };
+    if !super::rename_click::arm_on_release(release) {
+        return;
+    }
+    let Some(wait) = with_state(hwnd, |st| {
+        if !rename_item_same(st, &RenameWait {
+            id: down.id,
+            focus: st.focus,
+            top: st.top,
+            scroll_x: st.scroll_x,
+            scroll_y: st.scroll_y,
+            path: st.path.clone(),
+            pane: st.pane,
+        }) {
+            return None;
+        }
+        Some(RenameWait {
+            id: down.id,
+            focus: st.focus,
+            top: st.top,
+            scroll_x: st.scroll_x,
+            scroll_y: st.scroll_y,
+            path: st.path.clone(),
+            pane: st.pane,
+        })
+    })
+    .flatten()
+    else {
+        return;
+    };
+    let _ = with_state(hwnd, |st| st.rename_wait = Some(wait));
+    arm_rename_timer(hwnd);
+}
+
+fn on_rename_timer(hwnd: HWND) {
+    let ready = with_state(hwnd, |st| {
+        let wait = st.rename_wait.take()?;
+        let same = rename_item_same(st, &wait);
+        let folder_same = st.path.eq_ignore_ascii_case(&wait.path);
+        let scroll_same = st.top == wait.top && st.scroll_x == wait.scroll_x && st.scroll_y == wait.scroll_y;
+        Some((wait.pane, same, folder_same, scroll_same))
+    });
+    let Some((pane, same, folder_same, scroll_same)) = ready.flatten() else { return };
+    let elapsed = super::rename_click::Elapsed {
+        waiting: true,
+        same_single_selected_focused: same,
+        folder_same,
+        scroll_same,
+        focus_still_on_list: unsafe { GetFocus() } == hwnd,
+        pane_still_active: crate::active_pane() == pane,
+    };
+    if super::rename_click::start_on_elapsed(elapsed) {
+        begin_rename(pane);
+    }
+}
+
+fn rename_down_of(hwnd: HWND, st: &mut State, hit: Hit, x: i32, y: i32, mods: Mods, alt: bool, pane_was_active: bool, list_had_focus: bool) -> RenameDown {
+    let (ctrl, shift) = match mods {
+        Mods::Plain => (false, false),
+        Mods::Ctrl => (true, false),
+        Mods::Shift => (false, true),
+        Mods::CtrlShift => (true, true),
+    };
+    let (id, was, part) = match hit {
+        Hit::Row(view) => {
+            let id = st.rows.get(view).copied().unwrap_or(u32::MAX);
+            let was = st.sel.count_order(&st.rows) == 1 && row_selected(st, view) && st.focus == view;
+            (id, was, row_rename_part(hwnd, st, view, x, y))
+        }
+        _ => (u32::MAX, false, super::rename_click::Part::Blank),
+    };
+    RenameDown { x, y, id, part, was_single_selected_focused: was, pane_was_active, list_had_focus, ctrl, shift, alt }
+}
+
+fn row_rename_part(hwnd: HWND, st: &mut State, view: usize, x: i32, y: i32) -> super::rename_click::Part {
+    let text_w = shown_name_px(st, view);
+    if st.icon() {
+        return icon_rename_part(hwnd, st, view, x, y, text_w);
+    }
+    let m = metrics(st.dpi);
+    let columns: Vec<_> = shown_of(st)
+        .iter()
+        .map(|column| super::rename_click::ColumnSpan {
+            name: *column == Column::Name,
+            width: st.widths[layout::col_index(*column)],
+        })
+        .collect();
+    if st.grouped() {
+        // Group headers break the flat row pitch. The row was already resolved.
+        return super::rename_click::detail_x_part(x.saturating_add(st.scroll_x), m.pad_x, m.icon, m.icon_gap, text_w, &columns);
+    }
+    let count = st.rows.len();
+    super::rename_click::detail_part(x, y, st.scroll_x, m.header_h, m.row_h, st.top, count, m.pad_x, m.icon, m.icon_gap, text_w, &columns)
+}
+
+fn icon_rename_part(hwnd: HWND, st: &mut State, view: usize, x: i32, y: i32, text_w: i32) -> super::rename_click::Part {
+    let Some((cell_x, cell_y, cell_w, cell_h, icon, lines)) = icon_cell_box(hwnd, st, view) else {
+        return super::rename_click::Part::Blank;
+    };
+    let m = metrics(st.dpi);
+    let pad = if lines <= 1 { m.pad_x } else { m.pad_x.min(cell_w / 4).max(1) };
+    let gap = if lines <= 1 { m.icon_gap } else { (m.icon_gap / 2).max(1) };
+    super::rename_click::icon_part(x - cell_x, y - cell_y, cell_w, cell_h, pad, icon, gap, lines, text_w)
+}
+
+fn icon_cell_box(hwnd: HWND, st: &mut State, view: usize) -> Option<(i32, i32, i32, i32, i32, u8)> {
+    if st.grouped() {
+        ensure_flow(hwnd, st);
+    }
+    let g = icon_geom(hwnd, st);
+    let (cell_x, cell_y) = if st.grouped() {
+        let (ox, oy) = st.flow.item_origin(view)?;
+        (ox, oy.saturating_sub(st.scroll_y))
+    } else {
+        let (w, h) = client_size(hwnd);
+        let rect = grid::cell_rect(view, st.top, &g.grid, w, h)?;
+        (rect.left, rect.top)
+    };
+    Some((cell_x, cell_y, g.grid.cell_w, g.grid.cell_h, g.grid.icon, g.grid.lines))
+}
+
+/// Width of the name the row paints. The edit still uses the real file name.
+fn shown_name_px(st: &mut State, view: usize) -> i32 {
+    let name = {
+        let Some(model) = st.model.as_ref() else { return 0 };
+        let Some(&row) = st.rows.get(view) else { return 0 };
+        model.shown_name(row as usize)
+    };
+    if name.is_empty() {
+        return 0;
+    }
+    let em = if st.icon() { (crate::LIST_FONT_BODY * st.dpi.max(96) / 96).max(1) } else { layout::explorer_font_px(st.dpi) };
+    let char_w = (em * 3 / 5).max(1);
+    text_px(st.renderer.as_mut(), &name, layout::col_index(Column::Name), false, char_w)
+}
+
+fn on_up(hwnd: HWND, (x, y): (i32, i32)) {
+    let (down, pointer_drag) = with_state(hwnd, |st| (st.rename_down.take(), st.pointer.dragging())).unwrap_or((None, false));
     let acted = with_state(hwnd, |st| {
         let dragged = st.drag.take().is_some();
         if dragged {
@@ -3442,21 +3718,27 @@ fn on_up(hwnd: HWND) {
     });
     kill_band_timer(hwnd);
     unsafe { let _ = ReleaseCapture(); }
-    let Some((rows, rect, dragged, pane)) = acted else { return };
-    if !rows.is_empty() {
-        invalidate_rows(hwnd, &rows, "select");
+    if let Some((rows, rect, dragged, pane)) = acted {
+        if !rows.is_empty() {
+            invalidate_rows(hwnd, &rows, "select");
+        }
+        if let Some(rect) = rect {
+            invalidate_band(hwnd, rect);
+        }
+        refresh_chrome(hwnd);
+        if dragged {
+            unsafe { crate::save_view(pane) };
+        }
     }
-    if let Some(rect) = rect {
-        invalidate_band(hwnd, rect);
-    }
-    refresh_chrome(hwnd);
-    if dragged {
-        unsafe { crate::save_view(pane) };
+    if let Some(down) = down {
+        maybe_arm_rename(hwnd, down, x, y, pointer_drag);
     }
 }
 
 fn on_capture_lost(hwnd: HWND) {
     let acted = with_state(hwnd, |st| {
+        // Mouse up already took a completed click. A lost capture is not one.
+        st.rename_down = None;
         let dragged = st.drag.take().is_some();
         if dragged {
             st.columns_dirty = true;
@@ -3630,8 +3912,10 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), left: bool, right: bool) {
             if left {
             match st.pointer.move_to(x, y, true, slop) {
                 Effect::DragOut => {
-                    // The whole selection, in view order. A plain click on a
-                    // selected row has not cleared the others yet.
+                    // A drag is not a slow click. The whole selection, in view
+                    // order. A plain click on a selected row has not cleared
+                    // the others yet.
+                    drop_rename_for(st, hwnd, super::rename_click::Interrupt::Drag);
                     let paths = selected_paths_of(st, 1_000_000).into_iter().map(|(path, _)| path).collect();
                     drag_out = Some((st.path.clone(), paths, MK_LBUTTON.0));
                     return;
@@ -3899,10 +4183,10 @@ pub(crate) fn rename_hwnd() -> Option<HWND> {
 pub(crate) fn rename_state(list: HWND) -> serde_json::Value {
     let guard = RENAME.lock().unwrap_or_else(|err| err.into_inner());
     let Some(rename) = guard.as_ref() else {
-        return serde_json::json!({"open": false, "text": "", "rect": serde_json::Value::Null, "sel": [0, 0]});
+        return serde_json::json!({"open": false, "text": "", "rect": serde_json::Value::Null, "sel": [0, 0], "hwnd": 0});
     };
     if !list.0.is_null() && rename.list != list.0 as isize {
-        return serde_json::json!({"open": false, "text": "", "rect": serde_json::Value::Null, "sel": [0, 0]});
+        return serde_json::json!({"open": false, "text": "", "rect": serde_json::Value::Null, "sel": [0, 0], "hwnd": 0});
     }
     let edit = HWND(rename.edit as *mut _);
     let text = edit_text(edit);
@@ -3913,6 +4197,7 @@ pub(crate) fn rename_state(list: HWND) -> serde_json::Value {
         "text": text,
         "rect": rect,
         "sel": [sel0, sel1],
+        "hwnd": rename.edit,
     })
 }
 
@@ -4385,7 +4670,7 @@ pub(crate) fn set_rename_composition(text: &str) -> serde_json::Value {
     })
 }
 
-fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
+fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods, alt: bool, pane_was_active: bool, list_had_focus: bool) {
     if super::drag::busy() {
         return;
     }
@@ -4399,6 +4684,8 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
         pane_active = Some(st.pane);
         st.held_open = None;
         let hit = hit_of(hwnd, st, x, y);
+        // Before this click changes the selection. Mouse up arms the timer.
+        st.rename_down = Some(rename_down_of(hwnd, st, hit, x, y, mods, alt, pane_was_active, list_had_focus));
         match hit {
             Hit::Divider(index) => {
                 st.down = Some(open::Press::Divider(index));
@@ -4415,9 +4702,9 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
                 }
             }
             Hit::Row(row) => {
-                // Focus moves in this message. There is no rename timer.
-                // A plain click on a selected row waits for mouse up, so a later
-                // drag can take the whole set with it.
+                // Focus moves in this message. A plain click on a selected row
+                // waits for mouse up, so a later drag can take the whole set.
+                // The slow-click timer is armed on mouse up, not here.
                 st.down = Some(open::Press::Item(row));
                 if open::press_act(open::Press::Item(row), false) == open::PressAct::Focus(row) {
                     let selected = row_selected(st, row);
@@ -6589,6 +6876,7 @@ pub(crate) fn channel_toggle_group(hwnd: HWND, id: &str) -> std::result::Result<
 }
 
 pub(crate) fn channel_scroll(hwnd: HWND, how: ChannelScroll) -> std::result::Result<ChannelView, String> {
+    interrupt_rename(hwnd, super::rename_click::Interrupt::Scrolled);
     let page = with_state(hwnd, |st| body_page(hwnd, st.dpi)).ok_or_else(|| "native list is not showing".to_string())?;
     let moved = with_state(hwnd, |st| {
         let old_top = st.top;
@@ -6676,6 +6964,7 @@ pub(crate) fn channel_scroll(hwnd: HWND, how: ChannelScroll) -> std::result::Res
 }
 
 pub(crate) fn channel_focus(hwnd: HWND, how: ChannelPick) -> std::result::Result<ChannelView, String> {
+    interrupt_rename(hwnd, super::rename_click::Interrupt::FocusChanged);
     let page = with_state(hwnd, |st| body_page(hwnd, st.dpi)).ok_or_else(|| "native list is not showing".to_string())?;
     let moved = with_state(hwnd, |st| {
         let count = st.rows.len();
