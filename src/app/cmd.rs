@@ -1587,6 +1587,7 @@ mod tests {
         // Not an edit chord: file commands and navigation stay with the pane.
         assert!(!edit(VK_A, true, true, false)); // Ctrl+Shift+A select by pattern
         assert!(!edit(VK_C, true, true, false)); // Ctrl+Shift+C copy path
+        assert!(!edit(VIRTUAL_KEY(b'N' as u16), true, true, false)); // Ctrl+Shift+N new folder
         assert!(!edit(VK_LEFT, false, false, true)); // Alt+Left back
         assert!(!edit(VK_UP, false, false, true)); // Alt+Up parent
         assert!(!edit(VK_F5, false, false, false));
