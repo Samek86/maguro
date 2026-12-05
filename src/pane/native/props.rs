@@ -52,6 +52,25 @@ pub(crate) fn alt_held(key_state: bool, context_bit: bool, tracked: bool) -> boo
     key_state || context_bit || tracked
 }
 
+/// What happened to the posted Alt bit the list is remembering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AltEvent {
+    KeyDown,
+    KeyUp,
+    FocusChange,
+    SheetOpened,
+}
+
+/// Posted Alt stays set after a key-down this list sees. A key-up this list
+/// sees, a focus change, or the Properties sheet opening replaces it with
+/// clear. The sheet takes the key-up, so the bit must not outlive that call.
+/// `tracked` is the bit stored before `event`.
+pub(crate) fn tracked_alt_after(tracked: bool, event: AltEvent) -> bool {
+    let down = matches!(event, AltEvent::KeyDown);
+    let drop = matches!(event, AltEvent::KeyUp | AltEvent::FocusChange | AltEvent::SheetOpened);
+    (tracked || down) && !drop
+}
+
 /// Plain Alt+Enter while the list itself has the key. Ctrl, Shift, a shortcut
 /// already bound to this chord, the rename edit, a drag, and a live
 /// type-to-find prefix are not this command.
@@ -122,6 +141,36 @@ mod tests {
         assert!(alt_held(true, false, false));
         assert!(alt_held(false, true, false));
         assert!(alt_held(false, false, true));
+    }
+
+    #[test]
+    fn key_down_sets_tracked_alt() {
+        assert!(tracked_alt_after(false, AltEvent::KeyDown));
+        assert!(tracked_alt_after(true, AltEvent::KeyDown));
+    }
+
+    #[test]
+    fn key_up_clears_tracked_alt() {
+        assert!(!tracked_alt_after(true, AltEvent::KeyUp));
+        assert!(!tracked_alt_after(false, AltEvent::KeyUp));
+    }
+
+    #[test]
+    fn focus_change_clears_tracked_alt() {
+        assert!(!tracked_alt_after(true, AltEvent::FocusChange));
+        assert!(!tracked_alt_after(false, AltEvent::FocusChange));
+    }
+
+    #[test]
+    fn sheet_opened_clears_tracked_alt() {
+        assert!(!tracked_alt_after(true, AltEvent::SheetOpened));
+        assert!(!tracked_alt_after(false, AltEvent::SheetOpened));
+    }
+
+    #[test]
+    fn alt_held_is_false_when_only_the_tracked_bit_was_cleared_by_focus() {
+        let tracked = tracked_alt_after(true, AltEvent::FocusChange);
+        assert!(!alt_held(false, false, tracked));
     }
 
     #[test]

@@ -1243,8 +1243,19 @@ fn note_mod(vk: u16, down: bool) {
         KEY_SHIFT.with(|cell| cell.set(down));
     }
     if matches!(vk, x if x == VK_MENU.0 || x == VK_LMENU.0 || x == VK_RMENU.0) {
-        KEY_ALT.with(|cell| cell.set(down));
+        let event = if down { super::props::AltEvent::KeyDown } else { super::props::AltEvent::KeyUp };
+        KEY_ALT.with(|cell| cell.set(super::props::tracked_alt_after(cell.get(), event)));
     }
+}
+
+/// Posted Ctrl, Shift, and Alt whose key-up never reached this list.
+/// `GetKeyState` still reports a key that is physically down. Focus, capture
+/// loss, and the Properties sheet drop the posted bits so a later Enter is
+/// not Alt+Enter. The sheet takes the Alt key-up.
+fn clear_tracked_mods(alt: super::props::AltEvent) {
+    KEY_CTRL.with(|cell| cell.set(false));
+    KEY_SHIFT.with(|cell| cell.set(false));
+    KEY_ALT.with(|cell| cell.set(super::props::tracked_alt_after(cell.get(), alt)));
 }
 
 fn eat_char() {
@@ -1494,7 +1505,11 @@ fn open_properties(hwnd: HWND) {
     };
     let target = super::props::props_target(&paths, &folder);
     let owner = properties_owner(hwnd);
-    if !show_properties(owner, &folder, &target) {
+    let opened = show_properties(owner, &folder, &target);
+    if opened {
+        clear_tracked_mods(super::props::AltEvent::SheetOpened);
+    }
+    if !opened {
         unsafe { let _ = MessageBeep(MB_ICONWARNING); }
         return;
     }
@@ -2422,10 +2437,12 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_SETFOCUS => {
+            clear_tracked_mods(super::props::AltEvent::FocusChange);
             invalidate_chrome(hwnd);
             LRESULT(0)
         }
         WM_KILLFOCUS => {
+            clear_tracked_mods(super::props::AltEvent::FocusChange);
             interrupt_rename(hwnd, super::rename_click::Interrupt::FocusLeft);
             invalidate_chrome(hwnd);
             LRESULT(0)
@@ -2444,6 +2461,7 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_CAPTURECHANGED => {
+            clear_tracked_mods(super::props::AltEvent::FocusChange);
             on_capture_lost(hwnd);
             LRESULT(0)
         }
