@@ -1051,12 +1051,13 @@ pub(crate) enum Key {
     GroupUnspecified,
     GroupOther,
     GroupHan,
+    RenameInvalidChars,
 }
 
 
-pub(crate) const KEY_COUNT: usize = 1044;
+pub(crate) const KEY_COUNT: usize = 1045;
 
-const _: () = assert!((Key::GroupHan as usize) + 1 == KEY_COUNT);
+const _: () = assert!((Key::RenameInvalidChars as usize) + 1 == KEY_COUNT);
 
 pub(crate) const EN: [&str; KEY_COUNT] = [
     "About",
@@ -2103,6 +2104,7 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "Unspecified",
     "Other",
     "Han",
+    "A file name can't contain any of the following characters:\n\t \\ / :  * ? \" < > | ",
 ];
 
 pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
@@ -3150,4 +3152,5 @@ pub(crate) const KEY_ID: [&str; KEY_COUNT] = [
     "group_unspecified",
     "group_other",
     "group_han",
+    "rename_invalid_chars",
 ];

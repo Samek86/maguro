@@ -18,6 +18,10 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::Foundation::{FreeLibrary, HINSTANCE};
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
+use windows::Win32::UI::Controls::{
+    EDITBALLOONTIP, EM_HIDEBALLOONTIP, EM_REPLACESEL, EM_SHOWBALLOONTIP, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_TRACK, TTF_TRANSPARENT, TTI_ERROR, TTM_ADDTOOLW, TTM_ENUMTOOLSW, TTM_GETTEXTW,
+    TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTS_ALWAYSTIP, TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, LoadStringW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
 use windows::core::PWSTR;
 use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, Kind, ListingRequest, Phase, ReadLimits, StreamTiming};
@@ -64,6 +68,8 @@ struct ColDrag {
 const BAND_TIMER: usize = 0x5E1;
 /// Slow-click rename. One-shot: killed in the handler and on every cancel.
 const RENAME_TIMER: usize = 0x5E2;
+/// Invalid-character balloon. One-shot: killed when the tip hides.
+const TIP_TIMER: usize = 0x5E3;
 
 /// Left press captured before the click changes selection. Mouse up decides.
 struct RenameDown {
@@ -4188,7 +4194,9 @@ pub(crate) fn rename_state(list: HWND) -> serde_json::Value {
     if !list.0.is_null() && rename.list != list.0 as isize {
         return serde_json::json!({"open": false, "text": "", "rect": serde_json::Value::Null, "sel": [0, 0], "hwnd": 0});
     }
-    let edit = HWND(rename.edit as *mut _);
+    let edit_bits = rename.edit;
+    drop(guard);
+    let edit = HWND(edit_bits as *mut _);
     let text = edit_text(edit);
     let (sel0, sel1) = edit_sel(edit);
     let rect = edit_client_rect(list, edit);
@@ -4197,7 +4205,8 @@ pub(crate) fn rename_state(list: HWND) -> serde_json::Value {
         "text": text,
         "rect": rect,
         "sel": [sel0, sel1],
-        "hwnd": rename.edit,
+        "hwnd": edit_bits,
+        "balloon": rename_tip_report(edit),
     })
 }
 
@@ -4372,6 +4381,7 @@ fn dismiss_rename(commit: bool) {
     };
     let text = if commit { edit_text(edit) } else { String::new() };
     let owned = RENAME.lock().unwrap_or_else(|err| err.into_inner()).take();
+    hide_for(edit, super::rename_chars::TipInput::RenameEnd);
     unsafe {
         let _ = RemoveWindowSubclass(edit, Some(rename_proc), RENAME_SUB);
         let _ = DestroyWindow(edit);
@@ -4424,39 +4434,383 @@ fn edit_client_rect(list: HWND, edit: HWND) -> serde_json::Value {
     serde_json::json!({"x": origin.x, "y": origin.y, "w": far.x - origin.x, "h": far.y - origin.y})
 }
 
+thread_local! {
+    static PASTE_INSERT: Cell<bool> = const { Cell::new(false) };
+    static TIP_GUARD: Cell<bool> = const { Cell::new(false) };
+    static TIP_HWND: Cell<isize> = const { Cell::new(0) };
+    static TIP_SHOW: Cell<isize> = const { Cell::new(0) };
+    static TIP_TEXT: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+}
+
 unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     match msg {
         WM_KEYDOWN if wp.0 as u16 == VK_RETURN.0 => {
             // Enter during composition lands that text in the edit, then renames.
+            hide_for(hwnd, super::rename_chars::TipInput::Enter);
             absorb_composition(hwnd);
             dismiss_rename(true);
             LRESULT(0)
         }
         WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+            hide_for(hwnd, super::rename_chars::TipInput::Escape);
             cancel_composition(hwnd);
             dismiss_rename(false);
             LRESULT(0)
+        }
+        // Ctrl+V and Shift+Insert. Swallow the key so the edit does not paste a second time.
+        WM_KEYDOWN if paste_chord(wp.0 as u16) => {
+            paste_into_rename(hwnd);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if let Some(input) = key_tip(wp.0 as u16) {
+                hide_for(hwnd, input);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            hide_for(hwnd, super::rename_chars::TipInput::Pointer);
+            DefSubclassProc(hwnd, msg, wp, lp)
         }
         WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
             place_ime(hwnd);
             DefSubclassProc(hwnd, msg, wp, lp)
         }
-        WM_CHAR => {
+        WM_CHAR | WM_IME_CHAR => {
             crate::harness::note_char();
+            // Ctrl+V also posts CHAR 0x16. The key-down already pasted.
+            if msg == WM_CHAR && wp.0 == 0x16 {
+                return LRESULT(0);
+            }
+            if let Some(ch) = char::from_u32(wp.0 as u32) {
+                if let Some(input) = super::rename_chars::char_input(ch) {
+                    if input == super::rename_chars::TipInput::Invalid {
+                        reject_and_tip(hwnd);
+                        return LRESULT(0);
+                    }
+                    hide_for(hwnd, input);
+                }
+            }
             let result = DefSubclassProc(hwnd, msg, wp, lp);
             place_ime(hwnd);
             result
         }
+        WM_PASTE => {
+            paste_into_rename(hwnd);
+            LRESULT(0)
+        }
+        EM_REPLACESEL => replace_filtered(hwnd, wp, lp),
+        WM_TIMER if wp.0 == TIP_TIMER => {
+            let decision = super::rename_chars::tip_after(
+                true,
+                super::rename_chars::TipInput::Elapsed { elapsed_ms: super::rename_chars::TIP_HIDE_AFTER_MS },
+            );
+            if !decision.show {
+                hide_rename_tip(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_KILLFOCUS => {
-            // A candidate window must not commit the name by taking focus.
+            // A candidate window or the balloon must not commit the name by taking focus.
             let next = HWND(wp.0 as *mut _);
-            if focus_is_ime(hwnd, next) {
+            if TIP_GUARD.with(|cell| cell.get()) || focus_is_balloon(next) || focus_is_ime(hwnd, next) {
                 return DefSubclassProc(hwnd, msg, wp, lp);
             }
+            hide_for(hwnd, super::rename_chars::TipInput::FocusLoss);
             dismiss_rename(true);
             LRESULT(0)
         }
         _ => DefSubclassProc(hwnd, msg, wp, lp),
+    }
+}
+
+fn paste_chord(vk: u16) -> bool {
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    (ctrl && vk == u16::from(b'V')) || (shift && vk == VK_INSERT.0)
+}
+
+fn key_tip(vk: u16) -> Option<super::rename_chars::TipInput> {
+    if vk == VK_BACK.0 {
+        Some(super::rename_chars::TipInput::Backspace)
+    } else if vk == VK_DELETE.0 {
+        Some(super::rename_chars::TipInput::Delete)
+    } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 || vk == VK_UP.0 || vk == VK_DOWN.0 {
+        Some(super::rename_chars::TipInput::Arrow)
+    } else {
+        None
+    }
+}
+
+fn hide_for(edit: HWND, input: super::rename_chars::TipInput) {
+    if !super::rename_chars::tip_after(true, input).show {
+        hide_rename_tip(edit);
+    }
+}
+
+fn reject_and_tip(edit: HWND) {
+    let decision = super::rename_chars::tip_after(true, super::rename_chars::TipInput::Invalid);
+    if decision.restart {
+        unsafe { let _ = MessageBeep(MB_OK); }
+    }
+    if decision.show {
+        show_rename_tip(edit);
+    }
+}
+
+fn show_rename_tip(edit: HWND) {
+    hide_manual_tip();
+    let text = wide_z(crate::tr(crate::Key::RenameInvalidChars));
+    let tip = EDITBALLOONTIP {
+        cbStruct: std::mem::size_of::<EDITBALLOONTIP>() as u32,
+        pszTitle: PCWSTR(std::ptr::null()),
+        pszText: PCWSTR(text.as_ptr()),
+        ttiIcon: TTI_ERROR,
+    };
+    TIP_GUARD.with(|cell| cell.set(true));
+    let code = unsafe { SendMessageW(edit, EM_SHOWBALLOONTIP, Some(WPARAM(0)), Some(LPARAM(&tip as *const EDITBALLOONTIP as isize))).0 };
+    TIP_SHOW.with(|cell| cell.set(code));
+    unsafe { let _ = SetTimer(Some(edit), TIP_TIMER, super::rename_chars::TIP_HIDE_AFTER_MS, None); }
+    TIP_GUARD.with(|cell| cell.set(false));
+    let system = find_owned_tip(edit).is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() });
+    if !system {
+        unsafe { let _ = SendMessageW(edit, EM_HIDEBALLOONTIP, Some(WPARAM(0)), Some(LPARAM(0))); }
+        show_manual_tip(edit, text);
+    }
+}
+
+/// `EM_SHOWBALLOONTIP` did not leave a visible tip. A balloon tooltip owned by the edit sits under it.
+const TTM_SETMAXTIPWIDTH: u32 = 1048;
+const TTM_SETTITLEW: u32 = 1057;
+const TTM_UPDATE: u32 = 1053;
+
+fn show_manual_tip(edit: HWND, text: Vec<u16>) {
+    TIP_TEXT.with(|slot| *slot.borrow_mut() = text);
+    let created = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0x0800_0088),
+            TOOLTIPS_CLASSW,
+            w!(""),
+            WINDOW_STYLE(0x8000_0000 | TTS_ALWAYSTIP | TTS_NOPREFIX | TTS_BALLOON),
+            0,
+            0,
+            0,
+            0,
+            Some(edit),
+            None,
+            None,
+            None,
+        )
+    };
+    let Ok(hwnd) = created else { return };
+    TIP_TEXT.with(|slot| {
+        let mut info = TTTOOLINFOW::default();
+        info.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+        info.uFlags = TTF_TRACK | TTF_ABSOLUTE | TTF_TRANSPARENT;
+        info.hwnd = edit;
+        info.uId = 1;
+        info.lpszText = PWSTR(slot.borrow_mut().as_mut_ptr());
+        unsafe {
+            // A positive max width is what makes the tooltip honour the newline.
+            let _ = SendMessageW(hwnd, TTM_SETMAXTIPWIDTH, Some(WPARAM(0)), Some(LPARAM(480)));
+            let title = wide_z(" ");
+            let _ = SendMessageW(hwnd, TTM_SETTITLEW, Some(WPARAM(TTI_ERROR.0 as usize)), Some(LPARAM(title.as_ptr() as isize)));
+            let _ = SendMessageW(hwnd, TTM_ADDTOOLW, Some(WPARAM(0)), Some(LPARAM(&info as *const TTTOOLINFOW as isize)));
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(edit, &mut rc);
+            let x = rc.left.saturating_add(8);
+            let y = rc.bottom.saturating_sub(2);
+            let packed = ((y as u16 as u32) << 16) | (x as u16 as u32);
+            let _ = SendMessageW(hwnd, TTM_TRACKPOSITION, Some(WPARAM(0)), Some(LPARAM(packed as isize)));
+            let _ = SendMessageW(hwnd, TTM_TRACKACTIVATE, Some(WPARAM(1)), Some(LPARAM(&info as *const TTTOOLINFOW as isize)));
+            let _ = SendMessageW(hwnd, TTM_UPDATE, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+    });
+    TIP_HWND.with(|cell| cell.set(hwnd.0 as isize));
+}
+
+fn hide_manual_tip() {
+    let bits = TIP_HWND.with(|cell| cell.replace(0));
+    if bits != 0 {
+        unsafe { let _ = DestroyWindow(HWND(bits as *mut _)); }
+    }
+}
+
+fn hide_rename_tip(edit: HWND) {
+    // Hiding must not be treated as the edit losing focus, or the rename would commit itself.
+    TIP_GUARD.with(|cell| cell.set(true));
+    unsafe {
+        let _ = KillTimer(Some(edit), TIP_TIMER);
+        let _ = SendMessageW(edit, EM_HIDEBALLOONTIP, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+    hide_manual_tip();
+    TIP_GUARD.with(|cell| cell.set(false));
+}
+
+fn paste_into_rename(edit: HWND) {
+    let Some(raw) = clipboard_text(edit) else { return };
+    let (clean, stripped) = super::rename_chars::strip_invalid(&raw);
+    if stripped {
+        reject_and_tip(edit);
+    } else {
+        hide_for(edit, super::rename_chars::TipInput::ValidChar);
+    }
+    let wide = wide_z(&clean);
+    PASTE_INSERT.with(|cell| cell.set(true));
+    unsafe {
+        let _ = SendMessageW(edit, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(wide.as_ptr() as isize)));
+    }
+    PASTE_INSERT.with(|cell| cell.set(false));
+}
+
+fn replace_filtered(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if PASTE_INSERT.with(|cell| cell.get()) {
+        return unsafe { DefSubclassProc(hwnd, EM_REPLACESEL, wp, lp) };
+    }
+    let raw = lpwstr(lp);
+    let (clean, stripped) = super::rename_chars::strip_invalid(&raw);
+    if !stripped {
+        return unsafe { DefSubclassProc(hwnd, EM_REPLACESEL, wp, lp) };
+    }
+    reject_and_tip(hwnd);
+    let wide = wide_z(&clean);
+    unsafe { DefSubclassProc(hwnd, EM_REPLACESEL, wp, LPARAM(wide.as_ptr() as isize)) }
+}
+
+fn wide_z(text: &str) -> Vec<u16> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    wide
+}
+
+fn lpwstr(lp: LPARAM) -> String {
+    let p = lp.0 as *const u16;
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut n = 0usize;
+        while n < 32_768 && *p.add(n) != 0 {
+            n += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
+    }
+}
+
+fn clipboard_text(owner: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return None;
+        }
+        let text = read_unicode_clip();
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+fn read_unicode_clip() -> Option<String> {
+    unsafe {
+        let Ok(handle) = GetClipboardData(CF_UNICODETEXT.0 as u32) else { return None };
+        let p = GlobalLock(HGLOBAL(handle.0)) as *const u16;
+        if p.is_null() {
+            return None;
+        }
+        let mut n = 0usize;
+        while n < 32_768 && *p.add(n) != 0 {
+            n += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+        let _ = GlobalUnlock(HGLOBAL(handle.0));
+        Some(text)
+    }
+}
+
+fn focus_is_balloon(next: HWND) -> bool {
+    let mut hwnd = next;
+    for _ in 0..4 {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        if window_class(hwnd).eq_ignore_ascii_case("tooltips_class32") {
+            return true;
+        }
+        hwnd = unsafe { GetParent(hwnd).unwrap_or_default() };
+    }
+    false
+}
+
+fn rename_tip_report(edit: HWND) -> serde_json::Value {
+    let Some(tip) = find_owned_tip(edit) else {
+        return serde_json::json!({"visible": false, "text": "", "hwnd": 0, "under": false});
+    };
+    let visible = unsafe { IsWindowVisible(tip).as_bool() };
+    let text = tip_text(tip);
+    let mut edit_rc = RECT::default();
+    let mut tip_rc = RECT::default();
+    let rects = unsafe { GetWindowRect(edit, &mut edit_rc).is_ok() && GetWindowRect(tip, &mut tip_rc).is_ok() };
+    let under = rects
+        && visible
+        && tip_rc.bottom > edit_rc.bottom
+        && tip_rc.top + 32 >= edit_rc.bottom
+        && tip_rc.left < edit_rc.right
+        && tip_rc.right > edit_rc.left;
+    serde_json::json!({
+        "visible": visible,
+        "text": text,
+        "hwnd": tip.0 as isize,
+        "under": under,
+        "show": TIP_SHOW.with(|cell| cell.get()),
+        "manual": TIP_HWND.with(|cell| cell.get()),
+        "edit": {"l": edit_rc.left, "t": edit_rc.top, "r": edit_rc.right, "b": edit_rc.bottom},
+        "tip": {"l": tip_rc.left, "t": tip_rc.top, "r": tip_rc.right, "b": tip_rc.bottom},
+    })
+}
+
+fn find_owned_tip(edit: HWND) -> Option<HWND> {
+    let manual = TIP_HWND.with(|cell| cell.get());
+    if manual != 0 {
+        let hwnd = HWND(manual as *mut _);
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return Some(hwnd);
+        }
+    }
+    unsafe {
+        let mut window = GetTopWindow(None).unwrap_or_default();
+        let mut hidden = None;
+        let mut guard = 0i32;
+        while !window.0.is_null() && guard < 4096 {
+            let owner = GetWindow(window, GW_OWNER).unwrap_or_default();
+            if owner == edit && window_class(window).eq_ignore_ascii_case("tooltips_class32") {
+                if IsWindowVisible(window).as_bool() {
+                    return Some(window);
+                }
+                hidden = Some(window);
+            }
+            window = GetWindow(window, GW_HWNDNEXT).unwrap_or_default();
+            guard += 1;
+        }
+        hidden
+    }
+}
+
+fn tip_text(tip: HWND) -> String {
+    unsafe {
+        let mut buf = [0u16; 512];
+        let mut info = TTTOOLINFOW::default();
+        info.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+        info.lpszText = PWSTR(buf.as_mut_ptr());
+        let found = SendMessageW(tip, TTM_ENUMTOOLSW, Some(WPARAM(0)), Some(LPARAM(&mut info as *mut TTTOOLINFOW as isize)));
+        if found.0 != 0 {
+            buf.fill(0);
+            info.lpszText = PWSTR(buf.as_mut_ptr());
+            let _ = SendMessageW(tip, TTM_GETTEXTW, Some(WPARAM(buf.len())), Some(LPARAM(&mut info as *mut TTTOOLINFOW as isize)));
+            let n = buf.iter().position(|unit| *unit == 0).unwrap_or(buf.len());
+            if n > 0 {
+                return String::from_utf16_lossy(&buf[..n]);
+            }
+        }
+        let n = GetWindowTextW(tip, &mut buf) as usize;
+        String::from_utf16_lossy(&buf[..n.min(buf.len())])
     }
 }
 
