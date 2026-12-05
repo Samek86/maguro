@@ -1274,6 +1274,11 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
         return true;
     }
     if !super::keys::eat_keydown(vk, ctrl, alt, shift, icon, banding) {
+        // Banding still owns Esc above. A live rename, drag, type-to-find prefix,
+        // or filter edit does too. Otherwise Esc drops a cut that is still ours.
+        if !ctrl && !alt && !shift && !repeat && vk == VK_ESCAPE.0 && release_cut_on_esc(hwnd) {
+            return true;
+        }
         if let Some(gesture) = app_gesture(vk, ctrl, alt, shift) {
             if gesture == Gesture::Rename && route::route(gesture) == Route::Handle {
                 return start_rename(hwnd, repeat);
@@ -1452,9 +1457,34 @@ fn selected_paths_of(st: &State, limit: usize) -> Vec<(String, bool)> {
     out
 }
 
-/// The clipboard changed. Grey only the rows that joined or left the cut set.
+/// The clipboard changed. Repaint only the rows that joined or left the cut set.
 pub(crate) fn on_clipboard() {
     apply_cut_diff();
+}
+
+fn esc_gate(hwnd: HWND) -> super::clip::EscGate {
+    let now = super::keys::monotonic_ms();
+    let (drag, find, band) = with_state(hwnd, |st| (st.pointer.dragging(), st.finder.pending(now), st.pointer.banding())).unwrap_or((false, false, false));
+    super::clip::EscGate {
+        rename: rename_owns(hwnd),
+        drag: drag || super::drag::busy(),
+        type_to_find: find,
+        // The filter edit eats Esc in the app key table, and only while it is focused.
+        // This list never sees that key, so the gate stays open on this path.
+        filter: false,
+        band,
+    }
+}
+
+fn release_cut_on_esc(hwnd: HWND) -> bool {
+    if !super::clip::esc_clears_cut(esc_gate(hwnd)) {
+        return false;
+    }
+    if !unsafe { super::clip::release_same_cut() } {
+        return false;
+    }
+    apply_cut_diff();
+    true
 }
 
 fn apply_cut_diff() {
@@ -6924,7 +6954,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
             let selected = st.rows.get(list_index).is_some_and(|id| st.sel.contains(*id));
             let is_focus = st.focus == list_index && !st.rows.is_empty();
             let look = row_look(selected, focused, st.hover == Some(list_index) || st.drop_hot == Some(list_index));
-            let cut = cuts.contains(&name_text.to_ascii_lowercase());
+            let cut = super::clip::row_is_cut(&cuts, &name_text);
             // The paint brushes use this same look. The call keeps the colour table live.
             let _ = row_style(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed), look);
             // Icon cells draw the name only. The date and size strings ask the locale per row.

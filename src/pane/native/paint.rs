@@ -48,7 +48,7 @@ pub(crate) struct RowPaint {
     pub thumb_w: u32,
     pub thumb_h: u32,
     pub look: RowLook,
-    /// Clipboard cut. The icon and the name are drawn at half strength.
+    /// Clipboard cut. The icon is drawn at half strength. The name stays the ordinary colour.
     pub cut: bool,
     /// Keyboard focus. A 1px outline, including when the row is not selected.
     pub focused: bool,
@@ -111,6 +111,15 @@ pub(crate) struct Frame {
     /// Shell view mode and logical icon size. The star box uses the same pair as the overlay.
     pub shell_mode: i32,
     pub shell_icon: i32,
+}
+
+/// `true` when the name uses the grey secondary brush.
+/// Explorer ghosts a cut icon and leaves the name on the ordinary text colour,
+/// including a selected or focused row. Hidden files keep that same name colour.
+/// Selection and focus change the row fill, not this choice.
+pub(crate) fn name_uses_sub(cut: bool, hidden: bool) -> bool {
+    let _ = (cut, hidden);
+    false
 }
 
 pub(crate) struct Renderer {
@@ -723,6 +732,10 @@ impl Renderer {
         self.paint_bar(look, rect.left, rect.top, rect.right, rect.bottom, frame.dpi);
     }
 
+    fn name_brush(&self, row: &RowPaint) -> ID2D1SolidColorBrush {
+        if name_uses_sub(row.cut, row.hidden) { self.sub.clone() } else { self.text.clone() }
+    }
+
     fn look_brush(&self, look: RowLook) -> Option<&ID2D1SolidColorBrush> {
         match look {
             RowLook::Normal => None,
@@ -850,7 +863,7 @@ impl Renderer {
             let icon_y = top as f32 + (frame.row_h - frame.icon) as f32 / 2.0;
             if let Some(bitmap) = icon {
                 let dest = d2rect(text_left as f32, icon_y, (text_left + frame.icon) as f32, icon_y + frame.icon as f32);
-                let opacity = if row.hidden || row.cut { super::icons::GHOST_OPACITY } else { 1.0 };
+                let opacity = super::icons::icon_opacity(row.hidden, row.cut);
                 unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
             }
             if row.marked {
@@ -860,7 +873,7 @@ impl Renderer {
         }
         let right = left + frame.widths[i] - frame.pad_x;
         let rect = d2rect(text_left as f32, top as f32, right as f32, (top + frame.row_h) as f32);
-        let brush = if row.cut { self.sub.clone() } else { self.text.clone() };
+        let brush = self.name_brush(row);
         let text = String::from_utf16_lossy(&row.name);
         self.draw_cached(&text, role_for(column, false), rect, &brush);
     }
@@ -1036,7 +1049,7 @@ impl Renderer {
         let text_left = left + icon + frame.icon_gap;
         let text_right = x + frame.cell_w - frame.pad_x;
         let rect = d2rect(text_left as f32, y as f32, text_right as f32, (y + frame.row_h) as f32);
-        let brush = if row.cut { self.sub.clone() } else { self.text.clone() };
+        let brush = self.name_brush(row);
         let text = String::from_utf16_lossy(&row.name);
         self.draw_cached(&text, TextRole::Tile, rect, &brush);
     }
@@ -1050,7 +1063,7 @@ impl Renderer {
         let text_top = super::grid::label_top(y, pad, icon, gap) as f32;
         let text_bottom = (y + frame.row_h - pad) as f32;
         let rect = d2rect((x + pad) as f32, text_top, (x + frame.cell_w - pad) as f32, text_bottom);
-        let brush = if row.cut { self.sub.clone() } else { self.text.clone() };
+        let brush = self.name_brush(row);
         let text = String::from_utf16_lossy(&row.name);
         if self.draw_ascii_label(&text, rect, &brush) {
             return;
@@ -1117,7 +1130,7 @@ impl Renderer {
                 let left = x + place.x as f32;
                 let top = y + place.y as f32;
                 let dest = d2rect(left, top, left + place.w as f32, top + place.h as f32);
-                let opacity = if row.hidden || row.cut { super::icons::GHOST_OPACITY } else { 1.0 };
+                let opacity = super::icons::icon_opacity(row.hidden, row.cut);
                 unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
                 hairline(&self.target, dest, &self.line);
                 drew = true;
@@ -1128,7 +1141,7 @@ impl Renderer {
             let bitmap = shell.or_else(|| self.placeholder(row.dir, px));
             if let Some(bitmap) = bitmap {
                 let dest = d2rect(x, y, x + icon as f32, y + icon as f32);
-                let opacity = if row.hidden || row.cut { super::icons::GHOST_OPACITY } else { 1.0 };
+                let opacity = super::icons::icon_opacity(row.hidden, row.cut);
                 unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
             }
         }
@@ -1423,5 +1436,18 @@ fn premultiply(pixels: *mut u32, n: usize) {
         }
         let scale = |ch: u32| (ch * a / 255) & 0xff;
         *pixel = (a << 24) | (scale((c >> 16) & 0xff) << 16) | (scale((c >> 8) & 0xff) << 8) | scale(c & 0xff);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::name_uses_sub;
+
+    #[test]
+    fn cut_and_hidden_names_stay_on_the_text_brush() {
+        assert!(!name_uses_sub(false, false));
+        assert!(!name_uses_sub(true, false), "a cut name is not grey");
+        assert!(!name_uses_sub(false, true), "a hidden name stays ordinary");
+        assert!(!name_uses_sub(true, true), "hidden and cut do not grey the name");
     }
 }
