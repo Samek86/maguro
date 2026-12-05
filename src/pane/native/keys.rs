@@ -8,9 +8,13 @@
 //! of that page. The window applies one selection change and one scroll for a
 //! whole burst of repeats, then paints once.
 //!
-//! Type-to-find matches the start of a name. The prefix lasts about a second.
-//! The same single character, typed again inside that window, moves to the next
-//! name that starts with it.
+//! Type-to-find matches the start of a name. The prefix lasts one second, the
+//! list-view window: a 1046 ms gap already reset comctl32 while
+//! `GetDoubleClickTime` was 690, so this is not twice the double-click time.
+//! The same letter typed again inside that window stays in the prefix and moves
+//! to the next name that starts with that letter. A different letter searches
+//! for the whole prefix, repeats included. Esc clears a pending prefix. No match
+//! keeps the prefix and leaves the focus where it was.
 
 use super::group::{Flow, Place};
 use super::select::Selection;
@@ -501,46 +505,98 @@ pub(crate) struct Finder {
 
 impl Finder {
     /// True while a typed prefix is still inside the one-second window.
-    /// Esc leaves the prefix alone. The list uses this so that key does not also clear a cut.
+    /// Esc clears that prefix, so the same key does not also clear a cut.
     pub(crate) fn pending(&self, now_ms: u64) -> bool {
         !self.prefix.is_empty() && now_ms.saturating_sub(self.last_ms) <= RESET_MS
     }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Drop the prefix. The next character starts a new search.
+    pub(crate) fn clear(&mut self) {
+        self.prefix.clear();
+        self.last_ms = 0;
+    }
 }
 
+/// List-view incremental search resets one second after the last character.
+/// Not `GetDoubleClickTime() * 2`: with a 690 ms double-click time, a gap of
+/// 1046 ms already started a new search.
 pub(crate) const RESET_MS: u64 = 1000;
 
-pub(crate) fn seek<'a>(finder: &mut Finder, count: usize, focus: usize, typed: &str, now_ms: u64, mut name_at: impl FnMut(usize) -> Option<&'a [u16]>) -> Option<usize> {
+/// What one typed string did. `Skip` did not touch the prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Seek {
+    Skip,
+    Miss,
+    Hit(usize),
+}
+
+pub(crate) fn seek<'a>(finder: &mut Finder, count: usize, focus: usize, typed: &str, now_ms: u64, mut name_at: impl FnMut(usize) -> Option<&'a [u16]>) -> Seek {
     if typed.is_empty() || count == 0 || typed.chars().all(|ch| ch.is_control()) {
-        return None;
+        return Seek::Skip;
     }
     if finder.last_ms != 0 && now_ms.saturating_sub(finder.last_ms) > RESET_MS {
         finder.prefix.clear();
     }
     finder.last_ms = now_ms;
-    let cycle = one_char_eq(&finder.prefix, typed);
-    if !cycle {
-        finder.prefix.push_str(typed);
-    }
+    finder.prefix.push_str(typed);
     let units: Vec<u16> = finder.prefix.encode_utf16().collect();
     if units.is_empty() {
-        return None;
+        return Seek::Skip;
     }
-    let inclusive = !cycle && finder.prefix.chars().count() != typed.chars().count();
     let focus = focus.min(count - 1);
-    find_prefix(count, focus, &units, inclusive, &mut name_at)
-}
-
-fn one_char_eq(prefix: &str, typed: &str) -> bool {
-    let mut prefix = prefix.chars();
-    let mut typed = typed.chars();
-    match (prefix.next(), typed.next()) {
-        (Some(a), Some(b)) if prefix.next().is_none() && typed.next().is_none() => fold_char(a) == fold_char(b),
-        _ => false,
+    // "aa" still cycles on "a" when nothing is asked to prefer an "aa…" name.
+    // The repeats stay in the prefix, so the next different letter searches "aap".
+    let repeated = repeated_letter(&finder.prefix);
+    let needle = if repeated { first_char_units(&finder.prefix) } else { units };
+    let inclusive = !repeated && finder.prefix.chars().count() != typed.chars().count();
+    match find_prefix(count, focus, &needle, inclusive, &mut name_at) {
+        Some(index) => Seek::Hit(index),
+        None => Seek::Miss,
     }
 }
 
-fn fold_char(ch: char) -> char {
-    if ch.is_ascii_uppercase() { (ch as u8 + 0x20) as char } else { ch }
+/// Plain Esc clears a live prefix. Rename, drag, the filter edit, and a rubber
+/// band already own that key.
+pub(crate) fn esc_owns_prefix(pending: bool, rename: bool, drag: bool, filter: bool, band: bool) -> bool {
+    pending && !(rename || drag || filter || band)
+}
+
+/// Ctrl and Alt are shortcuts. Shift is not: it only chooses the character.
+/// Rename, the filter edit, a drag, and a rubber band also own the keys.
+pub(crate) fn typeahead_blocked(ctrl: bool, alt: bool, rename: bool, filter: bool, drag: bool, band: bool) -> bool {
+    ctrl || alt || rename || filter || drag || band
+}
+
+fn repeated_letter(prefix: &str) -> bool {
+    let mut chars = prefix.chars();
+    let Some(first) = chars.next() else { return false };
+    let mut more = false;
+    for ch in chars {
+        more = true;
+        if !chars_eq_ci(first, ch) {
+            return false;
+        }
+    }
+    more
+}
+
+fn first_char_units(prefix: &str) -> Vec<u16> {
+    let Some(ch) = prefix.chars().next() else { return Vec::new() };
+    let mut buf = [0u16; 2];
+    let n = ch.encode_utf16(&mut buf).len();
+    buf[..n].to_vec()
+}
+
+fn chars_eq_ci(a: char, b: char) -> bool {
+    let mut left = [0u16; 2];
+    let mut right = [0u16; 2];
+    let ln = a.encode_utf16(&mut left).len();
+    let rn = b.encode_utf16(&mut right).len();
+    units_eq_ci(&left[..ln], &right[..rn])
 }
 
 fn find_prefix<'a>(count: usize, focus: usize, prefix: &[u16], inclusive: bool, name_at: &mut impl FnMut(usize) -> Option<&'a [u16]>) -> Option<usize> {
@@ -558,18 +614,20 @@ fn find_prefix<'a>(count: usize, focus: usize, prefix: &[u16], inclusive: bool, 
 }
 
 fn starts_with_ci(name: &[u16], prefix: &[u16]) -> bool {
-    if name.len() < prefix.len() {
+    if prefix.is_empty() || name.len() < prefix.len() {
         return false;
     }
-    name.iter().zip(prefix.iter()).all(|(name, prefix)| fold_unit(*name) == fold_unit(*prefix))
+    units_eq_ci(&name[..prefix.len()], prefix)
 }
 
-fn fold_unit(unit: u16) -> u16 {
-    match unit {
-        0x41..=0x5A => unit + 0x20,
-        0xC0..=0xD6 | 0xD8..=0xDE => unit + 0x20,
-        _ => unit,
+/// `CompareStringOrdinal` ignore-case. List-view folds ASCII, Latin-1, Cyrillic,
+/// and full-width letters. It does not fold hiragana into katakana, and it does
+/// not treat full-width and half-width as the same letter.
+fn units_eq_ci(left: &[u16], right: &[u16]) -> bool {
+    if left.is_empty() || right.is_empty() || left.len() != right.len() {
+        return false;
     }
+    unsafe { windows::Win32::Globalization::CompareStringOrdinal(left, right, true) == windows::Win32::Globalization::CSTR_EQUAL }
 }
 
 /// Milliseconds since the first call in this process. Tests do not use this;
@@ -737,44 +795,129 @@ mod tests {
         assert!(!sel.contains(3));
     }
 
+    fn hit<'a>(finder: &mut Finder, names: &'a [Vec<u16>], focus: usize, typed: &str, now: u64) -> Seek {
+        seek(finder, names.len(), focus, typed, now, |index| Some(names[index].as_slice()))
+    }
+
     #[test]
     fn type_to_find_pending_is_the_open_prefix_window() {
         let names = names_of(&["apple.txt"]);
         let mut finder = Finder::default();
         assert!(!finder.pending(0));
-        let hit = seek(&mut finder, names.len(), 0, "a", 100, |index| Some(names[index].as_slice()));
-        assert_eq!(hit, Some(0));
+        assert_eq!(hit(&mut finder, &names, 0, "a", 100), Seek::Hit(0));
         assert!(finder.pending(100));
         assert!(finder.pending(100 + RESET_MS));
         assert!(!finder.pending(100 + RESET_MS + 1));
-    }
-
-    fn type_to_find_prefix_cycles_and_resets() {
-        let names = names_of(&["apple.txt", "apricot.txt", "banana.txt"]);
-        let mut finder = Finder::default();
-        let hit = |finder: &mut Finder, focus, typed, now| seek(finder, names.len(), focus, typed, now, |index| Some(names[index].as_slice()));
-        assert_eq!(hit(&mut finder, 2, "a", 0), Some(0));
-        assert_eq!(hit(&mut finder, 0, "p", 200), Some(0), "apple still matches ap");
-        assert_eq!(hit(&mut finder, 0, "a", 2_000), Some(1), "the prefix reset, so a cycles forward");
-        assert_eq!(hit(&mut finder, 1, "a", 2_100), Some(0));
-        assert_eq!(hit(&mut finder, 0, "b", 4_000), Some(2));
+        assert_eq!(hit(&mut finder, &names, 0, "\u{8}", 150), Seek::Skip);
+        assert_eq!(finder.text(), "a");
     }
 
     #[test]
-    fn type_to_find_reads_korean_and_japanese_names() {
+    fn type_to_find_prefix_cycles_and_resets() {
+        let names = names_of(&["apple.txt", "apricot.txt", "banana.txt"]);
+        let mut finder = Finder::default();
+        assert_eq!(hit(&mut finder, &names, 2, "a", 0), Seek::Hit(0));
+        assert_eq!(hit(&mut finder, &names, 0, "p", 200), Seek::Hit(0), "apple still matches ap");
+        assert_eq!(finder.text(), "ap");
+        assert_eq!(hit(&mut finder, &names, 0, "a", 2_000), Seek::Hit(1), "the prefix reset, so a cycles forward");
+        assert_eq!(finder.text(), "a");
+        assert_eq!(hit(&mut finder, &names, 1, "a", 2_100), Seek::Hit(0));
+        assert_eq!(finder.text(), "aa");
+        assert_eq!(hit(&mut finder, &names, 0, "b", 4_000), Seek::Hit(2));
+    }
+
+    #[test]
+    fn type_to_find_keeps_repeated_letters_and_then_searches_the_whole_prefix() {
+        let animals = names_of(&["Leopard", "Lemur", "Lion", "Llama", "Tiger"]);
+        let mut finder = Finder::default();
+        assert_eq!(hit(&mut finder, &animals, 0, "L", 0), Seek::Hit(1));
+        assert_eq!(hit(&mut finder, &animals, 1, "L", 40), Seek::Hit(2));
+        assert_eq!(finder.text(), "LL");
+        assert_eq!(hit(&mut finder, &animals, 2, "A", 80), Seek::Hit(3), "LLA matches Llama");
+        assert_eq!(finder.text(), "LLA");
+
+        let files = names_of(&["zoo", "apple", "apricot", "aa-one"]);
+        let mut finder = Finder::default();
+        assert_eq!(hit(&mut finder, &files, 0, "a", 0), Seek::Hit(1));
+        assert_eq!(hit(&mut finder, &files, 1, "a", 30), Seek::Hit(2), "aa cycles even though aa-one exists");
+        assert_eq!(finder.text(), "aa");
+
+        let extra = names_of(&["zoo", "apple", "apricot", "aap-extra"]);
+        let mut finder = Finder::default();
+        assert_eq!(hit(&mut finder, &extra, 0, "a", 0), Seek::Hit(1));
+        assert_eq!(hit(&mut finder, &extra, 1, "A", 20), Seek::Hit(2));
+        assert_eq!(finder.text(), "aA");
+        assert_eq!(hit(&mut finder, &extra, 2, "p", 40), Seek::Hit(3));
+        assert_eq!(finder.text(), "aAp");
+    }
+
+    #[test]
+    fn type_to_find_miss_keeps_the_prefix_and_esc_clears_it() {
+        let names = names_of(&["apple.txt", "plum.txt"]);
+        let mut finder = Finder::default();
+        assert_eq!(hit(&mut finder, &names, 0, "z", 0), Seek::Miss);
+        assert_eq!(finder.text(), "z");
+        assert!(finder.pending(0));
+        assert_eq!(hit(&mut finder, &names, 0, "z", 50), Seek::Miss);
+        assert_eq!(finder.text(), "zz");
+        finder.clear();
+        assert!(!finder.pending(50));
+        assert_eq!(finder.text(), "");
+        assert_eq!(hit(&mut finder, &names, 0, "p", 60), Seek::Hit(1), "a cleared prefix does not extend");
+        assert_eq!(finder.text(), "p");
+    }
+
+    #[test]
+    fn esc_owns_a_pending_prefix_only_when_nothing_else_does() {
+        assert!(esc_owns_prefix(true, false, false, false, false));
+        assert!(!esc_owns_prefix(false, false, false, false, false));
+        assert!(!esc_owns_prefix(true, true, false, false, false));
+        assert!(!esc_owns_prefix(true, false, true, false, false));
+        assert!(!esc_owns_prefix(true, false, false, true, false));
+        assert!(!esc_owns_prefix(true, false, false, false, true));
+        assert!(typeahead_blocked(true, false, false, false, false, false));
+        assert!(typeahead_blocked(false, true, false, false, false, false));
+        assert!(typeahead_blocked(false, false, true, false, false, false));
+        assert!(typeahead_blocked(false, false, false, true, false, false));
+        assert!(typeahead_blocked(false, false, false, false, true, false));
+        assert!(typeahead_blocked(false, false, false, false, false, true));
+        assert!(!typeahead_blocked(false, false, false, false, false, false));
+    }
+
+    fn only(name: &str, typed: &str) -> Seek {
+        let names = names_of(&[name]);
+        let mut finder = Finder::default();
+        hit(&mut finder, &names, 0, typed, 0)
+    }
+
+    #[test]
+    fn type_to_find_folds_like_listview_and_reads_korean_and_japanese() {
+        assert_eq!(only("Éclair.txt", "é"), Seek::Hit(0));
+        assert_eq!(only("Éclair.txt", "É"), Seek::Hit(0));
+        assert_eq!(only("Альфа.txt", "а"), Seek::Hit(0));
+        assert_eq!(only("Альфа.txt", "А"), Seek::Hit(0));
+        assert_eq!(only("Ａpple.txt", "ａ"), Seek::Hit(0));
+        assert_eq!(only("Ａpple.txt", "Ａ"), Seek::Hit(0));
+        assert_eq!(only("Apple.txt", "Ａ"), Seek::Miss, "full-width is not half-width");
+        assert_eq!(only("さくら.txt", "さ"), Seek::Hit(0));
+        assert_eq!(only("さくら.txt", "サ"), Seek::Miss, "katakana does not match hiragana");
+        assert_eq!(only("サクラ.txt", "さ"), Seek::Miss, "hiragana does not match katakana");
+        assert_eq!(only("サクラ.txt", "サ"), Seek::Hit(0));
+
         let korean = names_of(&["사과.txt", "바나나.txt", "사과주스.txt"]);
         let mut finder = Finder::default();
-        let hit = |finder: &mut Finder, names: &Vec<Vec<u16>>, focus, typed, now| {
-            seek(finder, names.len(), focus, typed, now, |index| Some(names[index].as_slice()))
-        };
-        assert_eq!(hit(&mut finder, &korean, 1, "사", 0), Some(2));
-        assert_eq!(hit(&mut finder, &korean, 2, "사", 100), Some(0));
-        assert_eq!(hit(&mut finder, &korean, 1, "과", 200), Some(2), "사과주스 matches 사과");
+        assert_eq!(hit(&mut finder, &korean, 1, "사", 0), Seek::Hit(2));
+        assert_eq!(hit(&mut finder, &korean, 2, "사", 100), Seek::Hit(0));
+        assert_eq!(finder.text(), "사사");
+        assert_eq!(hit(&mut finder, &korean, 0, "과", 200), Seek::Miss, "사사 plus 과 is not 사과");
+        let mut finder = Finder::default();
+        assert_eq!(hit(&mut finder, &korean, 1, "사", 0), Seek::Hit(2));
+        assert_eq!(hit(&mut finder, &korean, 2, "과", 100), Seek::Hit(2), "사과주스 matches 사과");
         let japanese = names_of(&["あい.txt", "かき.txt", "あお.txt"]);
         let mut finder = Finder::default();
-        assert_eq!(hit(&mut finder, &japanese, 1, "あ", 0), Some(2));
-        assert_eq!(hit(&mut finder, &japanese, 2, "あ", 50), Some(0));
-        assert_eq!(hit(&mut finder, &japanese, 1, "あい", 5_000), Some(0));
+        assert_eq!(hit(&mut finder, &japanese, 1, "あ", 0), Seek::Hit(2));
+        assert_eq!(hit(&mut finder, &japanese, 2, "あ", 50), Seek::Hit(0));
+        assert_eq!(hit(&mut finder, &japanese, 1, "あい", 5_000), Seek::Hit(0));
     }
 
     #[test]
