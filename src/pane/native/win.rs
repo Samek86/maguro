@@ -1450,25 +1450,33 @@ fn nudge(hwnd: HWND, step: super::keys::Step, mods: super::keys::Mods, times: u3
         let before = st.sel.clone();
         ensure_flow(hwnd, st);
         let page = body_page(hwnd, st.dpi);
+        let grouped = st.grouped();
         let (columns, page_rows) = if st.icon() {
             let g = icon_geom(hwnd, st);
-            (g.grid.columns.max(1), g.page_rows.max(1))
+            // Flat icons page by fully visible rows. Grouped icons keep the scrollbar page.
+            let rows = if grouped { g.page_rows.max(1) } else { grid::full_rows(g.body_h, g.grid.cell_h) };
+            (g.grid.columns.max(1), rows)
         } else {
             (1, page.max(1))
         };
-        let grouped = st.grouped();
         let geom = super::keys::Geom {
             count: st.rows.len(),
             columns,
-            page_items: page_rows.saturating_mul(columns).max(1),
             page_rows,
             icon: st.icon(),
             grouped,
+            top: st.top,
         };
         let focus = st.focus;
         let next = if grouped { super::keys::step_to(Some(&st.flow), focus, geom, step, times) } else { super::keys::step_to(None, focus, geom, step, times) };
         st.focus = next;
-        reveal_view(hwnd, st, next);
+        if matches!(step, super::keys::Step::PageUp | super::keys::Step::PageDown) && st.icon() && !grouped {
+            let g = icon_geom(hwnd, st);
+            let full = grid::full_rows(g.body_h, g.grid.cell_h);
+            st.top = grid::reveal_top(next, old.0, st.rows.len(), g.grid.columns, full);
+        } else {
+            reveal_view(hwnd, st, next);
+        }
         pin_scroll_anchor(st);
         if let Some(&id) = st.rows.get(next) {
             select_focus(st, id, mods);

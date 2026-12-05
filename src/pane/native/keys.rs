@@ -3,7 +3,9 @@
 //! A step is arithmetic on the current view: flat rows, an icon grid, or a
 //! grouped flow. Collapsed groups are not stops. A header is not a stop either;
 //! moving past the last item of a group lands on the first item of the next
-//! open group. The window applies one selection change and one scroll for a
+//! open group. Page Up and Page Down land on the fully visible edge first and
+//! scroll one page only when focus is already there. A partial row is not part
+//! of that page. The window applies one selection change and one scroll for a
 //! whole burst of repeats, then paints once.
 //!
 //! Type-to-find matches the start of a name. The prefix lasts about a second.
@@ -47,16 +49,17 @@ impl Mods {
     }
 }
 
-/// Geometry the step needs. `page_items` is a flat page (grid rows times columns).
-/// `page_rows` is a grouped page: visual rows in details, grid rows in icons.
+/// Geometry the step needs. `page_rows` is fully visible rows: visual rows in
+/// details, grid rows in icons. A partial bottom row is not included. `top` is
+/// the first visible item, or the first visible visual row when details are grouped.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Geom {
     pub count: usize,
     pub columns: usize,
-    pub page_items: usize,
     pub page_rows: usize,
     pub icon: bool,
     pub grouped: bool,
+    pub top: usize,
 }
 
 /// `true` when this keydown is list navigation. F2, copy, cut, paste, and
@@ -139,9 +142,9 @@ fn flat_step(focus: usize, count: usize, geom: Geom, step: Step, times: u32) -> 
             Step::Home => super::layout::Move::Home,
             Step::End => super::layout::Move::End,
         };
-        let mut cur = super::layout::Cursor { focus, top: 0 };
+        let mut cur = super::layout::Cursor { focus, top: geom.top };
         for _ in 0..times {
-            cur = super::layout::move_cursor(cur, count, geom.page_items.max(1), mv);
+            cur = super::layout::move_cursor(cur, count, geom.page_rows.max(1), mv);
         }
         return cur.focus;
     }
@@ -155,9 +158,16 @@ fn flat_step(focus: usize, count: usize, geom: Geom, step: Step, times: u32) -> 
         Step::Home => super::grid::Step::Home,
         Step::End => super::grid::Step::End,
     };
+    let columns = geom.columns.max(1);
+    let page = geom.page_rows.max(1);
     let mut focus = focus;
+    let mut top = geom.top;
+    let paging = matches!(gstep, super::grid::Step::PageUp | super::grid::Step::PageDown);
     for _ in 0..times {
-        focus = super::grid::move_item(focus, count, geom.columns.max(1), geom.page_rows.max(1), gstep);
+        focus = super::grid::move_item(focus, top, count, columns, page, gstep);
+        if paging {
+            top = super::grid::reveal_top(focus, top, count, columns, page);
+        }
     }
     focus
 }
@@ -198,12 +208,27 @@ fn grouped_step(flow: &Flow, focus: usize, geom: Geom, step: Step, times: u32) -
             }
         }
         Step::PageUp | Step::PageDown => {
-            let page = geom.page_rows.max(1) as i64 * i64::from(times);
             if geom.icon {
+                // Grouped icons keep a row delta. The embedded grouped-icon page was not
+                // measured as a flat visible-edge move; headers between bands break that rule.
+                let page = geom.page_rows.max(1) as i64 * i64::from(times);
                 let delta = if step == Step::PageUp { -page } else { page };
                 icon_rows(flow, focus, delta)
             } else {
-                page_visual(flow, focus, if step == Step::PageUp { -page } else { page })
+                let full = geom.page_rows.max(1);
+                let len = flow.detail_len();
+                if len == 0 {
+                    return focus;
+                }
+                let mut focus = snap_open(flow, focus);
+                let mut top = geom.top;
+                let down = step == Step::PageDown;
+                for _ in 0..times.max(1) {
+                    focus = grouped_page(flow, focus, top, full, down);
+                    let vis = flow.detail_row_of_item(focus).unwrap_or(0);
+                    top = super::layout::reveal(vis, top, full, len);
+                }
+                focus
             }
         }
     }
@@ -384,47 +409,74 @@ fn place_cell(start: usize, len: usize, cols: usize, row: usize, col: usize) -> 
     start + row_start + col.min(row_len - 1)
 }
 
-fn page_visual(flow: &Flow, focus: usize, delta: i64) -> usize {
-    let index = snap_open(flow, focus);
-    let visual = flow.detail_row_of_item(index).unwrap_or(0) as i64;
+/// Grouped details page, in visual rows. Headers are not stops. The landing item is the
+/// last fully visible item for Page Down, and the first for Page Up.
+fn grouped_page(flow: &Flow, focus: usize, top: usize, full: usize, down: bool) -> usize {
     let len = flow.detail_len();
     if len == 0 {
-        return index;
+        return focus;
     }
-    let target = (visual + delta).clamp(0, len as i64 - 1) as usize;
-    item_from_visual(flow, target, delta >= 0).unwrap_or(index)
+    let full = full.max(1);
+    let focus = snap_open(flow, focus);
+    let focus_vis = flow.detail_row_of_item(focus).unwrap_or(0).min(len - 1);
+    let max_top = len.saturating_sub(full);
+    let top = top.min(len - 1);
+    let span = full.saturating_sub(1).max(1);
+    if down {
+        let edge = top.saturating_add(full - 1).min(len - 1);
+        let Some(edge_item) = item_on_or_before(flow, edge) else { return focus };
+        let edge_vis = flow.detail_row_of_item(edge_item).unwrap_or(0);
+        if focus_vis < edge_vis {
+            return edge_item;
+        }
+        if top >= max_top {
+            return item_on_or_before(flow, len - 1).unwrap_or(focus);
+        }
+        let new_top = top.saturating_add(span).min(max_top);
+        let dest = new_top.saturating_add(full - 1).min(len - 1);
+        item_on_or_before(flow, dest).unwrap_or(focus)
+    } else {
+        let Some(first_item) = item_on_or_after(flow, top) else { return focus };
+        let first_vis = flow.detail_row_of_item(first_item).unwrap_or(0);
+        if focus_vis > first_vis {
+            return first_item;
+        }
+        if top == 0 {
+            return first_item;
+        }
+        let new_top = top.saturating_sub(span);
+        item_on_or_after(flow, new_top).unwrap_or(focus)
+    }
 }
 
-fn item_from_visual(flow: &Flow, mut visual: usize, forward: bool) -> Option<usize> {
+fn item_on_or_before(flow: &Flow, visual: usize) -> Option<usize> {
     let len = flow.detail_len();
-    if len == 0 || flow.bands.is_empty() {
+    if len == 0 {
         return None;
     }
-    visual = visual.min(len - 1);
-    for _ in 0..=flow.bands.len() {
-        match flow.place_details(visual) {
-            Place::Item(index) => return Some(index),
-            Place::Header(band) => {
-                if forward {
-                    let group = flow.bands.get(band)?;
-                    if !group.collapsed && group.item_len > 0 {
-                        return Some(group.item_start as usize);
-                    }
-                    visual = flow.detail_header(band + 1)?;
-                } else if band == 0 {
-                    return first_item(flow);
-                } else {
-                    let prev = flow.bands.get(band - 1)?;
-                    if !prev.collapsed && prev.item_len > 0 {
-                        return Some(prev.item_start as usize + prev.item_len as usize - 1);
-                    }
-                    visual = flow.detail_header(band - 1)?;
-                }
-            }
-            Place::Miss => return None,
+    let mut visual = visual.min(len - 1);
+    loop {
+        if let Place::Item(index) = flow.place_details(visual) {
+            return Some(index);
+        }
+        if visual == 0 {
+            return None;
+        }
+        visual -= 1;
+    }
+}
+
+fn item_on_or_after(flow: &Flow, visual: usize) -> Option<usize> {
+    let len = flow.detail_len();
+    if len == 0 {
+        return None;
+    }
+    for visual in visual.min(len - 1)..len {
+        if let Place::Item(index) = flow.place_details(visual) {
+            return Some(index);
         }
     }
-    None
+    item_on_or_before(flow, len - 1)
 }
 
 /// Plain replaces the set and moves the anchor. Shift extends from the anchor.
@@ -527,7 +579,11 @@ mod tests {
     use std::time::Instant;
 
     fn flat(count: usize, columns: usize, page_rows: usize) -> Geom {
-        Geom { count, columns, page_items: page_rows.max(1) * columns.max(1), page_rows, icon: columns > 1, grouped: false }
+        flat_at(count, columns, page_rows, 0)
+    }
+
+    fn flat_at(count: usize, columns: usize, page_rows: usize, top: usize) -> Geom {
+        Geom { count, columns, page_rows, icon: columns > 1, grouped: false, top }
     }
 
     fn names_of(names: &[&str]) -> Vec<Vec<u16>> {
@@ -555,8 +611,13 @@ mod tests {
         assert_eq!(step_to(None, 9, geom, Step::Down, 1), 9);
         assert_eq!(step_to(None, 3, geom, Step::Up, 1), 2);
         assert_eq!(step_to(None, 0, geom, Step::Up, 1), 0);
-        assert_eq!(step_to(None, 1, geom, Step::PageDown, 1), 5);
-        assert_eq!(step_to(None, 5, geom, Step::PageUp, 1), 1);
+        assert_eq!(step_to(None, 1, geom, Step::PageDown, 1), 3, "mid page goes to the last fully visible row");
+        assert_eq!(step_to(None, 3, flat_at(10, 1, 4, 0), Step::PageDown, 1), 6, "the edge scrolls with one row of overlap");
+        assert_eq!(step_to(None, 1, flat_at(30, 1, 4, 0), Step::PageDown, 3), 9, "a burst keeps the page top");
+        assert_eq!(step_to(None, 7, flat_at(10, 1, 4, 4), Step::PageUp, 1), 4);
+        assert_eq!(step_to(None, 4, flat_at(10, 1, 4, 4), Step::PageUp, 1), 1);
+        assert_eq!(step_to(None, 0, flat_at(0, 1, 4, 0), Step::PageDown, 1), 0);
+        assert_eq!(step_to(None, 0, flat_at(0, 1, 4, 0), Step::PageUp, 1), 0);
         assert_eq!(step_to(None, 4, geom, Step::Home, 1), 0);
         assert_eq!(step_to(None, 4, geom, Step::End, 1), 9);
         assert_eq!(step_to(None, 0, geom, Step::Down, 7), 7);
@@ -574,7 +635,8 @@ mod tests {
         assert_eq!(step_to(None, 7, geom, Step::Down, 1), 9);
         assert_eq!(step_to(None, 9, geom, Step::Up, 1), 5);
         assert_eq!(step_to(None, 8, geom, Step::Up, 1), 4);
-        assert_eq!(step_to(None, 0, geom, Step::PageDown, 1), 8);
+        assert_eq!(step_to(None, 0, geom, Step::PageDown, 1), 4, "same column on the last fully visible row");
+        assert_eq!(step_to(None, 5, flat_at(10, 4, 2, 0), Step::PageDown, 1), 9, "next page clamps the short row");
         assert_eq!(step_to(None, 8, geom, Step::Home, 3), 0);
         assert_eq!(step_to(None, 1, geom, Step::End, 3), 9);
     }
@@ -582,7 +644,7 @@ mod tests {
     #[test]
     fn groups_cross_headers_and_skip_a_collapsed_band() {
         let open = sample(false, 1);
-        let geom = Geom { count: 9, columns: 1, page_items: 4, page_rows: 4, icon: false, grouped: true };
+        let geom = Geom { count: 9, columns: 1, page_rows: 4, icon: false, grouped: true, top: 0 };
         assert_eq!(step_to(Some(&open), 2, geom, Step::Down, 1), 3, "across the next header");
         assert_eq!(step_to(Some(&open), 3, geom, Step::Up, 1), 2);
         assert_eq!(step_to(Some(&open), 4, geom, Step::Down, 1), 5);
@@ -595,9 +657,27 @@ mod tests {
     }
 
     #[test]
+    fn grouped_details_page_uses_the_visible_edge_and_skips_headers() {
+        let open = sample(false, 1);
+        assert_eq!(open.detail_len(), 12);
+        let geom = Geom { count: 9, columns: 1, page_rows: 4, icon: false, grouped: true, top: 0 };
+        // Visual rows 0..3 are fully visible. The last of them is item 2.
+        assert_eq!(step_to(Some(&open), 0, geom, Step::PageDown, 1), 2);
+        // Already there: the next page's last focusable row is item 4 (the row after is a header).
+        assert_eq!(step_to(Some(&open), 2, geom, Step::PageDown, 1), 4);
+        // A burst of three reaches item 7 and keeps each page's top.
+        assert_eq!(step_to(Some(&open), 0, geom, Step::PageDown, 3), 6);
+        let up = Geom { top: 6, ..geom };
+        assert_eq!(step_to(Some(&open), 7, up, Step::PageUp, 1), 4);
+        assert_eq!(step_to(Some(&open), 4, up, Step::PageUp, 1), 2);
+        let end = Geom { top: 8, ..geom };
+        assert_eq!(step_to(Some(&open), 8, end, Step::PageDown, 1), 8);
+    }
+
+    #[test]
     fn grouped_icons_keep_the_column_across_a_header() {
         let open = sample(false, 4);
-        let geom = Geom { count: 9, columns: 4, page_items: 8, page_rows: 2, icon: true, grouped: true };
+        let geom = Geom { count: 9, columns: 4, page_rows: 2, icon: true, grouped: true, top: 0 };
         assert_eq!(step_to(Some(&open), 2, geom, Step::Right, 1), 3);
         assert_eq!(step_to(Some(&open), 0, geom, Step::Down, 1), 3, "same column in the next group");
         assert_eq!(step_to(Some(&open), 2, geom, Step::Down, 1), 4, "partial row clamps the column");
@@ -624,6 +704,27 @@ mod tests {
         apply_selection(&mut sel, 5, &order, 4, Mods::CtrlShift);
         assert!(sel.contains(4) && sel.contains(1));
         assert_eq!(sel.anchor(), Some(1));
+    }
+
+    #[test]
+    fn shift_page_extends_from_the_anchor() {
+        let order: Vec<u32> = (0..40).map(|id| id).collect();
+        let mut sel = Selection::new();
+        apply_selection(&mut sel, 40, &order, 2, Mods::Plain);
+        let landed = step_to(None, 2, flat_at(40, 1, 10, 0), Step::PageDown, 1);
+        assert_eq!(landed, 9);
+        apply_selection(&mut sel, 40, &order, landed as u32, Mods::Shift);
+        assert_eq!(sel.anchor(), Some(2));
+        for id in 2..=9 {
+            assert!(sel.contains(id), "{id}");
+        }
+        assert!(!sel.contains(1) && !sel.contains(10));
+        let back = step_to(None, landed, flat_at(40, 1, 10, 0), Step::PageUp, 1);
+        assert_eq!(back, 0);
+        apply_selection(&mut sel, 40, &order, back as u32, Mods::Shift);
+        assert_eq!(sel.anchor(), Some(2));
+        assert!(sel.contains(0) && sel.contains(2));
+        assert!(!sel.contains(3));
     }
 
     #[test]
@@ -688,6 +789,10 @@ mod tests {
         assert!(eat_keydown(0x0D, false, false, false, false, false), "enter");
         assert!(eat_keydown(0x08, false, false, false, false, false), "backspace");
         assert!(eat_keydown(0x21, false, false, false, true, false), "page up");
+        assert!(eat_keydown(0x22, false, false, false, false, false), "page down");
+        assert!(eat_keydown(0x22, false, false, true, false, false), "shift+page down");
+        assert!(!eat_keydown(0x21, true, false, true, false, false), "ctrl+shift+page up");
+        assert!(!eat_keydown(0x22, true, false, true, false, false), "ctrl+shift+page down");
         assert!(eat_keydown(0x25, false, false, false, false, false), "left scrolls details");
         assert!(!eat_keydown(0x25, true, false, false, false, false), "ctrl+left is not a details move");
         assert!(eat_keydown(0x25, true, false, false, true, false), "ctrl+left moves an icon");

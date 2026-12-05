@@ -486,16 +486,50 @@ pub(crate) fn move_cursor(cur: Cursor, count: usize, page: usize, mv: Move) -> C
     }
     let page = page.max(1);
     let last = count - 1;
+    let focus = cur.focus.min(last);
     let focus = match mv {
-        Move::Up => cur.focus.saturating_sub(1),
-        Move::Down => (cur.focus + 1).min(last),
-        Move::PageUp => cur.focus.saturating_sub(page),
-        Move::PageDown => (cur.focus + page).min(last),
+        Move::Up => focus.saturating_sub(1),
+        Move::Down => (focus + 1).min(last),
+        Move::PageUp => page_row(focus, cur.top, count, page, false),
+        Move::PageDown => page_row(focus, cur.top, count, page, true),
         Move::Home => 0,
         Move::End => last,
     };
     let top = reveal(focus, cur.top, page, count);
     Cursor { focus, top }
+}
+
+/// Rows a page key scrolls once focus is already on the edge. One fully visible row stays,
+/// so the old edge becomes the first row of the next page. A one-row page still moves.
+fn page_span(page: usize) -> usize {
+    page.max(1).saturating_sub(1).max(1)
+}
+
+/// Explorer page move. `page` is fully visible rows; a partial bottom row is not one of them.
+/// Page Down lands on the last fully visible row and does not scroll. A second press scrolls
+/// by [`page_span`] and lands on the new last fully visible row. Page Up is the mirror.
+fn page_row(focus: usize, top: usize, count: usize, page: usize, down: bool) -> usize {
+    let page = page.max(1);
+    let last = count - 1;
+    let top = clamp_top(top, count, page).min(last);
+    let focus = focus.min(last);
+    let max_top = count.saturating_sub(page);
+    let span = page_span(page);
+    if down {
+        let edge = top.saturating_add(page - 1).min(last);
+        if focus < edge {
+            edge
+        } else if top >= max_top {
+            last
+        } else {
+            let new_top = top.saturating_add(span).min(max_top);
+            new_top.saturating_add(page - 1).min(last)
+        }
+    } else if focus > top {
+        top
+    } else {
+        top.saturating_sub(span)
+    }
 }
 
 pub(crate) fn reveal(focus: usize, top: usize, page: usize, count: usize) -> usize {
@@ -821,7 +855,10 @@ mod tests {
         let cur = Cursor { focus: 10, top: 8 };
         assert_eq!(move_cursor(cur, 100, 5, Move::Up).focus, 9);
         assert_eq!(move_cursor(cur, 100, 5, Move::Down).focus, 11);
-        assert_eq!(move_cursor(cur, 100, 5, Move::PageDown), Cursor { focus: 15, top: 11 });
+        // Page 5 from top 8: the last fully visible row is 12, so focus 10 moves there and does not scroll.
+        assert_eq!(move_cursor(cur, 100, 5, Move::PageDown), Cursor { focus: 12, top: 8 });
+        // Already on that edge: scroll by page-1, so row 12 becomes the new top and focus is the new edge.
+        assert_eq!(move_cursor(Cursor { focus: 12, top: 8 }, 100, 5, Move::PageDown), Cursor { focus: 16, top: 12 });
         assert_eq!(move_cursor(cur, 100, 5, Move::Home), Cursor { focus: 0, top: 0 });
         assert_eq!(move_cursor(cur, 100, 5, Move::End).focus, 99);
         let mut carry = 0;
@@ -833,6 +870,31 @@ mod tests {
         assert!(!shell_scroll_is_cheap(false, 10));
         assert!(shell_scroll_is_cheap(true, 10));
         assert!(!shell_scroll_is_cheap(true, 5000));
+    }
+
+    #[test]
+    fn page_down_lands_on_the_visible_edge_then_scrolls_one_page() {
+        // 10 fully visible rows. A body that also shows 10 px of the next row still counts as 10.
+        assert_eq!(page_rows(10 * 21 + 10, 21), 10);
+        let page = page_rows(10 * 21 + 10, 21);
+        assert_eq!(move_cursor(Cursor { focus: 3, top: 0 }, 80, page, Move::PageDown), Cursor { focus: 9, top: 0 });
+        assert_eq!(move_cursor(Cursor { focus: 9, top: 0 }, 80, page, Move::PageDown), Cursor { focus: 18, top: 9 });
+        // The partial row (index 10) is not the landing spot while focus is still above the edge.
+        assert_ne!(move_cursor(Cursor { focus: 3, top: 0 }, 80, page, Move::PageDown).focus, 10);
+        // Already on the last page: clamp, and do not scroll backward.
+        assert_eq!(move_cursor(Cursor { focus: 75, top: 70 }, 80, page, Move::PageDown), Cursor { focus: 79, top: 70 });
+        assert_eq!(move_cursor(Cursor { focus: 79, top: 70 }, 80, page, Move::PageDown), Cursor { focus: 79, top: 70 });
+        // One page still fits before the end.
+        assert_eq!(move_cursor(Cursor { focus: 69, top: 60 }, 80, page, Move::PageDown), Cursor { focus: 78, top: 69 });
+    }
+
+    #[test]
+    fn page_up_mirrors_the_visible_edge() {
+        assert_eq!(move_cursor(Cursor { focus: 25, top: 20 }, 80, 10, Move::PageUp), Cursor { focus: 20, top: 20 });
+        assert_eq!(move_cursor(Cursor { focus: 20, top: 20 }, 80, 10, Move::PageUp), Cursor { focus: 11, top: 11 });
+        assert_eq!(move_cursor(Cursor { focus: 5, top: 0 }, 80, 10, Move::PageUp), Cursor { focus: 0, top: 0 });
+        assert_eq!(move_cursor(Cursor { focus: 0, top: 0 }, 80, 10, Move::PageUp), Cursor { focus: 0, top: 0 });
+        assert_eq!(move_cursor(Cursor { focus: 0, top: 0 }, 0, 10, Move::PageDown), Cursor { focus: 0, top: 0 });
     }
 
     #[test]
