@@ -7,10 +7,11 @@
 //! data object for these pidls (`IShellFolder::GetUIObjectOf`), then
 //! `OleSetClipboard`. A cut is that object plus `DROPEFFECT_MOVE`.
 //!
-//! Cut rows stay grey while the clipboard still asks for a move of those
-//! paths. A later copy, a paste that empties the clipboard, or any other
-//! clipboard change clears the grey. The main window already listens for
-//! `WM_CLIPBOARDUPDATE`; this module does not add a timer.
+//! Cut icons stay ghosted while the clipboard still asks for a move of those
+//! paths. The name keeps its ordinary colour. A later copy, a paste that
+//! empties the clipboard, Esc while this cut is still the clipboard, or any
+//! other clipboard change clears the ghost. The main window already listens
+//! for `WM_CLIPBOARDUPDATE`; this module does not add a timer.
 //!
 //! Names Maguro's own copy or move creates are remembered here. The watch
 //! selects them when they show up in the destination folder.
@@ -94,12 +95,20 @@ fn split_parent(path: &str) -> Option<(String, String)> {
 
 /// Lowercase full paths currently cut, limited to `folder`.
 pub(crate) fn names_in(folder: &str) -> HashSet<String> {
-    let prefix = format!("{}\\", folder_key(folder));
     let guard = cuts().lock().unwrap_or_else(|err| err.into_inner());
-    guard
-        .iter()
-        .filter_map(|path| path.strip_prefix(&prefix).map(|name| name.to_string()))
-        .collect()
+    names_under(&guard, folder)
+}
+
+/// File names from `cuts` that sit directly in `folder`. Paths outside that
+/// folder, including the same file name elsewhere, are left out.
+pub(crate) fn names_under(cuts: &HashSet<String>, folder: &str) -> HashSet<String> {
+    let prefix = format!("{}\\", folder_key(folder));
+    cuts.iter().filter_map(|path| path.strip_prefix(&prefix).map(|name| name.to_string())).collect()
+}
+
+/// `name` is one row in the folder `names_under` was built for.
+pub(crate) fn row_is_cut(names: &HashSet<String>, name: &str) -> bool {
+    !name.is_empty() && names.contains(&name.to_ascii_lowercase())
 }
 
 /// File names, in sorted order, for the harness.
@@ -209,31 +218,41 @@ unsafe fn read_cut_paths() -> HashSet<String> {
     if OpenClipboard(None).is_err() {
         return cuts().lock().unwrap_or_else(|err| err.into_inner()).clone();
     }
-    let mut effect = None;
-    if let Ok(handle) = GetClipboardData(RegisterClipboardFormatW(w!("Preferred DropEffect"))) {
-        let locked = GlobalLock(HGLOBAL(handle.0)) as *const u32;
-        if !locked.is_null() {
-            effect = Some(*locked);
-            let _ = GlobalUnlock(HGLOBAL(handle.0));
-        }
-    }
-    let mut paths = HashSet::new();
-    if crate::clip_act(effect) == crate::ClipAct::Move {
-        if let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) {
-            let drop = HDROP(handle.0);
-            for index in 0..DragQueryFileW(drop, u32::MAX, None) {
-                let need = DragQueryFileW(drop, index, None) as usize;
-                let mut buf = vec![0u16; need + 1];
-                let got = DragQueryFileW(drop, index, Some(&mut buf)) as usize;
-                let path = String::from_utf16_lossy(buf.get(..got).unwrap_or(&[])).trim_end_matches(['\\', '/']).to_ascii_lowercase();
-                if !path.is_empty() {
-                    paths.insert(path);
-                }
-            }
-        }
-    }
+    let next = cut_paths_open();
     let _ = CloseClipboard();
+    next
+}
+
+unsafe fn effect_open() -> Option<u32> {
+    let Ok(handle) = GetClipboardData(RegisterClipboardFormatW(w!("Preferred DropEffect"))) else {
+        return None;
+    };
+    let locked = GlobalLock(HGLOBAL(handle.0)) as *const u32;
+    if locked.is_null() {
+        return None;
+    }
+    let effect = *locked;
+    let _ = GlobalUnlock(HGLOBAL(handle.0));
+    Some(effect)
+}
+
+unsafe fn hdrop_raw_open() -> Vec<String> {
+    let mut paths = Vec::new();
+    let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) else {
+        return paths;
+    };
+    let drop = HDROP(handle.0);
+    for index in 0..DragQueryFileW(drop, u32::MAX, None) {
+        let need = DragQueryFileW(drop, index, None) as usize;
+        let mut buf = vec![0u16; need + 1];
+        let got = DragQueryFileW(drop, index, Some(&mut buf)) as usize;
+        paths.push(String::from_utf16_lossy(buf.get(..got).unwrap_or(&[])));
+    }
     paths
+}
+
+unsafe fn cut_paths_open() -> HashSet<String> {
+    cut_paths_of(effect_open(), hdrop_raw_open())
 }
 
 /// `CF_HDROP` count, whether `Shell IDList Array` is present, and the drop effect.
@@ -247,16 +266,63 @@ pub(crate) unsafe fn snapshot() -> (Option<u32>, bool, Option<u32>) {
         Some(0)
     };
     let idlist = IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("Shell IDList Array"))).is_ok();
-    let mut effect = None;
-    if let Ok(handle) = GetClipboardData(RegisterClipboardFormatW(w!("Preferred DropEffect"))) {
-        let locked = GlobalLock(HGLOBAL(handle.0)) as *const u32;
-        if !locked.is_null() {
-            effect = Some(*locked);
-            let _ = GlobalUnlock(HGLOBAL(handle.0));
-        }
-    }
+    let effect = effect_open();
     let _ = CloseClipboard();
     (hdrop, idlist, effect)
+}
+
+/// Paths that count as cut. Only a move (not a copy, and not move-and-copy)
+/// ghosts. Paths are trimmed and lowercased. An empty clipboard is an empty set,
+/// so a new file that reuses a cut name is not ghosted once the move is gone.
+pub(crate) fn cut_paths_of(effect: Option<u32>, paths: impl IntoIterator<Item = impl AsRef<str>>) -> HashSet<String> {
+    if crate::clip_act(effect) != crate::ClipAct::Move {
+        return HashSet::new();
+    }
+    let mut out = HashSet::new();
+    for path in paths {
+        let path = path.as_ref().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if !path.is_empty() {
+            out.insert(path);
+        }
+    }
+    out
+}
+
+/// Why plain Esc must leave the cut alone. Each flag is something else that
+/// already owns Esc: the rename edit, an OLE or pointer drag, a live
+/// type-to-find prefix, the filter edit, or a rubber band.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EscGate {
+    pub rename: bool,
+    pub drag: bool,
+    pub type_to_find: bool,
+    pub filter: bool,
+    pub band: bool,
+}
+
+/// Plain Esc may clear a cut only when nothing else owns the key.
+pub(crate) fn esc_clears_cut(gate: EscGate) -> bool {
+    !(gate.rename || gate.drag || gate.type_to_find || gate.filter || gate.band)
+}
+
+/// The clipboard still holds this cut: a move of exactly `remembered`.
+/// A copy, plain text, a different path set, or an empty cut does not match,
+/// so Esc must not empty that clipboard.
+pub(crate) fn same_cut(effect: Option<u32>, paths: impl IntoIterator<Item = impl AsRef<str>>, remembered: &HashSet<String>) -> bool {
+    !remembered.is_empty() && cut_paths_of(effect, paths) == *remembered
+}
+
+/// Empty the clipboard when it still holds the cut this process is showing.
+/// Returns false without writing when the clipboard is anything else.
+pub(crate) unsafe fn release_same_cut() -> bool {
+    let remembered = cuts().lock().unwrap_or_else(|err| err.into_inner()).clone();
+    if remembered.is_empty() || OpenClipboard(None).is_err() {
+        return false;
+    }
+    let holds = same_cut(effect_open(), hdrop_raw_open(), &remembered);
+    let cleared = if holds { EmptyClipboard().is_ok() } else { false };
+    let _ = CloseClipboard();
+    cleared
 }
 
 /// Put `paths` on the clipboard. `cut` asks for a move. The shell data object
@@ -341,6 +407,7 @@ mod tests {
 
     #[test]
     fn shell_clipboard_matches_hdrop_idlist_and_drop_effect() {
+        let _clip = clip_test_lock();
         let dir = std::path::PathBuf::from(format!(r"C:\WORK\CARGO_TARGET\native-clip\clip-fmt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -380,5 +447,150 @@ mod tests {
             unsafe { CoUninitialize() };
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_move_ghosts_only_names_in_that_folder_and_a_copy_ghosts_nothing() {
+        let move_effect = Some(DROPEFFECT_MOVE.0);
+        let cuts = cut_paths_of(move_effect, [r"C:\Box\Keep.txt\", r"C:\Box\Cut.txt", r"D:\Elsewhere\Cut.txt", ""]);
+        assert_eq!(cuts.len(), 3);
+        let here = names_under(&cuts, r"C:\Box\");
+        assert!(row_is_cut(&here, "Cut.txt"));
+        assert!(row_is_cut(&here, "KEEP.TXT"));
+        assert!(!row_is_cut(&here, "missing.txt"));
+        let elsewhere = names_under(&cuts, r"D:\Elsewhere");
+        assert!(row_is_cut(&elsewhere, "cut.txt"));
+        assert!(!row_is_cut(&elsewhere, "Keep.txt"));
+        assert!(cut_paths_of(Some(DROPEFFECT_COPY.0), [r"C:\Box\Cut.txt"]).is_empty());
+        assert!(cut_paths_of(None, [r"C:\Box\Cut.txt"]).is_empty());
+        assert!(cut_paths_of(Some(DROPEFFECT_MOVE.0 | DROPEFFECT_COPY.0), [r"C:\Box\Cut.txt"]).is_empty());
+        let cleared = cut_paths_of(None, std::iter::empty::<String>());
+        assert!(!row_is_cut(&names_under(&cleared, r"C:\Box"), "Cut.txt"), "a reused name is not ghosted once the move is gone");
+    }
+
+    #[test]
+    fn esc_clears_a_cut_only_when_the_key_is_free_and_the_clipboard_is_that_move() {
+        assert!(esc_clears_cut(EscGate::default()));
+        for gate in [
+            EscGate { rename: true, ..EscGate::default() },
+            EscGate { drag: true, ..EscGate::default() },
+            EscGate { type_to_find: true, ..EscGate::default() },
+            EscGate { filter: true, ..EscGate::default() },
+            EscGate { band: true, ..EscGate::default() },
+        ] {
+            assert!(!esc_clears_cut(gate), "{gate:?}");
+        }
+        let remembered: HashSet<String> = ["c:\\box\\a.txt".into(), "c:\\box\\b.txt".into()].into_iter().collect();
+        assert!(same_cut(Some(DROPEFFECT_MOVE.0), [r"C:\Box\A.txt", r"C:\Box\B.txt\"], &remembered));
+        assert!(!same_cut(Some(DROPEFFECT_COPY.0), [r"C:\Box\A.txt", r"C:\Box\B.txt"], &remembered));
+        assert!(!same_cut(None, [r"C:\Box\A.txt", r"C:\Box\B.txt"], &remembered));
+        assert!(!same_cut(Some(DROPEFFECT_MOVE.0), [r"C:\Box\A.txt"], &remembered));
+        let empty = HashSet::new();
+        assert!(!same_cut(Some(DROPEFFECT_MOVE.0), std::iter::empty::<String>(), &empty));
+    }
+
+    #[test]
+    fn release_same_cut_empties_our_move_and_leaves_plain_text() {
+        let _clip = clip_test_lock();
+        let _reset = ClipReset;
+        let dir = std::path::PathBuf::from(format!(r"C:\WORK\CARGO_TARGET\native-cut-dim\clip-fmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("one.txt"), b"one").unwrap();
+        let folder = dir.to_string_lossy().to_string();
+        let paths = vec![dir.join("one.txt").to_string_lossy().to_string()];
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        let ole = unsafe { OleInitialize(None).is_ok() };
+        begin_place();
+        let ok = unsafe { place(&folder, &paths, true, HWND::default()) };
+        end_place();
+        assert!(ok, "clipboard place failed");
+        let diff = unsafe { pull() }.expect("cut set");
+        assert_eq!(diff.new.len(), 1);
+        // The cut set still remembers the move. Plain text must not be wiped.
+        put_text("maguro-cut-dim-keep");
+        assert!(!unsafe { release_same_cut() }, "plain text is not our cut");
+        assert_eq!(clipboard_text().as_deref(), Some("maguro-cut-dim-keep"));
+        let cleared = unsafe { pull() }.expect("text clears the cut");
+        assert!(cleared.new.is_empty(), "{:?}", cleared.new);
+        begin_place();
+        let again = unsafe { place(&folder, &paths, true, HWND::default()) };
+        end_place();
+        assert!(again);
+        assert!(unsafe { pull() }.is_some());
+        assert!(unsafe { release_same_cut() });
+        let emptied = unsafe { pull() }.expect("esc empties the cut");
+        assert!(emptied.new.is_empty(), "{:?}", emptied.new);
+        assert!(names_in(&folder).is_empty());
+        if ole {
+            unsafe { OleUninitialize() };
+        }
+        if com {
+            unsafe { CoUninitialize() };
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn clip_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    struct ClipReset;
+
+    impl Drop for ClipReset {
+        fn drop(&mut self) {
+            unsafe {
+                if OpenClipboard(None).is_ok() {
+                    let _ = EmptyClipboard();
+                    let _ = CloseClipboard();
+                }
+                let _ = pull();
+            }
+        }
+    }
+
+    fn put_text(text: &str) {
+        let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        unsafe {
+            let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) else { return };
+            let locked = GlobalLock(mem) as *mut u16;
+            if locked.is_null() {
+                return;
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), locked, units.len());
+            let _ = GlobalUnlock(mem);
+            if OpenClipboard(None).is_ok() {
+                let ok = EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(mem.0))).is_ok();
+                let _ = CloseClipboard();
+                if ok {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn clipboard_text() -> Option<String> {
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return None;
+            }
+            let text = (|| {
+                let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+                let locked = GlobalLock(HGLOBAL(handle.0)) as *const u16;
+                if locked.is_null() {
+                    return None;
+                }
+                let mut n = 0usize;
+                while n < 256 && *locked.add(n) != 0 {
+                    n += 1;
+                }
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(locked, n));
+                let _ = GlobalUnlock(HGLOBAL(handle.0));
+                Some(text)
+            })();
+            let _ = CloseClipboard();
+            text
+        }
     }
 }

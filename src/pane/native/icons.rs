@@ -49,6 +49,11 @@ pub(crate) const BYTE_CAP: usize = 24 * 1024 * 1024;
 /// Explorer draws hidden icons faded. Half opacity in the Direct2D draw.
 pub(crate) const GHOST_OPACITY: f32 = 0.5;
 
+/// One ghost level for a hidden row, a cut row, or both. Hidden and cut do not stack.
+pub(crate) fn icon_opacity(hidden: bool, cut: bool) -> f32 {
+    if hidden || cut { GHOST_OPACITY } else { 1.0 }
+}
+
 const CLOUD_ATTR: u32 = FILE_ATTRIBUTE_OFFLINE.0
     | FILE_ATTRIBUTE_PINNED.0
     | FILE_ATTRIBUTE_UNPINNED.0
@@ -1547,6 +1552,10 @@ mod tests {
         assert!(is_hidden(FILE_ATTRIBUTE_HIDDEN.0));
         assert!(!is_hidden(FILE));
         assert!((GHOST_OPACITY - 0.5).abs() < f32::EPSILON);
+        assert!((icon_opacity(false, false) - 1.0).abs() < f32::EPSILON);
+        assert!((icon_opacity(true, false) - 0.5).abs() < f32::EPSILON);
+        assert!((icon_opacity(false, true) - 0.5).abs() < f32::EPSILON);
+        assert!((icon_opacity(true, true) - 0.5).abs() < f32::EPSILON, "hidden and cut share one ghost");
     }
 
     #[test]

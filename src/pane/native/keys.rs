@@ -497,6 +497,14 @@ pub(crate) struct Finder {
     last_ms: u64,
 }
 
+impl Finder {
+    /// True while a typed prefix is still inside the one-second window.
+    /// Esc leaves the prefix alone. The list uses this so that key does not also clear a cut.
+    pub(crate) fn pending(&self, now_ms: u64) -> bool {
+        !self.prefix.is_empty() && now_ms.saturating_sub(self.last_ms) <= RESET_MS
+    }
+}
+
 pub(crate) const RESET_MS: u64 = 1000;
 
 pub(crate) fn seek<'a>(finder: &mut Finder, count: usize, focus: usize, typed: &str, now_ms: u64, mut name_at: impl FnMut(usize) -> Option<&'a [u16]>) -> Option<usize> {
@@ -728,6 +736,17 @@ mod tests {
     }
 
     #[test]
+    fn type_to_find_pending_is_the_open_prefix_window() {
+        let names = names_of(&["apple.txt"]);
+        let mut finder = Finder::default();
+        assert!(!finder.pending(0));
+        let hit = seek(&mut finder, names.len(), 0, "a", 100, |index| Some(names[index].as_slice()));
+        assert_eq!(hit, Some(0));
+        assert!(finder.pending(100));
+        assert!(finder.pending(100 + RESET_MS));
+        assert!(!finder.pending(100 + RESET_MS + 1));
+    }
+
     fn type_to_find_prefix_cycles_and_resets() {
         let names = names_of(&["apple.txt", "apricot.txt", "banana.txt"]);
         let mut finder = Finder::default();
