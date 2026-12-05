@@ -23,6 +23,7 @@ struct Held {
     target: IDropTarget,
     point: POINTL,
     key: MODIFIERKEYS_FLAGS,
+    allowed: u32,
     report: DropReport,
 }
 
@@ -42,6 +43,8 @@ pub(crate) struct DropReport {
 pub(crate) enum DropAim {
     Index(usize),
     Name(String),
+    /// Client coordinates. Does not scroll a row into view.
+    At { x: i32, y: i32 },
 }
 
 /// Register while the list is showing. Revoke when it is hidden or destroyed.
@@ -70,6 +73,7 @@ pub(crate) unsafe fn revoke(hwnd: HWND) {
     if hwnd.0.is_null() {
         return;
     }
+    win::end_drag_scroll(hwnd);
     win::set_drop_hot(hwnd, None);
     if !registered(hwnd) && GetPropW(hwnd, windows::core::w!("MaguroAskDrop")).0.is_null() {
         win::store_drop_target(hwnd, None);
@@ -102,7 +106,11 @@ pub(crate) fn rooted(path: &str) -> bool {
     if let Some(rest) = lower.strip_prefix(r"\\?\") {
         lower = rest.to_string();
     }
-    const ROOTS: &[&str] = &[r"c:\work\cargo_target\native-drop", r"c:\work\cargo_target\list-bench"];
+    const ROOTS: &[&str] = &[
+        r"c:\work\cargo_target\native-drop",
+        r"c:\work\cargo_target\list-bench",
+        r"c:\work\cargo_target\native-drag-autoscroll",
+    ];
     ROOTS.iter().any(|root| lower == *root || lower.starts_with(&format!(r"{root}\")))
 }
 
@@ -119,6 +127,28 @@ pub(crate) unsafe fn channel_drop_end(hwnd: HWND) {
     let Some(held) = held else { return };
     let _ = held.target.DragLeave();
     win::set_drop_hot(hwnd, None);
+}
+
+/// DragOver at a client point while a harness drag is already held.
+pub(crate) unsafe fn channel_drop_at(hwnd: HWND, x: i32, y: i32) -> DropEnd<DropReport> {
+    let held = HELD.with(|cell| cell.borrow_mut().take());
+    let Some(mut held) = held else { return Err("no drag is held".to_string()) };
+    let Some(screen) = win::client_to_screen_point(hwnd, x, y) else {
+        HELD.with(|cell| *cell.borrow_mut() = Some(held));
+        return Err("the point is not on the list".to_string());
+    };
+    let point = POINTL { x: screen.x, y: screen.y };
+    let mut effect = DROPEFFECT(held.allowed);
+    if let Err(err) = held.target.DragOver(held.key, point, &mut effect) {
+        HELD.with(|cell| *cell.borrow_mut() = Some(held));
+        return Err(err.message().to_string());
+    }
+    held.point = point;
+    let report = report_at(hwnd, screen, effect.0);
+    held.report = report.clone_bits();
+    let out = report.clone_bits();
+    HELD.with(|cell| *cell.borrow_mut() = Some(held));
+    Ok(out)
 }
 
 pub(crate) unsafe fn channel_drop_commit(hwnd: HWND, aim: DropAim, paths: &[String], copy: bool) -> DropEnd<DropReport> {
@@ -151,17 +181,20 @@ unsafe fn enter(hwnd: HWND, aim: DropAim, paths: &[String], copy: bool) -> DropE
     }
     sync_drop_target(hwnd, true);
     let Some(target) = win::clone_drop_target(hwnd) else { return Err("the list has no drop target".to_string()) };
-    let view = match &aim {
+    let screen = match &aim {
+        DropAim::At { x, y } => win::client_to_screen_point(hwnd, *x, *y).ok_or_else(|| "the point is not on the list".to_string())?,
         DropAim::Index(index) => {
             let count = win::row_count_of(hwnd).ok_or_else(|| "native list is not showing".to_string())?;
             if *index >= count {
                 return Err(format!("row {index} is outside 0..{count}"));
             }
-            *index
+            win::row_screen_point(hwnd, *index).ok_or_else(|| "the row has no cell".to_string())?
         }
-        DropAim::Name(name) => win::view_named(hwnd, name).ok_or_else(|| format!("no row named {name}"))?,
+        DropAim::Name(name) => {
+            let view = win::view_named(hwnd, name).ok_or_else(|| format!("no row named {name}"))?;
+            win::row_screen_point(hwnd, view).ok_or_else(|| "the row has no cell".to_string())?
+        }
     };
-    let Some(screen) = win::row_screen_point(hwnd, view) else { return Err("the row has no cell".to_string()) };
     let facts = win::drop_facts(hwnd, screen);
     if !rooted(&facts.current) {
         return Err("the pane folder is outside the test folders".to_string());
@@ -177,7 +210,8 @@ unsafe fn enter(hwnd: HWND, aim: DropAim, paths: &[String], copy: bool) -> DropE
         bits |= MK_CONTROL.0;
     }
     let key = MODIFIERKEYS_FLAGS(bits);
-    let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    let allowed = (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK).0;
+    let mut effect = DROPEFFECT(allowed);
     target.DragEnter(&data.data, key, point, &mut effect).map_err(|err| err.message().to_string())?;
     if let Err(err) = target.DragOver(key, point, &mut effect) {
         let _ = target.DragLeave();
@@ -203,7 +237,27 @@ unsafe fn enter(hwnd: HWND, aim: DropAim, paths: &[String], copy: bool) -> DropE
         selected,
         dropped: false,
     };
-    Ok(Held { data, target, point, key, report })
+    Ok(Held { data, target, point, key, allowed, report })
+}
+
+fn report_at(hwnd: HWND, screen: POINT, effect: u32) -> DropReport {
+    let facts = win::drop_facts(hwnd, screen);
+    let row = native_drop_row(win::list_pane(hwnd).unwrap_or(0), screen);
+    let dest = match &row {
+        DropRow::Folder(path) => path.clone(),
+        DropRow::Here | DropRow::Shell => facts.current.clone(),
+    };
+    let pane = win::list_pane(hwnd).unwrap_or(0);
+    let selected = super::selected_paths(pane, 50).unwrap_or_default().into_iter().map(|(path, _)| file_name(&path)).collect();
+    DropReport {
+        native: super::showing(pane),
+        effect,
+        dest,
+        hot: hot_name(hwnd),
+        kind: kind_name(&row),
+        selected,
+        dropped: false,
+    }
 }
 
 fn drag_data_for(folder: &str, paths: &[String], owner: HWND) -> Option<DragData> {
@@ -377,7 +431,8 @@ struct NativeInner {
 impl NativeInner {
     unsafe fn place(&self, screen: POINT) -> (DropFacts, DropRow) {
         let facts = win::drop_facts(self.hwnd, screen);
-        let key = if facts.on_list { facts.view.map(|view| view as i64).unwrap_or(-1) } else { i64::MIN };
+        let epoch = win::drop_epoch(self.hwnd);
+        let key = if facts.on_list { super::drag_scroll::cache_key(epoch, facts.view) } else { i64::MIN };
         if key != i64::MIN && self.cache_key.get() == key {
             return (facts, self.cache_row.borrow().clone());
         }
@@ -415,7 +470,9 @@ impl IDropTarget_Impl for NativeInner_Impl {
             self.forget();
             let srcs = crate::drop_fs_paths(&data);
             win::set_drop_sources(self.hwnd, srcs);
+            let allowed = if effect.is_null() { DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0 } else { (*effect).0 };
             let chosen = self.offer(key, POINT { x: pt.x, y: pt.y }, effect);
+            win::note_drag_scroll(self.hwnd, pt.x, pt.y, key.0, allowed);
             if let Some(helper) = &self.helper {
                 let _ = helper.DragEnter(self.hwnd, data.as_ref(), &POINT { x: pt.x, y: pt.y }, DROPEFFECT(chosen));
             }
@@ -425,7 +482,9 @@ impl IDropTarget_Impl for NativeInner_Impl {
 
     fn DragOver(&self, key: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         unsafe {
+            let allowed = if effect.is_null() { DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0 } else { (*effect).0 };
             let chosen = self.offer(key, POINT { x: pt.x, y: pt.y }, effect);
+            win::note_drag_scroll(self.hwnd, pt.x, pt.y, key.0, allowed);
             if let Some(helper) = &self.helper {
                 let _ = helper.DragOver(&POINT { x: pt.x, y: pt.y }, DROPEFFECT(chosen));
             }
@@ -436,6 +495,7 @@ impl IDropTarget_Impl for NativeInner_Impl {
     fn DragLeave(&self) -> Result<()> {
         unsafe {
             self.forget();
+            win::end_drag_scroll(self.hwnd);
             win::set_drop_sources(self.hwnd, Vec::new());
             win::set_drop_hot(self.hwnd, None);
             if let Some(helper) = &self.helper {
@@ -449,7 +509,9 @@ impl IDropTarget_Impl for NativeInner_Impl {
         unsafe {
             // AskDrop calls Drop only when it did not take the copy or move:
             // right button, a shortcut, a shell row, or items that are not files.
-            // The item menu is not opened here.
+            // The item menu is not opened here. End the scroll first so place()
+            // cannot keep a row from before the last scroll step.
+            win::end_drag_scroll(self.hwnd);
             let screen = POINT { x: pt.x, y: pt.y };
             let (facts, row) = self.place(screen);
             let path = bind_path(&facts, &row);
@@ -540,6 +602,7 @@ mod tests {
     fn only_the_test_trees_are_drop_roots() {
         assert!(rooted(r"C:\WORK\CARGO_TARGET\native-drop\sample"));
         assert!(rooted(r"C:\WORK\CARGO_TARGET\list-bench\f10000"));
+        assert!(rooted(r"C:\WORK\CARGO_TARGET\native-drag-autoscroll\sample"));
         assert!(!rooted(r"C:\Users\Jun\Desktop"));
         assert!(!rooted(r"C:\Users\Jun\Documents"));
         assert!(!rooted(r"C:\Users\Jun\Downloads"));

@@ -54,7 +54,7 @@ use windows::core::Interface;
 
 use crate::imports::*;
 use crate::pane::native::{
-    arm_counters, armed, channel_drag, channel_drop_begin, channel_drop_commit, channel_drop_end, channel_focus, channel_group, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_state, channel_toggle_group, channel_uia, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, selected_count, selected_paths, showing, ChannelPick, ChannelScroll, ChannelView, DropAim, DropReport,
+    arm_counters, armed, channel_drag, channel_drop_at, channel_drop_begin, channel_drop_commit, channel_drop_end, channel_focus, channel_group, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_state, channel_toggle_group, channel_uia, channel_up, channel_view, counter_snapshot, flush_list, list_hwnd, reset_counters, selected_count, selected_paths, showing, zone_client, ChannelPick, ChannelScroll, ChannelView, DropAim, DropReport,
 };
 
 pub(crate) const WM_HARNESS: u32 = WM_APP + 142;
@@ -349,7 +349,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -659,6 +659,8 @@ fn dispatch_ui(line: &str) -> String {
         "shot" => shot_reply(&value),
         "dragstart" => dragstart_reply(&value),
         "drophover" => drophover_reply(&value),
+        "dropat" => dropat_reply(&value),
+        "dropend" => dropend_reply(),
         "dropon" => dropon_reply(&value),
         "point" => point_reply(&value),
         "rename" => rename_reply(),
@@ -1011,11 +1013,22 @@ fn handle_band(value: &Value) -> String {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
     };
+    let up_only = value.get("up").and_then(|item| item.as_bool()).unwrap_or(false);
+    if up_only {
+        if !post_mouse(hwnd, WM_LBUTTONUP, x2, y2, ctrl, false, false) {
+            return fail("the band could not be posted");
+        }
+        return settle_state();
+    }
+    let hold = value.get("hold").and_then(|item| item.as_bool()).unwrap_or(false);
     if !post_mouse(hwnd, WM_LBUTTONDOWN, x1, y1, ctrl, false, true) {
         return fail("the band could not be posted");
     }
     if !post_mouse(hwnd, WM_MOUSEMOVE, x2, y2, ctrl, false, true) {
         return fail("the band could not be posted");
+    }
+    if hold {
+        return settle_state();
     }
     if let Some(path) = value.get("shot").and_then(|item| item.as_str()).filter(|path| !path.is_empty()) {
         let path = PathBuf::from(path);
@@ -2064,14 +2077,11 @@ fn drop_body(report: &DropReport) -> Value {
 }
 
 /// DragEnter and DragOver on the native list. A shot is taken while the row
-/// highlight is up, then DragLeave. Nothing is copied.
+/// highlight is up, then DragLeave, unless `hold` keeps the drag for autoscroll.
+/// Nothing is copied.
 fn drophover_reply(value: &Value) -> String {
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
-        Err(message) => return fail(&message),
-    };
-    let aim = match drop_aim(value) {
-        Ok(aim) => aim,
         Err(message) => return fail(&message),
     };
     let paths = match drop_paths(value) {
@@ -2079,29 +2089,88 @@ fn drophover_reply(value: &Value) -> String {
         Err(message) => return fail(&message),
     };
     let copy = value.get("copy").and_then(|item| item.as_bool()).unwrap_or(true);
+    let hold = value.get("hold").and_then(|item| item.as_bool()).unwrap_or(false);
     let shot = value.get("shot").and_then(|item| item.as_str()).filter(|path| !path.is_empty()).map(PathBuf::from);
     if let Some(path) = &shot {
         if path_blocked(path) {
             return fail("that path is not a place the channel may write");
         }
     }
+    let aim = if let Some(edge) = value.get("edge").and_then(|item| item.as_str()).filter(|edge| !edge.is_empty()) {
+        let Some((x, y)) = zone_client(hwnd, edge) else { return fail("edge must be top, bottom, top-inner, bottom-inner, middle, left, or right") };
+        DropAim::At { x, y }
+    } else {
+        match drop_aim(value) {
+            Ok(aim) => aim,
+            Err(message) => return fail(&message),
+        }
+    };
     let report = match unsafe { channel_drop_begin(hwnd, aim, &paths, copy) } {
         Ok(report) => report,
         Err(message) => return fail(&message),
     };
     flush_list(hwnd);
+    let snap = channel_state(hwnd);
     let shot_error = shot.as_ref().and_then(|path| capture_png(main_hwnd(), path, false).err());
-    unsafe { channel_drop_end(hwnd) };
+    if !hold {
+        unsafe { channel_drop_end(hwnd) };
+    }
     if let Some(message) = shot_error {
+        if hold {
+            unsafe { channel_drop_end(hwnd) };
+        }
         return fail(&message);
     }
     let mut body = drop_body(&report);
+    merge_drag_snap(&mut body, snap.as_ref());
     if let Some(path) = shot {
         if let Some(map) = body.as_object_mut() {
             map.insert("shot".into(), json!(path.display().to_string()));
         }
     }
     finish(body)
+}
+
+fn dropat_reply(value: &Value) -> String {
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    let Some(edge) = value.get("edge").and_then(|item| item.as_str()).filter(|edge| !edge.is_empty()) else {
+        return fail("dropat needs an edge");
+    };
+    let Some((x, y)) = zone_client(hwnd, edge) else {
+        return fail("edge must be top, bottom, top-inner, bottom-inner, middle, left, or right");
+    };
+    let report = match unsafe { channel_drop_at(hwnd, x, y) } {
+        Ok(report) => report,
+        Err(message) => return fail(&message),
+    };
+    flush_list(hwnd);
+    let mut body = drop_body(&report);
+    merge_drag_snap(&mut body, channel_state(hwnd).as_ref());
+    finish(body)
+}
+
+fn dropend_reply() -> String {
+    let hwnd = match list_target() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    unsafe { channel_drop_end(hwnd) };
+    let mut body = json!({"ended": true});
+    merge_drag_snap(&mut body, channel_state(hwnd).as_ref());
+    finish(body)
+}
+
+fn merge_drag_snap(body: &mut Value, snap: Option<&Value>) {
+    let Some(snap) = snap else { return };
+    let Some(map) = body.as_object_mut() else { return };
+    for key in ["top", "scroll_pos", "scroll_x", "scroll_y", "scroll_max", "client_w", "client_h", "drop_hot", "drop_under", "drop_under_folder", "drop_scroll", "drop_x", "drop_y"] {
+        if let Some(value) = snap.get(key) {
+            map.insert(key.into(), value.clone());
+        }
+    }
 }
 
 /// DragEnter, DragOver, and Drop into a row of the native list. The files must

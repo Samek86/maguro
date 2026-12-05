@@ -70,6 +70,17 @@ const BAND_TIMER: usize = 0x5E1;
 const RENAME_TIMER: usize = 0x5E2;
 /// Invalid-character balloon. One-shot: killed when the tip hides.
 const TIP_TIMER: usize = 0x5E3;
+/// OLE drag autoscroll. One-shot: killed in the handler, on leave, and on drop.
+const DRAG_SCROLL_TIMER: usize = 0x5E4;
+
+/// Screen point of an OLE drag over this list, and when it entered a scroll band.
+struct DragScroll {
+    screen_x: i32,
+    screen_y: i32,
+    key: u32,
+    allowed: u32,
+    since: Option<std::time::Instant>,
+}
 
 /// Left press captured before the click changes selection. Mouse up decides.
 struct RenameDown {
@@ -210,6 +221,12 @@ struct State {
     drop_target: Option<IDropTarget>,
     /// Files seen on DragEnter, so DragOver does not read the object again.
     drop_sources: Vec<String>,
+    /// OLE drag over this list. Cleared on leave, drop, hide, and folder change.
+    drag_scroll: Option<DragScroll>,
+    /// The drag-scroll one-shot is armed. A later DragOver must not reset it.
+    drag_armed: bool,
+    /// Bumped on each drag scroll so the drop target cannot reuse a stale row.
+    drop_epoch: u64,
     /// This left press, captured before it changes the selection.
     rename_down: Option<RenameDown>,
     /// Armed slow-click. The timer is one-shot.
@@ -290,6 +307,9 @@ impl State {
             drop_hot: None,
             drop_target: None,
             drop_sources: Vec::new(),
+            drag_scroll: None,
+            drag_armed: false,
+            drop_epoch: 0,
             rename_down: None,
             rename_wait: None,
         }
@@ -1025,6 +1045,11 @@ fn start_listing(hwnd: HWND, path: &str) {
             st.band_at = None;
             st.band_drawn = None;
             kill_band_timer(hwnd);
+            st.drag_scroll = None;
+            st.drag_armed = false;
+            st.drop_epoch = st.drop_epoch.wrapping_add(1);
+            kill_drag_timer_raw(hwnd);
+            let _ = super::drag_scroll::stops(super::drag_scroll::Stop::FolderChanged);
         }
         st.path = path.to_string();
         st.failed = false;
@@ -2141,6 +2166,13 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // One-shot. Armed again only when the band is still active.
             kill_band_timer(hwnd);
             on_band_tick(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == DRAG_SCROLL_TIMER => {
+            // One-shot. Armed again only while the pointer stays in the band.
+            kill_drag_timer_raw(hwnd);
+            let _ = with_state(hwnd, |st| st.drag_armed = false);
+            on_drag_scroll_tick(hwnd);
             LRESULT(0)
         }
         WM_TIMER if wp.0 == RENAME_TIMER => {
@@ -3495,6 +3527,312 @@ fn arm_band_timer(hwnd: HWND) {
 
 fn kill_band_timer(hwnd: HWND) {
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), BAND_TIMER) };
+}
+
+fn kill_drag_timer_raw(hwnd: HWND) {
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), DRAG_SCROLL_TIMER) };
+}
+
+fn arm_drag_timer(hwnd: HWND) {
+    // One-shot. A later DragOver must not set this again while it is armed:
+    // a stream of drag moves would keep pushing the due time out.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), DRAG_SCROLL_TIMER, super::drag_scroll::TICK_MS, None) };
+    let _ = with_state(hwnd, |st| st.drag_armed = true);
+}
+
+fn rename_blocks_drag(hwnd: HWND) -> bool {
+    let guard = RENAME.lock().unwrap_or_else(|err| err.into_inner());
+    guard.as_ref().is_some_and(|rename| hwnd.0.is_null() || rename.list == hwnd.0 as isize)
+}
+
+fn vert_room(hwnd: HWND, st: &State) -> (bool, bool) {
+    if st.icon() && st.grouped() {
+        let g = icon_geom(hwnd, st);
+        let max = (st.flow.content_h() - g.body_h).max(0);
+        return (st.scroll_y > 0, st.scroll_y < max);
+    }
+    if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let max = grid::clamp_top(usize::MAX, st.rows.len(), g.grid.columns.max(1), g.page_rows);
+        return (st.top > 0, st.top < max);
+    }
+    let page = body_page(hwnd, st.dpi).max(1);
+    let count = if st.grouped() { st.flow.detail_len() } else { st.rows.len() };
+    let max = clamp_top(usize::MAX, count, page);
+    (st.top > 0, st.top < max)
+}
+
+fn horiz_room(hwnd: HWND, st: &State) -> (bool, bool, bool) {
+    if st.icon() {
+        return (false, false, false);
+    }
+    let (width, _) = client_size(hwnd);
+    let max = (column_span(st) - width).max(0);
+    if max <= 0 {
+        return (false, false, false);
+    }
+    (true, st.scroll_x > 0, st.scroll_x < max)
+}
+
+fn drag_body(hwnd: HWND, st: &State) -> super::drag_scroll::Body {
+    let (width, height) = client_size(hwnd);
+    let top = if st.icon() { 0 } else { metrics(st.dpi).header_h };
+    let (hscroll, _, _) = horiz_room(hwnd, st);
+    super::drag_scroll::Body { left: 0, top, right: width, bottom: height, band: super::drag_scroll::band_px(st.dpi), hscroll }
+}
+
+enum DragAct {
+    Keep,
+    Arm,
+    Kill,
+}
+
+enum DragTick {
+    Wait,
+    Stop,
+    Go { dy: i32, dx: i32, screen_x: i32, screen_y: i32, key: u32, allowed: u32 },
+}
+
+fn classify_drag(hwnd: HWND, st: &mut State, at: POINT) -> DragAct {
+    let (width, height) = client_size(hwnd);
+    let Some(drag) = st.drag_scroll.as_ref() else { return DragAct::Kill };
+    let screen_x = drag.screen_x;
+    let screen_y = drag.screen_y;
+    let key = drag.key;
+    let allowed = drag.allowed;
+    let prev_since = drag.since;
+    if at.x < 0 || at.y < 0 || at.x >= width || at.y >= height {
+        st.drag_scroll = Some(DragScroll { screen_x, screen_y, key, allowed, since: None });
+        st.drag_armed = false;
+        return DragAct::Kill;
+    }
+    ensure_flow(hwnd, st);
+    let body = drag_body(hwnd, st);
+    let zone = super::drag_scroll::zone(at.x, at.y, body);
+    let since = if zone.active() { Some(prev_since.unwrap_or_else(std::time::Instant::now)) } else { None };
+    st.drag_scroll = Some(DragScroll { screen_x, screen_y, key, allowed, since });
+    let (up, down) = vert_room(hwnd, st);
+    let (_, left, right) = horiz_room(hwnd, st);
+    let elapsed = since.map(|start| start.elapsed().as_millis() as u64).unwrap_or(0);
+    let delay = super::drag_scroll::delay_ms(unsafe { GetDoubleClickTime() });
+    let can = super::drag_scroll::can_move(zone.vertical, zone.horizontal, up, down, left, right);
+    match super::drag_scroll::arm_reason(elapsed, delay, zone.active(), can, true, false) {
+        super::drag_scroll::Arm::Stop => {
+            if !can {
+                if let Some(drag) = st.drag_scroll.as_mut() {
+                    drag.since = None;
+                }
+            }
+            st.drag_armed = false;
+            DragAct::Kill
+        }
+        super::drag_scroll::Arm::Wait | super::drag_scroll::Arm::Scroll if st.drag_armed => DragAct::Keep,
+        super::drag_scroll::Arm::Wait | super::drag_scroll::Arm::Scroll => DragAct::Arm,
+    }
+}
+
+fn plan_drag_tick(hwnd: HWND, st: &State) -> DragTick {
+    let Some((since, screen_x, screen_y, key, allowed)) = st.drag_scroll.as_ref().map(|drag| (drag.since, drag.screen_x, drag.screen_y, drag.key, drag.allowed)) else {
+        return DragTick::Stop;
+    };
+    let Some(since) = since else { return DragTick::Stop };
+    let mut at = POINT { x: screen_x, y: screen_y };
+    if unsafe { !ScreenToClient(hwnd, &mut at).as_bool() } {
+        return DragTick::Stop;
+    }
+    let (width, height) = client_size(hwnd);
+    if at.x < 0 || at.y < 0 || at.x >= width || at.y >= height {
+        return DragTick::Stop;
+    }
+    let body = drag_body(hwnd, st);
+    let zone = super::drag_scroll::zone(at.x, at.y, body);
+    let (up, down) = vert_room(hwnd, st);
+    let (_, left, right) = horiz_room(hwnd, st);
+    let elapsed = since.elapsed().as_millis() as u64;
+    let delay = super::drag_scroll::delay_ms(unsafe { GetDoubleClickTime() });
+    let can = super::drag_scroll::can_move(zone.vertical, zone.horizontal, up, down, left, right);
+    if super::drag_scroll::arm_reason(elapsed, delay, zone.active(), can, true, false) == super::drag_scroll::Arm::Wait {
+        return DragTick::Wait;
+    }
+    if !zone.active() || !can {
+        return DragTick::Stop;
+    }
+    let mut dy = super::drag_scroll::rows_delta(zone.vertical, zone.v_band);
+    let mut dx = super::drag_scroll::px_delta(zone.horizontal, zone.h_band);
+    let top = st.top as i32;
+    if (dy < 0 && super::drag_scroll::clamped(dy, if up { top } else { 0 }, 0))
+        || (dy > 0 && super::drag_scroll::clamped(dy, top, if down { top.saturating_add(1) } else { top }))
+    {
+        dy = 0;
+    }
+    if (dx < 0 && super::drag_scroll::clamped(dx, if left { st.scroll_x } else { 0 }, 0))
+        || (dx > 0 && super::drag_scroll::clamped(dx, st.scroll_x, if right { st.scroll_x.saturating_add(1) } else { st.scroll_x }))
+    {
+        dx = 0;
+    }
+    if dy == 0 && dx == 0 {
+        return DragTick::Stop;
+    }
+    DragTick::Go { dy, dx, screen_x, screen_y, key, allowed }
+}
+
+fn apply_drag_step(hwnd: HWND, st: &mut State, dy: i32, dx: i32) -> Option<(usize, usize, i32, i32)> {
+    let prev = (st.top, st.focus, st.scroll_y, st.scroll_x);
+    if dy != 0 {
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            scroll_icon(st, dy, &g);
+        } else {
+            scroll_rows(st, dy, body_page(hwnd, st.dpi));
+        }
+    }
+    if dx != 0 && !st.icon() {
+        let (width, _) = client_size(hwnd);
+        st.scroll_x = clamp_hscroll(st.scroll_x + dx, column_span(st), width);
+    }
+    let next = (st.top, st.focus, st.scroll_y, st.scroll_x);
+    if next == prev {
+        return None;
+    }
+    st.drop_epoch = st.drop_epoch.wrapping_add(1);
+    Some(prev)
+}
+
+fn on_drag_scroll_tick(hwnd: HWND) {
+    if rename_blocks_drag(hwnd) {
+        end_drag_scroll(hwnd);
+        return;
+    }
+    let plan = with_state(hwnd, |st| {
+        ensure_flow(hwnd, st);
+        plan_drag_tick(hwnd, st)
+    });
+    let Some(plan) = plan else { return };
+    match plan {
+        DragTick::Wait => arm_drag_timer(hwnd),
+        DragTick::Stop => pause_drag_since(hwnd),
+        DragTick::Go { dy, dx, screen_x, screen_y, key, allowed } => {
+            interrupt_rename(hwnd, super::rename_click::Interrupt::Scrolled);
+            let prev = with_state(hwnd, |st| apply_drag_step(hwnd, st, dy, dx));
+            let Some(Some(prev)) = prev else {
+                pause_drag_since(hwnd);
+                return;
+            };
+            let next = with_state(hwnd, |st| (st.top, st.focus, st.scroll_y, st.scroll_x));
+            let Some(next) = next else { return };
+            let vert = prev.0 != next.0 || prev.2 != next.2;
+            let horiz = prev.3 != next.3;
+            if vert {
+                finish_scroll(hwnd, prev.0, prev.1, prev.2);
+            }
+            if horiz {
+                if !vert {
+                    sync_bars(hwnd);
+                }
+                invalidate_full(hwnd, "scroll");
+                unsafe { let _ = UpdateWindow(hwnd); }
+            }
+            refresh_drag_hot(hwnd, screen_x, screen_y, key, allowed);
+        }
+    }
+}
+
+fn pause_drag_since(hwnd: HWND) {
+    // Leaving the band, or nothing left to scroll. The drag itself continues.
+    if !super::drag_scroll::stops(super::drag_scroll::Stop::LeaveZone) || !super::drag_scroll::stops(super::drag_scroll::Stop::Clamped) {
+        return;
+    }
+    let _ = with_state(hwnd, |st| {
+        if let Some(drag) = st.drag_scroll.as_mut() {
+            drag.since = None;
+        }
+        st.drag_armed = false;
+    });
+    kill_drag_timer_raw(hwnd);
+}
+
+fn refresh_drag_hot(hwnd: HWND, screen_x: i32, screen_y: i32, key: u32, allowed: u32) {
+    let Some(target) = clone_drop_target(hwnd) else { return };
+    let mut effect = DROPEFFECT(allowed);
+    let point = POINTL { x: screen_x, y: screen_y };
+    let _ = unsafe { target.DragOver(MODIFIERKEYS_FLAGS(key), point, &mut effect) };
+}
+
+/// Forget the OLE autoscroll. Safe when no drag is active. Kills the timer
+/// and invalidates the drop cache.
+pub(crate) fn end_drag_scroll(hwnd: HWND) {
+    // DragLeave, Drop, cancel, hide, and destroy all come through here.
+    if !super::drag_scroll::stops(super::drag_scroll::Stop::DragLeave)
+        || !super::drag_scroll::stops(super::drag_scroll::Stop::Drop)
+        || !super::drag_scroll::stops(super::drag_scroll::Stop::Cancel)
+        || !super::drag_scroll::stops(super::drag_scroll::Stop::Hidden)
+        || !super::drag_scroll::stops(super::drag_scroll::Stop::Destroyed)
+        || !super::drag_scroll::stops(super::drag_scroll::Stop::RenameOpen)
+        || !super::drag_scroll::stops(super::drag_scroll::Stop::NotOverList)
+    {
+        return;
+    }
+    kill_drag_timer_raw(hwnd);
+    let _ = with_state(hwnd, |st| {
+        st.drag_scroll = None;
+        st.drag_armed = false;
+        st.drop_epoch = st.drop_epoch.wrapping_add(1);
+    });
+}
+
+/// Record the latest screen point from DragEnter or DragOver and arm the
+/// one-shot when that point sits in a scroll band.
+pub(crate) fn note_drag_scroll(hwnd: HWND, screen_x: i32, screen_y: i32, key: u32, allowed: u32) {
+    if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return;
+    }
+    if rename_blocks_drag(hwnd) {
+        end_drag_scroll(hwnd);
+        return;
+    }
+    let mut at = POINT { x: screen_x, y: screen_y };
+    if unsafe { !ScreenToClient(hwnd, &mut at).as_bool() } {
+        end_drag_scroll(hwnd);
+        return;
+    }
+    let action = with_state(hwnd, |st| {
+        if st.drag_scroll.is_none() {
+            st.drag_scroll = Some(DragScroll { screen_x, screen_y, key, allowed, since: None });
+        } else if let Some(drag) = st.drag_scroll.as_mut() {
+            drag.screen_x = screen_x;
+            drag.screen_y = screen_y;
+            drag.key = key;
+            drag.allowed = allowed;
+        }
+        classify_drag(hwnd, st, at)
+    });
+    match action {
+        Some(DragAct::Arm) => arm_drag_timer(hwnd),
+        Some(DragAct::Kill) => kill_drag_timer_raw(hwnd),
+        Some(DragAct::Keep) | None => {}
+    }
+}
+
+pub(crate) fn drop_epoch(hwnd: HWND) -> u64 {
+    with_state(hwnd, |st| st.drop_epoch).unwrap_or(0)
+}
+
+pub(crate) fn client_to_screen_point(hwnd: HWND, x: i32, y: i32) -> Option<POINT> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut pt = POINT { x, y };
+    unsafe { ClientToScreen(hwnd, &mut pt).as_bool().then_some(pt) }
+}
+
+/// Client point for a harness drag held in a scroll band.
+pub(crate) fn zone_client(hwnd: HWND, edge: &str) -> Option<(i32, i32)> {
+    with_state(hwnd, |st| {
+        ensure_flow(hwnd, st);
+        let body = drag_body(hwnd, st);
+        super::drag_scroll::sample_point(&body, edge)
+    })
+    .flatten()
 }
 
 fn kill_rename_timer(hwnd: HWND) {
@@ -7159,7 +7497,30 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
         unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut bar); }
         let (clip_count, clip_idlist, _) = unsafe { super::clip::snapshot() };
         let (list_us, place_us) = super::clip::last_times();
-        serde_json::json!({
+        let (client_w, client_h) = client_size(hwnd);
+        let (drop_under, drop_under_folder, drop_x, drop_y) = match st.drag_scroll.as_ref() {
+            Some(drag) => {
+                let mut at = POINT { x: drag.screen_x, y: drag.screen_y };
+                if unsafe { ScreenToClient(hwnd, &mut at).as_bool() } {
+                    match hit_of(hwnd, st, at.x, at.y) {
+                        Hit::Row(view) => {
+                            let hit = child_path(st, view);
+                            let name = hit.as_ref().map(|(path, _)| path.rsplit(['\\', '/']).next().unwrap_or("").to_string()).unwrap_or_default();
+                            (name, hit.is_some_and(|(_, folder)| folder), at.x, at.y)
+                        }
+                        _ => (String::new(), false, at.x, at.y),
+                    }
+                } else {
+                    (String::new(), false, -1, -1)
+                }
+            }
+            None => (String::new(), false, -1, -1),
+        };
+        let drop_hot_name = st.drop_hot.and_then(|view| {
+            let (path, _) = child_path(st, view)?;
+            Some(path.rsplit(['\\', '/']).next().unwrap_or("").to_string())
+        });
+        let mut body = serde_json::json!({
             "path": view.path,
             "focus": if focused { serde_json::json!(view.focus) } else { serde_json::Value::Null },
             "focus_name": if focused { serde_json::json!(view.focus_name) } else { serde_json::Value::Null },
@@ -7194,7 +7555,19 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
             "idlist": clip_idlist,
             "clip_list_us": list_us,
             "clip_place_us": place_us,
-        })
+        });
+        if let Some(map) = body.as_object_mut() {
+            map.insert("scroll_x".into(), serde_json::Value::from(st.scroll_x));
+            map.insert("client_w".into(), serde_json::Value::from(client_w));
+            map.insert("client_h".into(), serde_json::Value::from(client_h));
+            map.insert("drop_hot".into(), drop_hot_name.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null));
+            map.insert("drop_under".into(), serde_json::Value::String(drop_under));
+            map.insert("drop_under_folder".into(), serde_json::Value::Bool(drop_under_folder));
+            map.insert("drop_scroll".into(), serde_json::Value::Bool(st.drag_armed));
+            map.insert("drop_x".into(), serde_json::Value::from(drop_x));
+            map.insert("drop_y".into(), serde_json::Value::from(drop_y));
+        }
+        body
     })
 }
 
