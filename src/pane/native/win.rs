@@ -1310,8 +1310,12 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
         return true;
     }
     if !super::keys::eat_keydown(vk, ctrl, alt, shift, icon, banding) {
-        // Banding still owns Esc above. A live rename, drag, type-to-find prefix,
-        // or filter edit does too. Otherwise Esc drops a cut that is still ours.
+        // Banding still owns Esc above. A live prefix is cleared first, and that
+        // key does not also drop a cut. The next Esc can. Rename, drag, and the
+        // filter edit keep the key.
+        if !ctrl && !alt && !shift && !repeat && vk == VK_ESCAPE.0 && clear_prefix_on_esc(hwnd) {
+            return true;
+        }
         if !ctrl && !alt && !shift && !repeat && vk == VK_ESCAPE.0 && release_cut_on_esc(hwnd) {
             return true;
         }
@@ -1642,6 +1646,16 @@ fn esc_gate(hwnd: HWND) -> super::clip::EscGate {
     }
 }
 
+fn clear_prefix_on_esc(hwnd: HWND) -> bool {
+    let now = super::keys::monotonic_ms();
+    let (pending, drag, band) = with_state(hwnd, |st| (st.finder.pending(now), st.pointer.dragging(), st.pointer.banding())).unwrap_or((false, false, false));
+    if !super::keys::esc_owns_prefix(pending, rename_owns(hwnd), drag || super::drag::busy(), filter_focused(hwnd), band) {
+        return false;
+    }
+    with_state(hwnd, |st| st.finder.clear());
+    true
+}
+
 fn release_cut_on_esc(hwnd: HWND) -> bool {
     if !super::clip::esc_clears_cut(esc_gate(hwnd)) {
         return false;
@@ -1850,16 +1864,28 @@ fn ime_result(hwnd: HWND) -> Option<String> {
     }
 }
 
+enum Typed {
+    Moved((usize, usize, i32), Vec<Option<usize>>),
+    Miss,
+    Skip,
+}
+
 fn type_text(hwnd: HWND, typed: &str) {
     let (ctrl, alt) = mods_down();
-    if ctrl || alt || typed.is_empty() || route::route(Gesture::TypeToFind) != Route::Handle {
+    let rename = rename_owns(hwnd);
+    let filter = filter_focused(hwnd);
+    let (drag, band) = with_state(hwnd, |st| (st.pointer.dragging(), st.pointer.banding())).unwrap_or((false, false));
+    if super::keys::typeahead_blocked(ctrl, alt, rename, filter, drag || super::drag::busy(), band)
+        || typed.is_empty()
+        || route::route(Gesture::TypeToFind) != Route::Handle
+    {
         return;
     }
     let now = super::keys::monotonic_ms();
-    let moved = with_state(hwnd, |st| {
+    let outcome = with_state(hwnd, |st| {
         let count = st.rows.len();
         if count == 0 {
-            return None;
+            return if typed.chars().all(|ch| ch.is_control()) { Typed::Skip } else { Typed::Miss };
         }
         let focus = st.focus.min(count - 1);
         let mut finder = std::mem::take(&mut st.finder);
@@ -1870,7 +1896,9 @@ fn type_text(hwnd: HWND, typed: &str) {
             (!units.is_empty()).then_some(units)
         });
         st.finder = finder;
-        let Some(next) = next else { return None };
+        let super::keys::Seek::Hit(next) = next else {
+            return if matches!(next, super::keys::Seek::Miss) { Typed::Miss } else { Typed::Skip };
+        };
         let old = (st.top, st.focus, st.scroll_y);
         let before = st.sel.clone();
         ensure_flow(hwnd, st);
@@ -1883,13 +1911,20 @@ fn type_text(hwnd: HWND, typed: &str) {
         let mut dirty = diff_tokens(hwnd, st, &before);
         dirty.push(Some(paint_token(st, old.1)));
         dirty.push(Some(paint_token(st, next)));
-        Some((old, dirty))
+        Typed::Moved(old, dirty)
     });
-    let Some((old, dirty)) = moved.flatten() else { return };
-    finish_scroll(hwnd, old.0, old.1, old.2);
-    invalidate_rows(hwnd, &dirty, "focus");
-    let _ = unsafe { UpdateWindow(hwnd) };
-    refresh_chrome(hwnd);
+    match outcome {
+        Some(Typed::Miss) => {
+            unsafe { let _ = MessageBeep(MB_OK); }
+        }
+        Some(Typed::Moved(old, dirty)) if !dirty.is_empty() => {
+            finish_scroll(hwnd, old.0, old.1, old.2);
+            invalidate_rows(hwnd, &dirty, "focus");
+            let _ = unsafe { UpdateWindow(hwnd) };
+            refresh_chrome(hwnd);
+        }
+        _ => {}
+    }
 }
 
 fn hscroll_key(hwnd: HWND, delta: i32) {
@@ -7755,6 +7790,8 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
             "detail_columns": detail_columns(st),
             "rename": rename_state(hwnd),
             "cut": super::clip::cut_names(&st.path),
+            "typeahead": st.finder.text(),
+            "typeahead_pending": st.finder.pending(super::keys::monotonic_ms()),
             "clipboard": clip_count,
             "idlist": clip_idlist,
             "clip_list_us": list_us,
