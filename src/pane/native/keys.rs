@@ -65,6 +65,8 @@ pub(crate) struct Geom {
 /// `true` when this keydown is list navigation. F2, copy, cut, paste, and
 /// delete return false here; the list's key dispatch handles them when that
 /// gesture is handled on this list. Other app chords stay with the shortcut table.
+/// Alt+Enter is not eaten here. `props::wants_properties` decides it, so a
+/// rename edit, a drag, or a live type-to-find prefix can still refuse it.
 pub(crate) fn eat_keydown(vk: u16, ctrl: bool, alt: bool, shift: bool, icon: bool, banding: bool) -> bool {
     if alt {
         return false;
@@ -806,6 +808,9 @@ mod tests {
         assert!(eat_keydown(0x20, true, false, false, false, false), "ctrl+space");
         assert!(!eat_keydown(0x20, false, false, false, false, false), "space");
         assert!(eat_keydown(0x0D, false, false, false, false, false), "enter");
+        assert!(!eat_keydown(0x0D, false, true, false, false, false), "alt+enter is gated in props");
+        assert!(!eat_keydown(0x0D, true, true, false, false, false), "ctrl+alt+enter");
+        assert!(!eat_keydown(0x0D, false, true, true, false, false), "shift+alt+enter");
         assert!(eat_keydown(0x08, false, false, false, false, false), "backspace");
         assert!(eat_keydown(0x21, false, false, false, true, false), "page up");
         assert!(eat_keydown(0x22, false, false, false, false, false), "page down");

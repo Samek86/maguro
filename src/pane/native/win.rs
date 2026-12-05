@@ -72,6 +72,8 @@ const RENAME_TIMER: usize = 0x5E2;
 const TIP_TIMER: usize = 0x5E3;
 /// OLE drag autoscroll. One-shot: killed in the handler, on leave, and on drop.
 const DRAG_SCROLL_TIMER: usize = 0x5E4;
+/// Bring a Properties sheet forward. One-shot: the shell creates it after the call returns.
+const PROPS_TIMER: usize = 0x5E5;
 
 /// Screen point of an OLE drag over this list, and when it entered a scroll band.
 struct DragScroll {
@@ -1227,6 +1229,7 @@ thread_local! {
     /// Posted harness keys do not update `GetKeyState`. The key messages themselves do.
     static KEY_CTRL: Cell<bool> = const { Cell::new(false) };
     static KEY_SHIFT: Cell<bool> = const { Cell::new(false) };
+    static KEY_ALT: Cell<bool> = const { Cell::new(false) };
     /// A chord this list handled. The character TranslateMessage posts for that
     /// key must not become type-to-find. Cleared on the next keydown.
     static EAT_CHAR: Cell<bool> = const { Cell::new(false) };
@@ -1238,6 +1241,9 @@ fn note_mod(vk: u16, down: bool) {
     }
     if matches!(vk, x if x == VK_SHIFT.0 || x == VK_LSHIFT.0 || x == VK_RSHIFT.0) {
         KEY_SHIFT.with(|cell| cell.set(down));
+    }
+    if matches!(vk, x if x == VK_MENU.0 || x == VK_LMENU.0 || x == VK_RMENU.0) {
+        KEY_ALT.with(|cell| cell.set(down));
     }
 }
 
@@ -1258,10 +1264,19 @@ pub(crate) unsafe fn on_key(msg: &crate::imports::MSG) -> bool {
     note_mod(vk, true);
     let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
     let ctrl = down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get());
-    let alt = down(VK_MENU.0);
+    let alt = alt_is_down(msg.lParam.0);
     let shift = down(VK_SHIFT.0) || KEY_SHIFT.with(|cell| cell.get());
     let repeat = msg.lParam.0 & (1 << 30) != 0;
     dispatch_key(msg.hwnd, vk, ctrl, alt, shift, repeat)
+}
+
+/// Posted keys do not update `GetKeyState`. Bit 29 is the Alt context on
+/// `WM_SYSKEYDOWN`. A posted Alt key is remembered by `note_mod`.
+fn alt_is_down(lparam: isize) -> bool {
+    let state = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+    let context = lparam & (1 << 29) != 0;
+    let tracked = KEY_ALT.with(|cell| cell.get());
+    super::props::alt_held(state, context, tracked)
 }
 
 fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat: bool) -> bool {
@@ -1271,6 +1286,13 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
     // cut, paste, and delete are handled here and do not reach the hidden
     // Explorer list. F2 never falls back and never asks that view to edit.
     if crate::menu_is_open() {
+        return true;
+    }
+    if properties_chord(hwnd, vk, ctrl, alt, shift) {
+        eat_char();
+        if !repeat {
+            open_properties(hwnd);
+        }
         return true;
     }
     if !super::keys::eat_keydown(vk, ctrl, alt, shift, icon, banding) {
@@ -1440,6 +1462,89 @@ fn copy_selection(hwnd: HWND, cut: bool) {
         return;
     }
     apply_cut_diff();
+}
+
+/// Plain Alt+Enter. The shortcut table has no properties command. A chord
+/// that table already owns is left for it. The rename edit, a drag, and a
+/// live type-to-find prefix are not this key.
+fn properties_chord(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool) -> bool {
+    let win = unsafe { GetKeyState(VK_LWIN.0 as i32) < 0 || GetKeyState(VK_RWIN.0 as i32) < 0 };
+    let owned = crate::keys::lookup(vk, ctrl, shift, alt, win).is_some();
+    let rename = rename_owns(hwnd);
+    let ole = super::drag::busy();
+    let (drag, find) = with_state(hwnd, |st| {
+        let now = super::keys::monotonic_ms();
+        (st.pointer.dragging() || ole, st.finder.pending(now))
+    })
+    .unwrap_or((ole, false));
+    super::props::wants_properties(vk, ctrl, alt, shift, rename, drag, find, owned)
+}
+
+/// One sheet for the selection, or for the current folder when nothing is
+/// selected. Reads paths already in the listing. It does not stat them, so a
+/// UNC folder is not probed before the shell call. The sheet is modeless.
+fn open_properties(hwnd: HWND) {
+    let pack = with_state(hwnd, |st| {
+        let paths = selected_paths_of(st, super::props::SELECTION_CAP + 1).into_iter().map(|(path, _)| path).collect::<Vec<_>>();
+        (paths, st.path.clone())
+    });
+    let Some((paths, folder)) = pack else {
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    };
+    let target = super::props::props_target(&paths, &folder);
+    let owner = properties_owner(hwnd);
+    if !show_properties(owner, &folder, &target) {
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    }
+    raise_properties(owner);
+    unsafe { let _ = SetTimer(Some(hwnd), PROPS_TIMER, 80, None); }
+}
+
+fn properties_owner(hwnd: HWND) -> HWND {
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.0.is_null() { hwnd } else { root }
+}
+
+fn show_properties(owner: HWND, folder: &str, target: &super::props::Target) -> bool {
+    unsafe {
+        if !owner.0.is_null() {
+            let _ = SetForegroundWindow(owner);
+        }
+        match target {
+            super::props::Target::None => false,
+            super::props::Target::One(path) | super::props::Target::Folder(path) => {
+                SHObjectProperties(Some(owner), SHOP_FILEPATH, &HSTRING::from(path.as_str()), None).as_bool()
+            }
+            super::props::Target::Many(paths) => {
+                let Some(held) = super::clip::shell_data(folder, paths, owner) else { return false };
+                if SHMultiFileProperties(&held.data, 0).is_err() {
+                    return false;
+                }
+                super::clip::keep_for_sheet(held);
+                true
+            }
+        }
+    }
+}
+
+/// The sheet belongs to the top-level window. It may appear a moment after
+/// `SHObjectProperties` returns, so the timer tries once more.
+fn raise_properties(owner: HWND) {
+    if owner.0.is_null() {
+        return;
+    }
+    unsafe {
+        let popup = GetWindow(owner, GW_ENABLEDPOPUP).unwrap_or_default();
+        if popup.0.is_null() || !IsWindow(Some(popup)).as_bool() {
+            let _ = SetForegroundWindow(owner);
+            return;
+        }
+        let _ = ShowWindow(popup, SW_SHOWNORMAL);
+        let _ = SetWindowPos(popup, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        let _ = SetForegroundWindow(popup);
+    }
 }
 
 fn selected_paths_of(st: &State, limit: usize) -> Vec<(String, bool)> {
@@ -2209,6 +2314,11 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // One-shot. Cancel paths kill it too, so a stale message is a no-op.
             kill_rename_timer(hwnd);
             on_rename_timer(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == PROPS_TIMER => {
+            unsafe { let _ = KillTimer(Some(hwnd), PROPS_TIMER); }
+            raise_properties(properties_owner(hwnd));
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {

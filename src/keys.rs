@@ -943,6 +943,8 @@ mod tests {
         assert_eq!(lookup(b'R' as u16, true, false, true, false), index("view.recentfiles"));
         assert_eq!(chord_text(index("file.reveal").unwrap()), "Ctrl+Enter");
         assert_eq!(lookup(0x0D, true, false, false, false), index("file.reveal"));
+        // Alt+Enter is Explorer's Properties chord. It is not a row in this table.
+        assert_eq!(lookup(0x0D, false, false, true, false), None);
         assert!(help_text().lines().any(|l| l == "Ctrl+Alt+R\tRecent files"));
         assert!(help_text().lines().any(|l| l == "Ctrl+Enter\tShow in folder"));
         assert_eq!(lookup(0x74, false, false, false, false), None); // F5 stays a pane refresh, not a binding

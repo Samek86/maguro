@@ -16,7 +16,7 @@
 //! Names Maguro's own copy or move creates are remembered here. The watch
 //! selects them when they show up in the destination folder.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
@@ -325,18 +325,47 @@ pub(crate) unsafe fn release_same_cut() -> bool {
     cleared
 }
 
-/// Put `paths` on the clipboard. `cut` asks for a move. The shell data object
-/// supplies `CF_HDROP` and `Shell IDList Array`.
-pub(crate) unsafe fn place(folder: &str, paths: &[String], cut: bool, owner: HWND) -> bool {
+/// Shell data object for `paths`, which are children of `folder`. The same
+/// object copy and cut put on the clipboard. Properties keeps it alive for
+/// the combined sheet. This does not stat the paths.
+pub(crate) struct ShellData {
+    pub data: IDataObject,
+    pidls: Vec<*mut ITEMIDLIST>,
+}
+
+impl Drop for ShellData {
+    fn drop(&mut self) {
+        for pidl in self.pidls.drain(..) {
+            unsafe { CoTaskMemFree(Some(pidl as _)) };
+        }
+    }
+}
+
+thread_local! {
+    /// Combined property sheets outlive the key that opened them. A handful
+    /// of data objects stay on this thread so the shell can keep using them.
+    static SHEET_DATA: RefCell<Vec<ShellData>> = RefCell::new(Vec::new());
+}
+
+pub(crate) fn keep_for_sheet(data: ShellData) {
+    SHEET_DATA.with(|slot| {
+        let mut kept = slot.borrow_mut();
+        kept.push(data);
+        if kept.len() > 4 {
+            kept.remove(0);
+        }
+    });
+}
+
+/// `IShellFolder::GetUIObjectOf` for these child names. `None` when a name
+/// does not parse. Callers do not check attributes first.
+pub(crate) unsafe fn shell_data(folder: &str, paths: &[String], owner: HWND) -> Option<ShellData> {
     if paths.is_empty() || folder.is_empty() {
-        return false;
+        return None;
     }
     let wide = HSTRING::from(folder);
-    let item: IShellItem = match SHCreateItemFromParsingName(&wide, None) {
-        Ok(item) => item,
-        Err(_) => return false,
-    };
-    let Ok(shell_folder) = item.BindToHandler::<_, IShellFolder>(None, &BHID_SFObject) else { return false };
+    let item: IShellItem = SHCreateItemFromParsingName(&wide, None).ok()?;
+    let shell_folder = item.BindToHandler::<_, IShellFolder>(None, &BHID_SFObject).ok()?;
     let mut pidls = Vec::with_capacity(paths.len());
     for path in paths {
         let name = file_name(path);
@@ -353,24 +382,30 @@ pub(crate) unsafe fn place(folder: &str, paths: &[String], cut: bool, owner: HWN
         for pidl in pidls {
             CoTaskMemFree(Some(pidl as _));
         }
-        return false;
+        return None;
     }
     let refs: Vec<*const ITEMIDLIST> = pidls.iter().copied().map(|pidl| pidl as *const ITEMIDLIST).collect();
-    let data = shell_folder.GetUIObjectOf::<IDataObject>(owner, &refs, None).ok();
-    let Some(data) = data else {
-        for pidl in pidls {
-            CoTaskMemFree(Some(pidl as _));
+    let data = match shell_folder.GetUIObjectOf::<IDataObject>(owner, &refs, None) {
+        Ok(data) => data,
+        Err(_) => {
+            for pidl in pidls {
+                CoTaskMemFree(Some(pidl as _));
+            }
+            return None;
         }
-        return false;
     };
+    Some(ShellData { data, pidls })
+}
+
+/// Put `paths` on the clipboard. `cut` asks for a move. The shell data object
+/// supplies `CF_HDROP` and `Shell IDList Array`.
+pub(crate) unsafe fn place(folder: &str, paths: &[String], cut: bool, owner: HWND) -> bool {
+    let Some(held) = shell_data(folder, paths, owner) else { return false };
     let effect = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
-    let _ = crate::set_drop_dword(&data, w!("Preferred DropEffect"), effect);
-    let set = OleSetClipboard(&data).is_ok();
+    let _ = crate::set_drop_dword(&held.data, w!("Preferred DropEffect"), effect);
+    let set = OleSetClipboard(&held.data).is_ok();
     if set {
         let _ = OleFlushClipboard();
-    }
-    for pidl in pidls {
-        CoTaskMemFree(Some(pidl as _));
     }
     set
 }
