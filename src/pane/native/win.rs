@@ -1306,6 +1306,9 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
         }
         return true;
     }
+    if undo_chord(hwnd, vk, ctrl, alt, shift) {
+        return true;
+    }
     if !super::keys::eat_keydown(vk, ctrl, alt, shift, icon, banding) {
         // Banding still owns Esc above. A live rename, drag, type-to-find prefix,
         // or filter edit does too. Otherwise Esc drops a cut that is still ours.
@@ -1478,6 +1481,49 @@ fn copy_selection(hwnd: HWND, cut: bool) {
 /// Plain Alt+Enter. The shortcut table has no properties command. A chord
 /// that table already owns is left for it. The rename edit, a drag, and a
 /// live type-to-find prefix are not this key.
+/// Ctrl+Z undoes the shell operation. Ctrl+Y redoes it. The rename edit, the
+/// filter edit, a drag, and a live type-to-find prefix do not. A chord the
+/// shortcut table already owns is left for that command.
+fn undo_chord(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool) -> bool {
+    let win = unsafe { GetKeyState(VK_LWIN.0 as i32) < 0 || GetKeyState(VK_RWIN.0 as i32) < 0 };
+    let owned = crate::keys::lookup(vk, ctrl, shift, alt, win).is_some();
+    let rename = rename_owns(hwnd);
+    let filter = filter_focused(hwnd);
+    let ole = super::drag::busy();
+    let (drag, find) = with_state(hwnd, |st| {
+        let now = super::keys::monotonic_ms();
+        (st.pointer.dragging() || ole, st.finder.pending(now))
+    })
+    .unwrap_or((ole, false));
+    let kind = super::undo::wants_undo(vk, ctrl, shift, alt, win, rename, filter, find, drag, owned);
+    if let Some(kind) = kind {
+        eat_char();
+        run_shell_undo(hwnd, kind);
+        return true;
+    }
+    if super::undo::swallow_gated(vk, ctrl, shift, alt, win, rename, filter, find, drag, owned)
+        || (!owned && !rename && !filter && !find && !drag && super::undo::swallow_unbound(vk, ctrl, shift, alt, win))
+    {
+        eat_char();
+        return true;
+    }
+    false
+}
+
+fn filter_focused(list: HWND) -> bool {
+    let Some(pane) = with_state(list, |st| st.pane) else { return false };
+    let focus = unsafe { GetFocus() };
+    crate::pane_ctl(pane, crate::ID_FILTER) == Some(focus)
+}
+
+fn run_shell_undo(hwnd: HWND, kind: super::undo::UndoKind) {
+    let Some(pane) = with_state(hwnd, |st| st.pane) else {
+        return;
+    };
+    let owner = properties_owner(hwnd);
+    let _ = unsafe { crate::pane::filelist::invoke_background_verb(pane, super::undo::verb_of(kind), owner) };
+}
+
 fn properties_chord(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool) -> bool {
     let win = unsafe { GetKeyState(VK_LWIN.0 as i32) < 0 || GetKeyState(VK_RWIN.0 as i32) < 0 };
     let owned = crate::keys::lookup(vk, ctrl, shift, alt, win).is_some();

@@ -480,6 +480,152 @@ pub(crate) unsafe fn background_menu_for(folder: &IShellFolder, owner: HWND) -> 
     folder.CreateViewObject::<IContextMenu>(owner).ok()
 }
 
+/// Invoke `undo` or `redo` on the pane's hosted Explorer view.
+///
+/// `IShellFolder::CreateViewObject(IID_IContextMenu)` is the folder item menu
+/// and has no undo row. A view that was never given a window lists the verb
+/// and then ignores the command. The browser's current view is the menu
+/// Explorer uses. On this machine `lpVerb = "undo"` returns
+/// `ERROR_NO_ASSOCIATION`; the command id of the row whose canonical verb is
+/// `undo` or `redo` runs the shell stack, including its confirmation dialog.
+/// `verb` is that canonical name. False when the view has no such row.
+pub(crate) unsafe fn invoke_background_verb(pane: usize, verb: &str, owner: HWND) -> bool {
+    let path = crate::app::app(|app| app.s.paths.get(pane).cloned().unwrap_or_default());
+    if path.is_empty() {
+        return false;
+    }
+    // The pane's own view is kept at an empty rectangle while the drawn list
+    // is up, and that view ignores the undo command. A browser created for
+    // this call, the same shape Explorer uses, runs it. The window sits off
+    // screen. `lpVerb = "undo"` is not accepted here; the command id is.
+    let Ok(hwnd) = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        w!("Static"),
+        w!("maguro-undo"),
+        WS_OVERLAPPEDWINDOW,
+        -2400,
+        -2400,
+        640,
+        480,
+        None,
+        None,
+        None,
+        None,
+    ) else {
+        return false;
+    };
+    let mut host = UndoHost { hwnd, eb: None };
+    let Ok(eb) = CoCreateInstance::<_, IExplorerBrowser>(&ExplorerBrowser, None, CLSCTX_ALL) else { return false };
+    let rc = RECT { left: 0, top: 0, right: 640, bottom: 480 };
+    let fs = FOLDERSETTINGS { ViewMode: 4, fFlags: 0 };
+    if eb.Initialize(host.hwnd, &rc, Some(&fs)).is_err() {
+        return false;
+    }
+    host.eb = Some(eb);
+    let eb = host.eb.as_ref().unwrap();
+    let item: IShellItem = match SHCreateItemFromParsingName(&HSTRING::from(path.as_str()), None) {
+        Ok(item) => item,
+        Err(_) => return false,
+    };
+    if eb.BrowseToObject(&item, 0).is_err() {
+        return false;
+    }
+    pump_for(std::time::Duration::from_millis(700));
+    let Ok(sv) = eb.GetCurrentView::<IShellView>() else { return false };
+    let Ok(cm) = sv.GetItemObject::<IContextMenu>(SVGIO_BACKGROUND) else { return false };
+    let _ = IUnknown_SetSite(&cm, &sv);
+    let Ok(menu) = CreatePopupMenu() else {
+        let _ = IUnknown_SetSite(&cm, None);
+        return false;
+    };
+    let queried = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL);
+    let offset = if queried.is_ok() { verb_offset(&cm, menu, verb) } else { None };
+    let ok = match offset {
+        Some(offset) => {
+            let info = CMINVOKECOMMANDINFOEX {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                hwnd: owner,
+                lpVerb: PCSTR(offset as *const u8),
+                nShow: SW_SHOWNORMAL.0 as i32,
+                ..Default::default()
+            };
+            cm.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO).is_ok()
+        }
+        None => false,
+    };
+    let _ = DestroyMenu(menu);
+    let _ = IUnknown_SetSite(&cm, None);
+    drop(host);
+    ok
+}
+
+struct UndoHost {
+    hwnd: HWND,
+    eb: Option<IExplorerBrowser>,
+}
+
+impl Drop for UndoHost {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(eb) = self.eb.take() {
+                let _ = eb.Destroy();
+            }
+            if !self.hwnd.0.is_null() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+fn pump_for(limit: std::time::Duration) {
+    let start = std::time::Instant::now();
+    while start.elapsed() < limit {
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+const VERB_CMD_FIRST: u32 = 1;
+
+unsafe fn verb_offset(cm: &IContextMenu, menu: HMENU, verb: &str) -> Option<usize> {
+    let count = GetMenuItemCount(Some(menu));
+    if count <= 0 {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for index in 0..count as u32 {
+        let id = GetMenuItemID(menu, index as i32);
+        if !(VERB_CMD_FIRST..=0x7FFF).contains(&(id as u32)) {
+            continue;
+        }
+        let offset = (id as u32 - VERB_CMD_FIRST) as usize;
+        rows.push((verb_text(cm, offset), offset));
+    }
+    let names: Vec<&str> = rows.iter().map(|(text, _)| text.as_str()).collect();
+    let kind = if verb.eq_ignore_ascii_case("redo") {
+        crate::pane::native::undo::UndoKind::Redo
+    } else {
+        crate::pane::native::undo::UndoKind::Undo
+    };
+    let want = crate::pane::native::undo::chosen_verb(&names, kind)?;
+    rows.into_iter().find(|(text, _)| crate::pane::native::undo::is_verb(text, want)).map(|(_, offset)| offset)
+}
+
+unsafe fn verb_text(cm: &IContextMenu, offset: usize) -> String {
+    let mut buf = [0u16; 80];
+    if cm.GetCommandString(offset, GCS_VERBW, None, PSTR(buf.as_mut_ptr() as *mut u8), buf.len() as u32).is_err() {
+        return String::new();
+    }
+    let end = buf.iter().position(|&unit| unit == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
 #[cfg(test)]
 mod tests {
     /// Source paths, relative to `src/`, that may name the Explorer view.

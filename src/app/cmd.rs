@@ -52,11 +52,18 @@ pub(crate) unsafe fn new_file(i: usize) {
     let base = app(|a| if a.s.new_name.trim().is_empty() { default_new_name() } else { a.s.new_name.clone() });
     let name = fresh_file(&base, |n| Path::new(&dir).join(n).exists());
     let full = Path::new(&dir).join(&name);
-    if std::fs::OpenOptions::new().write(true).create_new(true).open(&full).is_err() {
+    let native = crate::pane::native::showing(i);
+    // The drawn list's new text file is an undoable shell item. The shell list
+    // still creates the empty file directly.
+    let created_ok = if native {
+        run_new_item(&dir, &name, false).is_ok()
+    } else {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&full).is_ok()
+    };
+    if !created_ok {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
-    let native = crate::pane::native::showing(i);
     if native {
         let created = full.to_string_lossy().into_owned();
         crate::pane::native::clip::note_created(std::slice::from_ref(&created));
