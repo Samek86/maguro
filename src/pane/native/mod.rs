@@ -31,6 +31,7 @@ mod stars;
 mod a11y;
 mod ime;
 mod open;
+mod props;
 mod paint;
 mod rename_chars;
 mod rename_click;

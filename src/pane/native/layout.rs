@@ -1075,19 +1075,21 @@ mod tests {
             include_str!("drag_scroll.rs"),
             include_str!("filedrop.rs"),
         );
-        // Four one-shot timers, and none is a repaint clock. The rubber band
+        // Five one-shot timers, and none is a repaint clock. The rubber band
         // is killed in its handler and armed again only while the button is
         // down. Slow-click rename is killed in its handler and on every cancel.
         // The rename balloon is armed when an invalid character is rejected and
         // killed when the tip hides. OLE drag autoscroll is killed in its
-        // handler and on leave, drop, hide, and folder change. Count the calls,
-        // not a comment that names the API.
+        // handler and on leave, drop, hide, and folder change. Properties arms
+        // one raise after the sheet call and kills it in the handler. Count the
+        // calls, not a comment that names the API.
         let timers: Vec<_> = src.lines().filter(|line| line.contains("SetTimer(")).collect();
-        assert_eq!(timers.len(), 4, "unexpected SetTimer:\n{}", timers.join("\n"));
+        assert_eq!(timers.len(), 5, "unexpected SetTimer:\n{}", timers.join("\n"));
         assert!(timers.iter().any(|line| line.contains("BAND_TIMER")), "band autoscroll missing:\n{}", timers.join("\n"));
         assert!(timers.iter().any(|line| line.contains("RENAME_TIMER")), "slow-click rename missing:\n{}", timers.join("\n"));
         assert!(timers.iter().any(|line| line.contains("TIP_TIMER")), "rename balloon missing:\n{}", timers.join("\n"));
         assert!(timers.iter().any(|line| line.contains("DRAG_SCROLL_TIMER")), "drag autoscroll missing:\n{}", timers.join("\n"));
+        assert!(timers.iter().any(|line| line.contains("PROPS_TIMER")), "properties raise missing:\n{}", timers.join("\n"));
     }
 
     fn box_at(dpi: i32, client_w: i32, client_h: i32) -> ScrollBox {
