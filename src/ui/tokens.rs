@@ -148,7 +148,7 @@ pub(crate) const LIST_ROW_DIP: i32 = 28;
 /// Horizontal padding inside a row or header cell, DIP.
 pub(crate) const LIST_PAD_X_DIP: i32 = 12;
 /// Gap between the stock icon and the file name, DIP.
-pub(crate) const LIST_ICON_GAP_DIP: i32 = 8;
+pub(crate) const LIST_ICON_GAP_DIP: i32 = 10;
 /// How far a row invalidation grows past the row, DIP. Covers the rounded edge.
 pub(crate) const LIST_INFLATE_DIP: i32 = 2;
 /// Icon-label and details-header em size, DIP. The native list does not add
@@ -162,6 +162,20 @@ pub(crate) const LIST_SEL_BAR_DIP: i32 = 3;
 pub(crate) const LIST_BG_LIGHT: u32 = 0xFFFFFF;
 /// List surface, dark `#202020`.
 pub(crate) const LIST_BG_DARK: u32 = 0x202020;
+/// Date, Type, and Size text, light `#6D6D6D`.
+///
+/// Hosted Explorer list, Windows 10, 96 DPI. The stem of a non-selected row
+/// is `#6D6D6D`, and a selected row (focused or not) keeps that stem. Name
+/// text stays black. The old secondary token [`SUB_LIGHT`] is warmer and is
+/// not this colour.
+pub(crate) const LIST_COLUMN_LIGHT: u32 = 0x6D6D6D;
+/// Date, Type, and Size text, dark `#DEDEDE`. Name text on that list is white.
+pub(crate) const LIST_COLUMN_DARK: u32 = 0xDEDEDE;
+/// Large-icon tile edge. A `.txt` tile on the hosted list is about `#E2E2E2`
+/// along the top and left; the right edge measured `#DFDFDF`.
+pub(crate) const LIST_TILE_EDGE: u32 = 0xE2E2E2;
+/// Large-icon tile fill, `#FFFFFF`.
+pub(crate) const LIST_TILE_FILL: u32 = 0xFFFFFF;
 /// Row hover, light `#E5F3FF`. Measured on the embedded Explorer list.
 pub(crate) const LIST_HOVER_LIGHT: u32 = 0xE5F3FF;
 /// Row hover, dark `#202020`. An unselected row on the embedded list stays the background.
@@ -379,13 +393,17 @@ mod tests {
         assert_eq!(LIST_RADIUS_DIP, 5);
         assert_eq!(LIST_ROW_DIP, 28);
         assert_eq!(LIST_PAD_X_DIP, 12);
-        assert_eq!(LIST_ICON_GAP_DIP, 8);
+        assert_eq!(LIST_ICON_GAP_DIP, 10);
         assert_eq!(LIST_INFLATE_DIP, 2);
         assert_eq!(LIST_FONT_BODY, 13);
         assert_eq!(LIST_FONT_META, 12);
         assert_eq!(LIST_SEL_BAR_DIP, 3);
         assert_eq!(LIST_BG_LIGHT, 0xFFFFFF);
         assert_eq!(LIST_BG_DARK, 0x202020);
+        assert_eq!(LIST_COLUMN_LIGHT, 0x6D6D6D);
+        assert_eq!(LIST_COLUMN_DARK, 0xDEDEDE);
+        assert_eq!(LIST_TILE_EDGE, 0xE2E2E2);
+        assert_eq!(LIST_TILE_FILL, 0xFFFFFF);
         assert_eq!(LIST_HOVER_LIGHT, 0xE5F3FF);
         assert_eq!(LIST_HOVER_DARK, 0x202020);
         assert_eq!(LIST_HEADER_HOVER_LIGHT, 0xF3F1EC);

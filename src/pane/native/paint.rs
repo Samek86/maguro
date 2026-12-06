@@ -12,10 +12,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontFace, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_GLYPH_METRICS, DWRITE_GLYPH_RUN,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_GDI_CLASSIC, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
@@ -24,10 +25,13 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FO
 use super::textcache::{self, TextCache};
 use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
 use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHSTOCKICONINFO, SHGSI_ICON, SHGSI_SMALLICON, SIID_DOCNOASSOC, SIID_FOLDER};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, DrawIconEx, SystemParametersInfoW, DI_NORMAL, HICON, SPI_GETFONTSMOOTHING, SPI_GETFONTSMOOTHINGTYPE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
 
 use super::layout::{
-    col_index, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, shown_left, shown_width, sort_chevron, sort_chevron_stroke, ListColors,
+    col_index, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, shown_left, shown_width, sort_chevron, sort_chevron_stroke, text_smooth, ListColors, TextSmooth,
     PxRect, RowLook,
 };
 use crate::{px, LIST_FONT_BODY, LIST_FONT_META, LIST_SEL_BAR_DIP};
@@ -149,6 +153,8 @@ pub(crate) struct Renderer {
     bg: ID2D1SolidColorBrush,
     header: ID2D1SolidColorBrush,
     text: ID2D1SolidColorBrush,
+    /// Date, Type, and Size. [`ListColors::column`].
+    column: ID2D1SolidColorBrush,
     sub: ID2D1SolidColorBrush,
     line: ID2D1SolidColorBrush,
     hover: ID2D1SolidColorBrush,
@@ -163,6 +169,9 @@ pub(crate) struct Renderer {
     header_text: ID2D1SolidColorBrush,
     sort_mark: ID2D1SolidColorBrush,
     header_rule: ID2D1SolidColorBrush,
+    /// White back plate and its 1 px edge. Large icons only.
+    plate: ID2D1SolidColorBrush,
+    plate_edge: ID2D1SolidColorBrush,
     folder: Option<ID2D1Bitmap>,
     file: Option<ID2D1Bitmap>,
     /// Generic shell placeholders at the icon-view size. Keyed by (folder, px).
@@ -366,6 +375,47 @@ fn d2d_factory() -> &'static ID2D1Factory {
     })
 }
 
+fn read_smooth() -> TextSmooth {
+    unsafe {
+        let mut enabled = 0i32;
+        let mut kind = 0u32;
+        let flags = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+        let on = SystemParametersInfoW(SPI_GETFONTSMOOTHING, 0, Some(&mut enabled as *mut i32 as *mut _), flags).is_ok();
+        let typed = SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0, Some(&mut kind as *mut u32 as *mut _), flags).is_ok();
+        if on && typed {
+            text_smooth(enabled != 0, kind)
+        } else {
+            TextSmooth::ClearType
+        }
+    }
+}
+
+fn apply_text_mode(target: &ID2D1HwndRenderTarget, hwnd: HWND, dark: bool) {
+    // ClearType fringes on a dark fill stay coloured. The embedded list's dark
+    // text is grayscale, so a dark list drops to grayscale even when the system
+    // ClearType switch is on.
+    let mode = match read_smooth() {
+        TextSmooth::Off => D2D1_TEXT_ANTIALIAS_MODE_ALIASED,
+        TextSmooth::Gray => D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+        TextSmooth::ClearType if dark => D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+        TextSmooth::ClearType => D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    };
+    unsafe { target.SetTextAntialiasMode(mode) };
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_invalid() {
+        return;
+    }
+    if let Ok(params) = unsafe { dw_factory().CreateMonitorRenderingParams(monitor) } {
+        unsafe { target.SetTextRenderingParams(&params) };
+    }
+}
+
+/// GDI-classic metrics. The embedded list's glyph advances match hinted
+/// integer-ish advances, and the stems are darker than natural-mode ClearType.
+fn gdi_layout(units: &[u16], format: &IDWriteTextFormat, width: f32, height: f32) -> windows::core::Result<IDWriteTextLayout> {
+    unsafe { dw_factory().CreateGdiCompatibleTextLayout(units, format, width, height, 1.0, None, false) }
+}
+
 fn dw_factory() -> &'static IDWriteFactory {
     static F: OnceLock<IDWriteFactory> = OnceLock::new();
     F.get_or_init(|| {
@@ -435,12 +485,14 @@ impl Renderer {
         super::timing::mark("hwnd_target_end");
         // 96 DPI makes one unit one physical pixel, the same space as InvalidateRect.
         unsafe { target.SetDpi(96.0, 96.0) };
+        apply_text_mode(&target, hwnd, colors.bg == crate::LIST_BG_DARK);
         super::timing::mark("text_formats_begin");
         let formats = text_formats(dpi.max(96))?;
         super::timing::mark("text_formats_end");
         let bg = solid(&target, colors.bg)?;
         let header = solid(&target, colors.header)?;
         let text = solid(&target, colors.text)?;
+        let column = solid(&target, colors.column)?;
         let sub = solid(&target, colors.sub)?;
         let line = solid(&target, colors.line)?;
         let hover = solid(&target, colors.hover)?;
@@ -455,6 +507,8 @@ impl Renderer {
         let header_text = solid(&target, colors.header_text)?;
         let sort_mark = solid(&target, colors.sort_mark)?;
         let header_rule = solid(&target, colors.header_rule)?;
+        let plate = solid(&target, crate::LIST_TILE_FILL)?;
+        let plate_edge = solid(&target, crate::LIST_TILE_EDGE)?;
         let icon_px = crate::ui::px(dpi, 16).max(1) as u32;
         super::timing::mark("stock_icons_begin");
         let folder = stock_bitmap(&target, SIID_FOLDER, icon_px);
@@ -474,6 +528,7 @@ impl Renderer {
             bg,
             header,
             text,
+            column,
             sub,
             line,
             hover,
@@ -488,6 +543,8 @@ impl Renderer {
             header_text,
             sort_mark,
             header_rule,
+            plate,
+            plate_edge,
             folder,
             file,
             stocks: std::collections::HashMap::new(),
@@ -599,7 +656,7 @@ impl Renderer {
         }
         let format = self.role_format(role).clone();
         let units: Vec<u16> = text.encode_utf16().collect();
-        let layout = unsafe { dw_factory().CreateTextLayout(&units, &format, NATURAL_WIDTH as f32, 256.0) }.ok()?;
+        let layout = gdi_layout(&units, &format, NATURAL_WIDTH as f32, 256.0).ok()?;
         super::counters::note_text_layout();
         let width = layout_width(&layout);
         self.cache.insert(text, role as u8, NATURAL_WIDTH, layout, width);
@@ -628,6 +685,7 @@ impl Renderer {
         self.bg = solid(&self.target, colors.bg)?;
         self.header = solid(&self.target, colors.header)?;
         self.text = solid(&self.target, colors.text)?;
+        self.column = solid(&self.target, colors.column)?;
         self.sub = solid(&self.target, colors.sub)?;
         self.line = solid(&self.target, colors.line)?;
         self.hover = solid(&self.target, colors.hover)?;
@@ -654,6 +712,7 @@ impl Renderer {
             if self.recolor(colors).is_err() {
                 return false;
             }
+            apply_text_mode(&self.target, hwnd, colors.bg == crate::LIST_BG_DARK);
         }
         if w != self.w || h != self.h {
             let size = D2D_SIZE_U { width: w.max(1), height: h.max(1) };
@@ -890,9 +949,9 @@ impl Renderer {
             let bottom = top + frame.row_h;
             self.row_back(frame, row.look, row.focused, row.focus_live, top, bottom);
             self.cell(frame, top, Column::Name, row);
-            self.cell_str(frame, top, Column::DateModified, &row.date);
-            self.cell_str(frame, top, Column::Type, &row.kind);
-            self.cell_str(frame, top, Column::Size, &row.size);
+            self.cell_str(frame, top, Column::DateModified, &row.date, row);
+            self.cell_str(frame, top, Column::Type, &row.kind, row);
+            self.cell_str(frame, top, Column::Size, &row.size, row);
         }
     }
 
@@ -942,13 +1001,15 @@ impl Renderer {
         Some(bitmap)
     }
 
-    fn cell_str(&mut self, frame: &Frame, top: i32, column: Column, text: &str) {
+    fn cell_str(&mut self, frame: &Frame, top: i32, column: Column, text: &str, row: &RowPaint) {
         let Some(display) = frame.shown.iter().position(|item| *item == column) else { return };
         let i = col_index(column);
-        let left = shown_left(&frame.widths, &frame.shown, display) - frame.scroll_x + frame.pad_x;
-        let right = left + frame.widths[i] - frame.pad_x - frame.pad_x;
+        let origin = shown_left(&frame.widths, &frame.shown, display) - frame.scroll_x;
+        let (left, right) = super::layout::meta_text_span(origin, frame.widths[i], frame.dpi);
         let rect = d2rect(left as f32, top as f32, right as f32, (top + frame.row_h) as f32);
-        let brush = self.sub.clone();
+        let dark = self.colors.bg == crate::LIST_BG_DARK;
+        let ink = super::layout::column_text_color(dark, row.look, row.cut);
+        let brush = if ink == self.colors.text { self.text.clone() } else { self.column.clone() };
         self.draw_cached(text, role_for(column, false), rect, &brush);
     }
 
@@ -973,7 +1034,7 @@ impl Renderer {
         }
         let format = self.role_format(role).clone();
         let units: Vec<u16> = text.encode_utf16().collect();
-        let Ok(layout) = (unsafe { dw_factory().CreateTextLayout(&units, &format, max_w as f32, max_h) }) else {
+        let Ok(layout) = gdi_layout(&units, &format, max_w as f32, max_h) else {
             draw_units(&self.target, &units, &format, &rect, brush);
             return;
         };
@@ -1176,7 +1237,7 @@ impl Renderer {
             bidiLevel: 0,
         };
         unsafe {
-            let _ = self.target.DrawGlyphRun(origin, &glyph_run, brush, DWRITE_MEASURING_MODE_NATURAL);
+            let _ = self.target.DrawGlyphRun(origin, &glyph_run, brush, DWRITE_MEASURING_MODE_GDI_CLASSIC);
             let _face = core::mem::ManuallyDrop::into_inner(std::mem::replace(&mut glyph_run.fontFace, core::mem::ManuallyDrop::new(None)));
         }
         true
@@ -1184,18 +1245,29 @@ impl Renderer {
 
     fn draw_glyph(&mut self, frame: &Frame, row: &RowPaint, x: f32, y: f32, icon: i32) {
         let px = icon.max(1) as u32;
+        // The plate is decided after the thumbnail lookup. A photo that has
+        // pixels is not a file-icon tile. A folder never is.
+        let thumb = if row.thumb_w > 0 && row.thumb_h > 0 { self.thumb_bitmap(frame, row, px) } else { None };
+        let plated = frame.shell_icon == 96 && super::grid::large_tile_has_frame(row.dir, thumb.is_some());
+        if plated {
+            let rect = d2rect(x, y, x + icon as f32, y + icon as f32);
+            fill(&self.target, &rect, &self.plate);
+            hairline(&self.target, rect, &self.plate_edge);
+        }
         let mut drew = false;
-        if row.thumb_w > 0 && row.thumb_h > 0 {
-            if let Some(bitmap) = self.thumb_bitmap(frame, row, px) {
-                let place = super::thumbs::aspect_fit(row.thumb_w, row.thumb_h, px);
-                let left = x + place.x as f32;
-                let top = y + place.y as f32;
-                let dest = d2rect(left, top, left + place.w as f32, top + place.h as f32);
-                let opacity = super::icons::icon_opacity(row.hidden, row.cut);
-                unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
+        if let Some(bitmap) = thumb {
+            let place = super::thumbs::aspect_fit(row.thumb_w, row.thumb_h, px);
+            let left = x + place.x as f32;
+            let top = y + place.y as f32;
+            let dest = d2rect(left, top, left + place.w as f32, top + place.h as f32);
+            let opacity = super::icons::icon_opacity(row.hidden, row.cut);
+            unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
+            // Medium photos keep the line around the fitted bitmap. A large
+            // thumbnail has no tile and no extra stroke.
+            if !plated && frame.shell_icon != 96 {
                 hairline(&self.target, dest, &self.line);
-                drew = true;
             }
+            drew = true;
         }
         if !drew {
             let shell = if row.icon_ready { self.shell_bitmap(row.icon_index, row.icon_overlay, px) } else { None };
@@ -1345,10 +1417,11 @@ fn ascii_run(format: &IDWriteTextFormat, version: u64, font_px: f32) -> Option<A
         let mut glyphs = [0u16; 128];
         face.GetGlyphIndices(points.as_ptr(), 128, glyphs.as_mut_ptr()).ok()?;
         let mut designed = [DWRITE_GLYPH_METRICS::default(); 128];
-        face.GetDesignGlyphMetrics(glyphs.as_ptr(), 128, designed.as_mut_ptr(), false).ok()?;
+        face.GetGdiCompatibleGlyphMetrics(font_px, 1.0, None, false, glyphs.as_ptr(), 128, designed.as_mut_ptr(), false).ok()?;
         let scale = font_px / metrics.designUnitsPerEm as f32;
         let mut advances = [0f32; 128];
         for (i, metric) in designed.iter().enumerate() {
+            // GDI-compatible metrics are already in design units at `font_px`.
             advances[i] = metric.advanceWidth as f32 * scale;
         }
         Some(AsciiRun { face, glyphs, advances, ascent: metrics.ascent as f32 * scale, font_px, version })
@@ -1388,7 +1461,7 @@ fn draw_units(target: &ID2D1HwndRenderTarget, units: &[u16], format: &IDWriteTex
         return;
     }
     unsafe {
-        target.DrawText(units, format, rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        target.DrawText(units, format, rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_GDI_CLASSIC);
     }
 }
 
