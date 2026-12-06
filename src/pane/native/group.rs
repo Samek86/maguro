@@ -607,10 +607,16 @@ pub(crate) struct Flow {
     icon: Vec<i32>,
     pub columns: usize,
     pub cell_w: i32,
+    /// Tall icon row, or the uniform row. A short grouped row is below this.
     pub cell_h: i32,
     pub group_h: i32,
     /// Left inset of icon cells. Details stays 0. Icon groups use the same 14 DIP as the flat grid.
     pub origin_x: i32,
+    /// Per band, y of each icon row under that band's header, plus the grid
+    /// height at the end. Empty means every row is [`Flow::cell_h`].
+    row_y: Vec<Vec<i32>>,
+    /// Listing epoch this flow was built for. Zero until the window assigns it.
+    pub built: u64,
 }
 
 impl Flow {
@@ -624,6 +630,8 @@ impl Flow {
             cell_h: 1,
             group_h: HEADER_DIP,
             origin_x: 0,
+            row_y: Vec::new(),
+            built: 0,
         }
     }
 
@@ -633,6 +641,56 @@ impl Flow {
 
     pub(crate) fn content_h(&self) -> i32 {
         *self.icon.last().unwrap_or(&0)
+    }
+
+    /// True when every icon row uses [`Flow::cell_h`]. A mixed short/tall group does not blit.
+    pub(crate) fn uniform_icons(&self) -> bool {
+        let tall = self.cell_h;
+        self.row_y.iter().all(|tops| tops.len() < 2 || tops.windows(2).all(|pair| pair[1].saturating_sub(pair[0]) == tall))
+    }
+
+    pub(crate) fn item_h(&self, item: usize) -> i32 {
+        let Some(band) = self.band_of_item(item) else { return self.cell_h.max(1) };
+        let columns = self.columns.max(1);
+        let start = self.bands.get(band).map(|item| item.item_start as usize).unwrap_or(0);
+        let row = item.saturating_sub(start) / columns;
+        self.row_h_at(band, row)
+    }
+
+    fn row_h_at(&self, band: usize, row: usize) -> i32 {
+        if let Some(tops) = self.row_y.get(band) {
+            if tops.len() > row + 1 {
+                return tops[row + 1].saturating_sub(tops[row]).max(1);
+            }
+        }
+        self.cell_h.max(1)
+    }
+
+    fn row_y_at(&self, band: usize, row: usize) -> i32 {
+        if let Some(tops) = self.row_y.get(band) {
+            if let Some(y) = tops.get(row) {
+                return *y;
+            }
+        }
+        (row as i32).saturating_mul(self.cell_h.max(1))
+    }
+
+    fn row_index_at(&self, band: usize, local: i32) -> Option<usize> {
+        let tops = self.row_y.get(band)?;
+        if tops.len() < 2 || local < 0 {
+            return None;
+        }
+        let end = *tops.last().unwrap_or(&0);
+        if local >= end {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = tops.len() - 1;
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if tops[mid] <= local { lo = mid; } else { hi = mid; }
+        }
+        Some(lo)
     }
 
     pub(crate) fn place_details(&self, visual: usize) -> Place {
@@ -701,7 +759,12 @@ impl Flow {
             return Place::Miss;
         }
         let local = content - top - self.group_h;
-        let row = (local / self.cell_h) as usize;
+        let row = if self.row_y.get(band).is_some_and(|tops| tops.len() > 1) {
+            let Some(row) = self.row_index_at(band, local) else { return Place::Miss };
+            row
+        } else {
+            (local / self.cell_h) as usize
+        };
         let col = (local_x / self.cell_w.max(1)) as usize;
         if col >= self.columns {
             return Place::Miss;
@@ -723,7 +786,7 @@ impl Flow {
         let col = offset % self.columns;
         let row = offset / self.columns;
         let x = self.origin_x.saturating_add(col as i32 * self.cell_w.max(1));
-        let y = self.icon[band].saturating_add(self.group_h).saturating_add(row as i32 * self.cell_h);
+        let y = self.icon[band].saturating_add(self.group_h).saturating_add(self.row_y_at(band, row));
         Some((x, y))
     }
 
@@ -742,10 +805,11 @@ impl Flow {
             return clamp_scroll(y, self.content_h(), body);
         };
         let mut scroll = scroll.max(0);
+        let h = self.item_h(item);
         if y < scroll {
             scroll = y;
-        } else if y.saturating_add(self.cell_h) > scroll.saturating_add(body.max(0)) {
-            scroll = y.saturating_add(self.cell_h).saturating_sub(body.max(0));
+        } else if y.saturating_add(h) > scroll.saturating_add(body.max(0)) {
+            scroll = y.saturating_add(h).saturating_sub(body.max(0));
         }
         clamp_scroll(scroll, self.content_h(), body)
     }
@@ -766,12 +830,23 @@ impl Flow {
             if grid_top >= y1 || self.cell_h <= 0 || self.columns == 0 {
                 continue;
             }
-            let first = if y0 <= grid_top { 0 } else { ((y0 - grid_top) / self.cell_h) as usize };
-            let last_y = y1.min(bottom).saturating_sub(1);
-            if last_y < grid_top {
-                continue;
-            }
-            let last = ((last_y - grid_top) / self.cell_h) as usize;
+            let (first, last) = if self.row_y.get(index).is_some_and(|tops| tops.len() > 1) {
+                let local0 = if y0 <= grid_top { 0 } else { y0 - grid_top };
+                let local1 = y1.min(bottom).saturating_sub(grid_top).saturating_sub(1);
+                if local1 < 0 {
+                    continue;
+                }
+                let first = self.row_index_at(index, local0).unwrap_or(0);
+                let last = self.row_index_at(index, local1.max(0)).unwrap_or(0);
+                (first, last)
+            } else {
+                let first = if y0 <= grid_top { 0 } else { ((y0 - grid_top) / self.cell_h) as usize };
+                let last_y = y1.min(bottom).saturating_sub(1);
+                if last_y < grid_top {
+                    continue;
+                }
+                (first, ((last_y - grid_top) / self.cell_h) as usize)
+            };
             let start = band.item_start as usize + first.saturating_mul(self.columns);
             let end = band.item_start as usize + (last + 1).saturating_mul(self.columns);
             let end = end.min((band.item_start + band.item_len) as usize);
@@ -934,7 +1009,49 @@ pub(crate) fn layout(spec: GroupSpec, mut bands: Vec<Band>, collapsed: &HashSet<
         detail.push(rows);
         icon.push(y);
     }
-    Flow { bands, detail, icon, columns, cell_w, cell_h, group_h, origin_x: 0 }
+    Flow { bands, detail, icon, columns, cell_w, cell_h, group_h, origin_x: 0, row_y: Vec::new(), built: 0 }
+}
+
+/// Replace uniform icon rows with the flat grid's short/tall step.
+/// `lines` is indexed like the grouped item vector. A row is tall when any
+/// name in it wraps. Details lists leave `row_y` empty.
+pub(crate) fn assign_icon_rows(flow: &mut Flow, short_h: i32, tall_h: i32, lines: &[u8]) {
+    let short_h = short_h.max(1);
+    let tall_h = tall_h.max(short_h);
+    let columns = flow.columns.max(1);
+    let mut icon = Vec::with_capacity(flow.bands.len() + 1);
+    let mut row_y = Vec::with_capacity(flow.bands.len());
+    let mut y = 0i32;
+    icon.push(0);
+    for band in &flow.bands {
+        y = y.saturating_add(flow.group_h);
+        let mut tops = vec![0i32];
+        if !band.collapsed && band.item_len > 0 {
+            let rows = (band.item_len as usize).div_ceil(columns);
+            let mut at = 0i32;
+            for row in 0..rows {
+                let mut wrap = false;
+                for col in 0..columns {
+                    let off = row * columns + col;
+                    if off >= band.item_len as usize {
+                        break;
+                    }
+                    let index = band.item_start as usize + off;
+                    if lines.get(index).copied().unwrap_or(1) > 1 {
+                        wrap = true;
+                    }
+                }
+                at = at.saturating_add(if wrap { tall_h } else { short_h });
+                tops.push(at);
+            }
+            y = y.saturating_add(at);
+        }
+        row_y.push(tops);
+        icon.push(y);
+    }
+    flow.icon = icon;
+    flow.row_y = row_y;
+    flow.cell_h = tall_h;
 }
 
 /// Pixel shift for an icon-view scroll. `dy` follows the details blit: positive
@@ -947,7 +1064,7 @@ pub(crate) struct Shift {
 }
 
 pub(crate) fn icon_shift(flow: &Flow, old_y: i32, new_y: i32, body_h: i32, client_w: i32, inflate: i32) -> Option<Shift> {
-    if body_h <= 0 || client_w <= 0 {
+    if body_h <= 0 || client_w <= 0 || !flow.uniform_icons() {
         return None;
     }
     let dy = new_y.saturating_sub(old_y);
@@ -1352,5 +1469,28 @@ mod tests {
         assert_eq!(parse_spec("size-desc"), Some(spec(GroupKey::Size, GroupDir::Desc)));
         assert_eq!(parse_spec("date-modified"), Some(spec(GroupKey::Date, GroupDir::Asc)));
         assert_eq!(parse_spec("none"), Some(spec(GroupKey::None, GroupDir::Asc)));
+    }
+
+    #[test]
+    fn grouped_icon_rows_use_the_short_pitch_until_a_name_wraps() {
+        let bands = vec![Band { id: "a".into(), name: "A".into(), count: 6, item_start: 0, item_len: 6, collapsed: false, rank: 0 }];
+        let mut flow = layout(spec(GroupKey::Name, GroupDir::Asc), bands, &HashSet::new(), 3, 86, 114, 28);
+        // Row 0 fits. Item 3 wraps, so row 1 is the tall step.
+        assign_icon_rows(&mut flow, 69, 114, &[1, 1, 1, 2, 1, 1]);
+        assert_eq!(flow.item_origin(0), Some((0, 28)));
+        assert_eq!(flow.item_h(0), 69);
+        assert_eq!(flow.item_origin(3), Some((0, 28 + 69)));
+        assert_eq!(flow.item_h(3), 114);
+        assert_eq!(flow.item_origin(4), Some((86, 28 + 69)));
+        assert_eq!(flow.content_h(), 28 + 69 + 114);
+        assert_eq!(flow.icon_hit(10, 28 + 4, 0), Place::Item(0));
+        assert_eq!(flow.icon_hit(10, 28 + 69 + 4, 0), Place::Item(3));
+        assert_eq!(flow.icon_hit(86 + 4, 28 + 69 + 4, 0), Place::Item(4));
+        assert!(flow.icon_hit(10, 28 + 69 + 114 + 4, 0) != Place::Item(3));
+        assert!(!flow.uniform_icons());
+        assert_eq!(flow.items_in_y(28, 28 + 69), vec![0, 1, 2]);
+        assert_eq!(flow.items_in_y(28 + 69, 28 + 69 + 114), vec![3, 4, 5]);
+        // A uniform group still blits. A mixed one does not.
+        assert!(icon_shift(&flow, 0, 40, 400, 300, 2).is_none());
     }
 }

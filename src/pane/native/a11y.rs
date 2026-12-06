@@ -293,7 +293,7 @@ impl Book {
         if let Some(flow) = &self.flow {
             if !self.details {
                 if let Some((x, y_content)) = flow.item_origin(index) {
-                    return Rect { x: self.origin_x + x, y: self.origin_y + y_content - self.scroll_y, w: self.cell_w.max(0), h: self.cell_h.max(0) };
+                    return Rect { x: self.origin_x + x, y: self.origin_y + y_content - self.scroll_y, w: self.cell_w.max(0), h: flow.item_h(index).max(0) };
                 }
             } else if let Some(visual) = flow.detail_row_of_item(index) {
                 return Rect {

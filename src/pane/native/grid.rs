@@ -122,20 +122,43 @@ pub(crate) const GRID_ORIGIN_Y_DIP: i32 = 6;
 /// 48 px box ends and the 9 pt line starts 4 px later.
 pub(crate) const ICON_LABEL_GAP_DIP: i32 = 4;
 
-/// Cell pitch at 96 DPI: `(width, height)`.
+/// Minimum horizontal pitch at 96 DPI. Explorer's column count is
+/// `floor(usable / min)` and the pitch is `usable / columns` (integer).
+/// Usable width is the list client minus the 14 px left inset. The native
+/// client already excludes a visible scrollbar; the embedded list paints the
+/// bar inside its client, so the same rule on that wider hwnd subtracts ~17.
 ///
-/// Horizontal pitch is fixed (Explorer tightened it by about 3 px on a
-/// narrower pane; that stretch is not copied). `height` is the two-line row.
-/// Medium and large use a shorter row when every name fits on one line; see
-/// [`row_pitch_dip`].
+/// Measured on this PC (96 DPI), embedded medium: pitch 80 at usable 400
+/// (5 columns), 75 at usable 150 (2), 89 at usable 447 (5), 86 at usable 260 (3).
+/// Large: pitch 133 at usable 400 (3 columns), 110 at usable 220 (2). The
+/// minimums below are what those widths divide by.
+pub(crate) const MEDIUM_MIN_DIP: i32 = 75;
+pub(crate) const LARGE_MIN_DIP: i32 = 107;
+
+/// `(columns, pitch)` for an icon grid. One column when the pane is narrower
+/// than `min_pitch`. The pitch is at least 1 and grows to fill `client_w`.
+pub(crate) fn icon_columns(client_w: i32, origin_x: i32, min_pitch: i32) -> (usize, i32) {
+    let min_pitch = min_pitch.max(1);
+    let usable = client_w.saturating_sub(origin_x.max(0));
+    if usable <= 0 {
+        return (1, min_pitch);
+    }
+    let columns = (usable / min_pitch).max(1);
+    let pitch = (usable / columns).max(1);
+    (columns as usize, pitch)
+}
+
+/// Cell pitch at 96 DPI: `(minimum width, two-line height)`.
+///
+/// Medium and large widths are minimums. [`layout`] stretches them. `height`
+/// is the two-line row. A shorter row is used when every name fits on one
+/// line; see [`row_pitch_dip`].
 pub(crate) fn cell_dip(mode: Mode) -> (i32, i32) {
     match mode {
         // One column in a ~460 px pane. 16 px icon, label to the right, 21 px pitch.
         Mode::Small => (308, super::layout::EXPLORER_ROW_DIP),
-        // 86 fits five columns in the 446 px list client. Explorer's pitch was
-        // 89 on a 461 px hosted window and 86 on a 291 px one.
-        Mode::Medium => (86, MEDIUM_TALL_DIP),
-        Mode::Large => (107, LARGE_TALL_DIP),
+        Mode::Medium => (MEDIUM_MIN_DIP, MEDIUM_TALL_DIP),
+        Mode::Large => (LARGE_MIN_DIP, LARGE_TALL_DIP),
         Mode::ExtraLarge => (271, 277),
         Mode::Details => (0, super::layout::EXPLORER_ROW_DIP),
     }
@@ -207,13 +230,18 @@ pub(crate) struct Grid {
 /// `rows` is `ceil(count / columns)`. Resize uses this again; the folder is not re-read.
 pub(crate) fn layout(mode: Mode, dpi: i32, client_w: i32, count: usize) -> Grid {
     let (w_dip, h_dip) = cell_dip(mode);
-    let cell_w = px(dpi, w_dip).max(1);
     let cell_h = px(dpi, h_dip).max(1);
     let icon_view = mode.is_icon();
     let origin_x = if icon_view { px(dpi, GRID_ORIGIN_X_DIP) } else { 0 };
     let origin_y = if icon_view { px(dpi, GRID_ORIGIN_Y_DIP) } else { 0 };
-    let inner = client_w.saturating_sub(origin_x);
-    let columns = if client_w <= 0 || inner <= 0 { 1 } else { (inner / cell_w).max(1) as usize };
+    let (columns, cell_w) = if matches!(mode, Mode::Medium | Mode::Large) {
+        icon_columns(client_w, origin_x, px(dpi, w_dip).max(1))
+    } else {
+        let cell_w = px(dpi, w_dip).max(1);
+        let inner = client_w.saturating_sub(origin_x);
+        let columns = if client_w <= 0 || inner <= 0 { 1 } else { (inner / cell_w).max(1) as usize };
+        (columns, cell_w)
+    };
     let rows = if count == 0 { 0 } else { count.div_ceil(columns) };
     let content_w = px(dpi, content_dip(mode)).clamp(1, cell_w);
     Grid { columns, rows, cell_w, cell_h, icon: px(dpi, mode.icon_dip()).max(1), lines: label_lines(mode), count, origin_x, origin_y, content_w }
@@ -1002,13 +1030,15 @@ mod tests {
         assert_eq!(layout(Mode::Small, 96, 360, 0).rows, 0);
 
         let medium = layout(Mode::Medium, 96, 800, 20);
-        assert_eq!((medium.cell_w, medium.cell_h, medium.icon, medium.lines, medium.content_w), (86, 114, 48, 2, 74));
-        assert_eq!(medium.columns, (800 - 14) / 86);
-        assert_eq!(medium.rows, 3);
+        // Usable 786, minimum 75 → 10 columns, pitch 78.
+        assert_eq!((medium.cell_w, medium.cell_h, medium.icon, medium.lines, medium.content_w), (78, 114, 48, 2, 74));
+        assert_eq!(medium.columns, 10);
+        assert_eq!(medium.rows, 2);
 
         let large = layout(Mode::Large, 96, 800, 11);
-        assert_eq!((large.cell_w, large.cell_h, large.icon, large.content_w), (107, 147, 96, 105));
-        assert_eq!(large.columns, (800 - 14) / 107);
+        // Usable 786, minimum 107 → 7 columns, pitch 112.
+        assert_eq!((large.cell_w, large.cell_h, large.icon, large.content_w), (112, 147, 96, 105));
+        assert_eq!(large.columns, 7);
         assert_eq!(large.rows, 2);
 
         let extra = layout(Mode::ExtraLarge, 96, 800, 5);
@@ -1017,11 +1047,12 @@ mod tests {
         assert_eq!(extra.rows, 3);
         assert_eq!(layout(Mode::ExtraLarge, 96, 1200, 5).columns, (1200 - 14) / 271);
 
-        // 461 px client, the measured pane: five medium columns, one extra-large column.
+        // 461 px client, no scrollbar in the width: usable 447, five columns at 89.
         let hosted = layout(Mode::Medium, 96, 461, 30);
         assert_eq!(hosted.columns, 5);
+        assert_eq!(hosted.cell_w, 89);
         assert_eq!(cell_rect(0, 0, &hosted, 461, 400).map(|r| (r.left, r.top)), Some((14, 6)));
-        assert_eq!(cell_rect(1, 0, &hosted, 461, 400).map(|r| r.left), Some(14 + 86));
+        assert_eq!(cell_rect(1, 0, &hosted, 461, 400).map(|r| r.left), Some(14 + 89));
         assert_eq!(hit_cell(14, 6, 0, &hosted), Some(0));
         assert_eq!(hit_cell(13, 6, 0, &hosted), None);
         assert_eq!(layout(Mode::ExtraLarge, 96, 461, 8).columns, 1);
@@ -1031,10 +1062,32 @@ mod tests {
         assert_eq!((hidpi.cell_w, hidpi.cell_h, hidpi.icon, hidpi.origin_x), (462, 31, 24, 21));
         assert_eq!(hidpi.columns, 1);
         let med_hi = layout(Mode::Medium, 144, 900, 4);
-        assert_eq!((med_hi.cell_w, med_hi.cell_h, med_hi.content_w, med_hi.origin_y), (129, 171, 111, 9));
+        // 75 DIP is 112 px. Usable 879 → 7 columns, pitch 125.
+        assert_eq!((med_hi.cell_w, med_hi.cell_h, med_hi.content_w, med_hi.origin_y), (125, 171, 111, 9));
+        assert_eq!(med_hi.columns, 7);
         assert_eq!(layout(Mode::Large, 144, 800, 4).icon, 144);
         assert_eq!(layout(Mode::ExtraLarge, 120, 2000, 3).icon, 320);
         assert_eq!(layout(Mode::Medium, 192, 400, 2).icon, 96);
+    }
+
+    #[test]
+    fn medium_and_large_pitch_follow_the_measured_explorer_widths() {
+        // Usable width is client minus the 14 px inset. The embedded hwnd is
+        // wider by the scrollbar it paints inside the client.
+        let medium = |usable: i32| icon_columns(usable + 14, 14, 75);
+        assert_eq!(medium(400), (5, 80));
+        assert_eq!(medium(150), (2, 75));
+        assert_eq!(medium(447), (5, 89));
+        assert_eq!(medium(260), (3, 86));
+        assert_eq!(medium(220), (2, 110));
+        assert_eq!(medium(130), (1, 130));
+        let large = |usable: i32| icon_columns(usable + 14, 14, 107);
+        assert_eq!(large(400), (3, 133));
+        assert_eq!(large(220), (2, 110));
+        assert_eq!(large(190), (1, 190));
+        // 144 DPI scales the minimum. 75 * 144 / 96 = 112.
+        assert_eq!(icon_columns(900, px(144, 14), px(144, 75)), (7, 125));
+        assert_eq!(icon_columns(800, px(144, 14), px(144, 107)).0 as i32, (800 - px(144, 14)) / px(144, 107));
     }
 
     #[test]
@@ -1173,7 +1226,7 @@ mod tests {
         assert_eq!(from_shell(6, 48), None);
         assert_eq!(from_shell(8, 32), None);
         assert_eq!(parse("Extra-Large"), Some(Mode::ExtraLarge));
-        assert_eq!(crate::LIST_ICON_GAP_DIP, 8);
+        assert_eq!(crate::LIST_ICON_GAP_DIP, 10);
         assert_eq!(crate::LIST_PAD_X_DIP, 12);
     }
 

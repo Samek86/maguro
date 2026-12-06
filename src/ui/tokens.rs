@@ -148,7 +148,7 @@ pub(crate) const LIST_ROW_DIP: i32 = 28;
 /// Horizontal padding inside a row or header cell, DIP.
 pub(crate) const LIST_PAD_X_DIP: i32 = 12;
 /// Gap between the stock icon and the file name, DIP.
-pub(crate) const LIST_ICON_GAP_DIP: i32 = 8;
+pub(crate) const LIST_ICON_GAP_DIP: i32 = 10;
 /// How far a row invalidation grows past the row, DIP. Covers the rounded edge.
 pub(crate) const LIST_INFLATE_DIP: i32 = 2;
 /// Icon-label and details-header em size, DIP. The native list does not add
@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(LIST_RADIUS_DIP, 5);
         assert_eq!(LIST_ROW_DIP, 28);
         assert_eq!(LIST_PAD_X_DIP, 12);
-        assert_eq!(LIST_ICON_GAP_DIP, 8);
+        assert_eq!(LIST_ICON_GAP_DIP, 10);
         assert_eq!(LIST_INFLATE_DIP, 2);
         assert_eq!(LIST_FONT_BODY, 13);
         assert_eq!(LIST_FONT_META, 12);

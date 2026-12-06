@@ -8,7 +8,7 @@ use super::model::{Column, Direction, SortSpec};
 use crate::{
     px, ACCENT, LINE_DARK, LINE_LIGHT, LIST_BG_DARK, LIST_BG_LIGHT, LIST_FONT_BODY, LIST_HEADER_HOVER_DARK, LIST_HEADER_HOVER_LIGHT, LIST_HOVER_DARK,
     LIST_HOVER_LIGHT, LIST_ICON_GAP_DIP, LIST_INFLATE_DIP, LIST_LINE_STRONG_DARK, LIST_LINE_STRONG_LIGHT, LIST_PAD_X_DIP, LIST_RADIUS_DIP, LIST_SEL_FOCUS_LIGHT,
-    LIST_SEL_HOT_LIGHT, LIST_SEL_IDLE_LIGHT, SUB_DARK, SUB_LIGHT, TEXT_DARK, TEXT_LIGHT,
+    LIST_SEL_HOT_LIGHT, LIST_SEL_IDLE_LIGHT, SUB_DARK, SUB_LIGHT, TEXT_DARK,
 };
 
 /// Colours for one theme. Fills match the embedded Explorer list on this PC.
@@ -72,7 +72,9 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
         ListColors {
             bg: LIST_BG_LIGHT,
             header: LIST_BG_LIGHT,
-            text: TEXT_LIGHT,
+            // Embedded Explorer draws list text in black. The app body colour
+            // (TEXT_LIGHT) is lighter; the measured CJK stem was about (3, 1, 9).
+            text: 0x000000,
             sub: SUB_LIGHT,
             line: LINE_LIGHT,
             line_strong: LIST_LINE_STRONG_LIGHT,
@@ -217,9 +219,29 @@ pub(crate) fn explorer_row_px(dpi: i32) -> i32 {
 
 /// Explorer file-name size in physical pixels. The shell list uses the icon
 /// title font, 9 pt (`dpi * 9 / 72`). At 96 DPI that is 12 px. Icon labels
-/// stay on [`LIST_FONT_BODY`].
+/// use the same size.
 pub(crate) fn explorer_font_px(dpi: i32) -> i32 {
     (dpi.max(96) * 9 / 72).max(1)
+}
+
+/// How the system asks text to be smoothed. `kind` is `SPI_GETFONTSMOOTHINGTYPE`:
+/// 1 is grayscale, 2 is ClearType. Smoothing off is aliased, which is what
+/// Explorer does when `SPI_GETFONTSMOOTHING` is false.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextSmooth {
+    Off,
+    Gray,
+    ClearType,
+}
+
+pub(crate) fn text_smooth(enabled: bool, kind: u32) -> TextSmooth {
+    if !enabled {
+        TextSmooth::Off
+    } else if kind == 2 {
+        TextSmooth::ClearType
+    } else {
+        TextSmooth::Gray
+    }
 }
 
 /// Empty-folder text, measured on the embedded Explorer list at 96 DPI.
@@ -1097,7 +1119,11 @@ mod tests {
         let dark = list_colors(true);
         assert_eq!(light.bg, LIST_BG_LIGHT);
         assert_eq!(light.header, LIST_BG_LIGHT);
-        assert_eq!(light.text, TEXT_LIGHT);
+        assert_eq!(light.text, 0x000000);
+        assert_eq!(text_smooth(false, 2), TextSmooth::Off);
+        assert_eq!(text_smooth(true, 1), TextSmooth::Gray);
+        assert_eq!(text_smooth(true, 2), TextSmooth::ClearType);
+        assert_eq!(text_smooth(true, 0), TextSmooth::Gray);
         assert_eq!(light.sub, SUB_LIGHT);
         assert_eq!(light.line, LINE_LIGHT);
         assert_eq!(light.line_strong, LIST_LINE_STRONG_LIGHT);

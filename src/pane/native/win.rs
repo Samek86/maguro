@@ -3588,19 +3588,39 @@ fn ensure_flow(hwnd: HWND, st: &mut State) {
     let m = metrics(st.dpi);
     let mut rc = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
-    let (columns, cell_w, cell_h, origin_x) = if st.icon() {
+    let (columns, cell_w, cell_h, origin_x, content_w) = if st.icon() {
         let grid = grid::layout(st.view, st.dpi, rc.right, st.rows.len().max(1));
-        (grid.columns, grid.cell_w, grid.cell_h, grid.origin_x)
+        (grid.columns, grid.cell_w, grid.cell_h, grid.origin_x, grid.content_w)
     } else {
-        (1, rc.right.max(1), m.row_h, 0)
+        (1, rc.right.max(1), m.row_h, 0, 0)
     };
     let group_h = crate::px(st.dpi, group::HEADER_DIP).max(1);
-    if st.flow.columns == columns && st.flow.cell_w == cell_w && st.flow.cell_h == cell_h && st.flow.group_h == group_h && st.flow.origin_x == origin_x {
+    let varied = st.icon() && matches!(st.view, Mode::Medium | Mode::Large);
+    if st.flow.columns == columns
+        && st.flow.cell_w == cell_w
+        && st.flow.cell_h == cell_h
+        && st.flow.group_h == group_h
+        && st.flow.origin_x == origin_x
+        && st.flow.built == st.layout_epoch
+    {
         return;
     }
+    let lines = if varied { icon_line_counts(st, content_w) } else { Vec::new() };
     let bands = std::mem::take(&mut st.flow.bands);
     st.flow = group::layout(st.group, bands, &st.collapsed, columns, cell_w, cell_h, group_h);
     st.flow.origin_x = origin_x;
+    if varied {
+        let (short_dip, tall_dip) = grid::row_pitch_dip(st.view);
+        group::assign_icon_rows(&mut st.flow, crate::px(st.dpi, short_dip), crate::px(st.dpi, tall_dip), &lines);
+    }
+    st.flow.built = st.layout_epoch;
+}
+
+fn icon_line_counts(st: &State, content_w: i32) -> Vec<u8> {
+    let Some(model) = st.model.as_ref() else {
+        return vec![1; st.rows.len()];
+    };
+    st.rows.iter().map(|&id| grid::name_lines(model.shown_units(id as usize), content_w, st.dpi)).collect()
 }
 
 fn relayout_group(hwnd: HWND, st: &mut State) {
@@ -3797,7 +3817,7 @@ fn grouped_icon_hits(hwnd: HWND, st: &State, rect: select::Rect) -> Vec<usize> {
     for index in st.flow.items_in_y(y0, y1) {
         let Some((x, y)) = st.flow.item_origin(index) else { continue };
         let top = y.saturating_sub(st.scroll_y);
-        let cell = select::Rect { left: x, top, right: x.saturating_add(g.grid.cell_w), bottom: top.saturating_add(g.grid.cell_h) };
+        let cell = select::Rect { left: x, top, right: x.saturating_add(g.grid.cell_w), bottom: top.saturating_add(st.flow.item_h(index)) };
         if rect.intersects(cell) {
             out.push(index);
         }
@@ -4384,7 +4404,9 @@ fn icon_cell_box(hwnd: HWND, st: &mut State, view: usize) -> Option<(i32, i32, i
     let g = icon_geom(hwnd, st);
     let (cell_x, cell_y, cell_h, lines) = if st.grouped() {
         let (ox, oy) = st.flow.item_origin(view)?;
-        (ox, oy.saturating_sub(st.scroll_y), g.grid.cell_h, g.grid.lines)
+        let h = st.flow.item_h(view);
+        let lines = if h < st.flow.cell_h { 1 } else { g.grid.lines };
+        (ox, oy.saturating_sub(st.scroll_y), h, lines)
     } else {
         let (w, h) = client_size(hwnd);
         let rect = g.rows.cell_rect(view, st.top, w, h)?;
@@ -5104,7 +5126,9 @@ fn name_edit_rect(hwnd: HWND, st: &State, view: usize, text_w: i32) -> Option<(i
         let g = icon_geom(hwnd, st);
         let (cell_x, cell_y, cell_h, lines) = if st.grouped() {
             let (x, y) = st.flow.item_origin(view)?;
-            (x, y.saturating_sub(st.scroll_y), g.grid.cell_h, g.grid.lines)
+            let h = st.flow.item_h(view);
+            let lines = if h < st.flow.cell_h { 1 } else { g.grid.lines };
+            (x, y.saturating_sub(st.scroll_y), h, lines)
         } else {
             let rect = g.rows.cell_rect(view, st.top, client_w, client_size(hwnd).1)?;
             (rect.left, rect.top, rect.bottom - rect.top, icon_label_lines(&g, view))
@@ -6658,7 +6682,7 @@ fn invalidate_rows(hwnd: HWND, rows: &[Option<usize>], why: &'static str) {
                 if st.grouped() {
                     if let Some((x, y)) = st.flow.item_origin(row) {
                         let top = y.saturating_sub(st.scroll_y).saturating_sub(inflate).max(0);
-                        let rect = PxRect { left: x.saturating_sub(inflate), top, right: x.saturating_add(g.grid.cell_w).saturating_add(inflate), bottom: y.saturating_sub(st.scroll_y).saturating_add(g.grid.cell_h).saturating_add(inflate) };
+                        let rect = PxRect { left: x.saturating_sub(inflate), top, right: x.saturating_add(g.grid.cell_w).saturating_add(inflate), bottom: y.saturating_sub(st.scroll_y).saturating_add(st.flow.item_h(row)).saturating_add(inflate) };
                         if !out.contains(&rect) {
                             out.push(rect);
                         }
@@ -7133,11 +7157,12 @@ fn paint(hwnd: HWND) {
             if all {
                 visible
             } else {
-                let cell = g.as_ref().map(|g| (g.grid.cell_w, g.grid.cell_h)).unwrap_or((1, 1));
+                let cell_w = g.as_ref().map(|g| g.grid.cell_w).unwrap_or(1);
                 visible.into_iter().filter(|&index| {
                     let Some((x, y)) = st.flow.item_origin(index) else { return false };
                     let top = y.saturating_sub(st.scroll_y);
-                    let band = RECT { left: x.max(0), top: top.max(0), right: x.saturating_add(cell.0).min(rc.right), bottom: top.saturating_add(cell.1).min(rc.bottom) };
+                    let h = st.flow.item_h(index);
+                    let band = RECT { left: x.max(0), top: top.max(0), right: x.saturating_add(cell_w).min(rc.right), bottom: top.saturating_add(h).min(rc.bottom) };
                     band.right > band.left && band.bottom > band.top && unsafe { RectInRegion(region, &band).as_bool() }
                 }).collect()
             }
@@ -7174,10 +7199,11 @@ fn paint(hwnd: HWND) {
             }
             for &row in &rows {
                 let rect = if st.grouped() && icon {
-                    let cell = g.as_ref().map(|g| (g.grid.cell_w, g.grid.cell_h)).unwrap_or((0, 0));
+                    let cell_w = g.as_ref().map(|g| g.grid.cell_w).unwrap_or(0);
                     st.flow.item_origin(row).map(|(x, y)| {
                         let top = y.saturating_sub(st.scroll_y).saturating_sub(m.inflate);
-                        PxRect { left: x.saturating_sub(m.inflate), top: top.max(0), right: x.saturating_add(cell.0).saturating_add(m.inflate), bottom: y.saturating_sub(st.scroll_y).saturating_add(cell.1).saturating_add(m.inflate) }
+                        let h = st.flow.item_h(row);
+                        PxRect { left: x.saturating_sub(m.inflate), top: top.max(0), right: x.saturating_add(cell_w).saturating_add(m.inflate), bottom: y.saturating_sub(st.scroll_y).saturating_add(h).saturating_add(m.inflate) }
                     })
                 } else if let Some(g) = g.as_ref() {
                     icon_dirty(&g.rows, row, st.top, rc.right, rc.bottom, m.inflate)
@@ -7326,8 +7352,10 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
         for &row in rows_to_draw {
             let (list_index, slot, placed, origin_x, origin_y, cell_h, lines) = if st.grouped() && st.icon() {
                 let Some((x, y)) = st.flow.item_origin(row) else { continue };
-                let lines = geom.as_ref().map(|g| g.grid.lines).unwrap_or(2);
-                (row, row, true, x, y.saturating_sub(st.scroll_y), st.flow.cell_h, lines)
+                let h = st.flow.item_h(row);
+                let full = geom.as_ref().map(|g| g.grid.lines).unwrap_or(2);
+                let lines = if h < st.flow.cell_h { 1 } else { full };
+                (row, row, true, x, y.saturating_sub(st.scroll_y), h, lines)
             } else if st.grouped() {
                 match st.flow.place_details(row) {
                     Place::Header(band) => {
@@ -7734,7 +7762,7 @@ fn item_center(hwnd: HWND, st: &State, index: usize) -> Option<(i32, i32)> {
         let (x, y) = st.flow.item_origin(index)?;
         let g = icon_geom(hwnd, st);
         let top = y.saturating_sub(st.scroll_y);
-        return Some((x + g.grid.cell_w / 2, top + g.grid.cell_h / 2));
+        return Some((x + g.grid.cell_w / 2, top + st.flow.item_h(index) / 2));
     }
     if st.icon() {
         let g = icon_geom(hwnd, st);
