@@ -10,6 +10,10 @@
 use super::layout::{reveal, scroll_paint, FullReason, PxRect, ScrollBox, ScrollPaint};
 use crate::{px, LIST_ROW_DIP};
 
+/// Keeps the shared 28 DIP tile token referenced. Small icons use the 21 px
+/// details pitch, not this tile.
+const _: i32 = LIST_ROW_DIP;
+
 /// One notch of a standard mouse wheel. High-resolution wheels add less.
 pub(crate) const WHEEL_NOTCH: i32 = 120;
 
@@ -105,18 +109,49 @@ pub(crate) fn take_notches(carry: &mut i32, delta: i32) -> i32 {
     notches
 }
 
-/// Cell size at 96 DPI: `(width, height)`.
-/// Small is a 28 DIP name tile. The others leave padding around the icon and two lines of 13 DIP text.
+/// Left and top of the icon grid at 96 DPI, inside the list client.
+///
+/// Hosted ItemsView (Windows 10 19045, 96 DPI) places the first item at
+/// x=14. The y=31 in that capture includes the 25 px details header the
+/// browser still paints above icon views; the grid itself starts 6 px under
+/// that band. Native icon view does not draw the details header, so the
+/// 6 px is the top inset.
+pub(crate) const GRID_ORIGIN_X_DIP: i32 = 14;
+pub(crate) const GRID_ORIGIN_Y_DIP: i32 = 6;
+/// Gap between the icon box and the label. Measured on medium icons: the
+/// 48 px box ends and the 9 pt line starts 4 px later.
+pub(crate) const ICON_LABEL_GAP_DIP: i32 = 4;
+
+/// Cell pitch at 96 DPI: `(width, height)`.
+///
+/// Horizontal pitch is fixed (Explorer tightened it by about 3 px on a
+/// narrower pane; that stretch is not copied). Vertical pitch is the
+/// two-line row. Explorer packs a row of one-line names shorter (medium 69,
+/// large 117) and grows only the row that wraps. A fixed two-line row keeps
+/// scroll, hit-testing, and the blit on one pitch, and a wrapped name does
+/// not run into the next icon.
 pub(crate) fn cell_dip(mode: Mode) -> (i32, i32) {
     match mode {
-        Mode::Small => (180, LIST_ROW_DIP),
-        // 8 pad + 48 icon + 6 gap + 32 text + 10 pad.
-        Mode::Medium => (96, 104),
-        // 8 pad + 96 icon + 6 gap + 32 text + 18 pad.
-        Mode::Large => (144, 160),
-        // 8 pad + 256 icon + 8 gap + 36 text + 16 pad.
-        Mode::ExtraLarge => (272, 324),
+        // One column in a ~460 px pane. 16 px icon, label to the right, 21 px pitch.
+        Mode::Small => (308, super::layout::EXPLORER_ROW_DIP),
+        // 86 fits five columns in the 446 px list client. Explorer's pitch was
+        // 89 on a 461 px hosted window and 86 on a 291 px one.
+        Mode::Medium => (86, 114),
+        Mode::Large => (107, 147),
+        Mode::ExtraLarge => (271, 277),
         Mode::Details => (0, super::layout::EXPLORER_ROW_DIP),
+    }
+}
+
+/// Selection width at 96 DPI. Left-aligned in the cell. The rest of the pitch
+/// is the gap before the next item. Height is the cell height.
+pub(crate) fn content_dip(mode: Mode) -> i32 {
+    match mode {
+        Mode::Small => 308,
+        Mode::Medium => 74,
+        Mode::Large => 105,
+        Mode::ExtraLarge => 271,
+        Mode::Details => 0,
     }
 }
 
@@ -146,6 +181,10 @@ pub(crate) struct Grid {
     pub icon: i32,
     pub lines: u8,
     pub count: usize,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    /// Selection and label width. Left-aligned in the cell, no wider than `cell_w`.
+    pub content_w: i32,
 }
 
 /// Columns from the client width. A window narrower than one cell still has one column.
@@ -154,9 +193,14 @@ pub(crate) fn layout(mode: Mode, dpi: i32, client_w: i32, count: usize) -> Grid 
     let (w_dip, h_dip) = cell_dip(mode);
     let cell_w = px(dpi, w_dip).max(1);
     let cell_h = px(dpi, h_dip).max(1);
-    let columns = if client_w <= 0 { 1 } else { (client_w / cell_w).max(1) as usize };
+    let icon_view = mode.is_icon();
+    let origin_x = if icon_view { px(dpi, GRID_ORIGIN_X_DIP) } else { 0 };
+    let origin_y = if icon_view { px(dpi, GRID_ORIGIN_Y_DIP) } else { 0 };
+    let inner = client_w.saturating_sub(origin_x);
+    let columns = if client_w <= 0 || inner <= 0 { 1 } else { (inner / cell_w).max(1) as usize };
     let rows = if count == 0 { 0 } else { count.div_ceil(columns) };
-    Grid { columns, rows, cell_w, cell_h, icon: px(dpi, mode.icon_dip()).max(1), lines: label_lines(mode), count }
+    let content_w = px(dpi, content_dip(mode)).clamp(1, cell_w);
+    Grid { columns, rows, cell_w, cell_h, icon: px(dpi, mode.icon_dip()).max(1), lines: label_lines(mode), count, origin_x, origin_y, content_w }
 }
 
 pub(crate) fn cell_of(index: usize, columns: usize) -> (usize, usize) {
@@ -344,7 +388,12 @@ fn item_on_row(row: usize, col: usize, columns: usize, count: usize) -> usize {
 }
 
 pub(crate) fn hit_cell(x: i32, y: i32, top: usize, g: &Grid) -> Option<usize> {
-    if x < 0 || y < 0 || g.cell_w <= 0 || g.cell_h <= 0 || g.count == 0 || g.columns == 0 {
+    if g.cell_w <= 0 || g.cell_h <= 0 || g.count == 0 || g.columns == 0 {
+        return None;
+    }
+    let x = x.saturating_sub(g.origin_x);
+    let y = y.saturating_sub(g.origin_y);
+    if x < 0 || y < 0 {
         return None;
     }
     let col = (x / g.cell_w) as usize;
@@ -366,11 +415,11 @@ pub(crate) fn cell_rect(index: usize, top: usize, g: &Grid, client_w: i32, clien
     if row < top_row {
         return None;
     }
-    let y = (row - top_row) as i32 * g.cell_h;
+    let y = g.origin_y + (row - top_row) as i32 * g.cell_h;
     if y >= client_h {
         return None;
     }
-    let x = col as i32 * g.cell_w;
+    let x = g.origin_x + col as i32 * g.cell_w;
     if x >= client_w {
         return None;
     }
@@ -495,33 +544,46 @@ mod tests {
     #[test]
     fn columns_and_rows_follow_width_and_dpi() {
         let small = layout(Mode::Small, 96, 800, 10);
-        assert_eq!((small.cell_w, small.cell_h, small.icon), (180, 28, 16));
-        assert_eq!(small.columns, 4);
-        assert_eq!(small.rows, 3);
+        assert_eq!((small.cell_w, small.cell_h, small.icon), (308, 21, 16));
+        assert_eq!(small.origin_x, 14);
+        assert_eq!((800 - 14) / 308, 2);
+        assert_eq!(small.columns, 2);
+        assert_eq!(small.rows, 5);
         assert_eq!(layout(Mode::Small, 96, 179, 10).columns, 1);
         assert_eq!(layout(Mode::Small, 96, 360, 1).rows, 1);
         assert_eq!(layout(Mode::Small, 96, 360, 0).rows, 0);
 
         let medium = layout(Mode::Medium, 96, 800, 20);
-        assert_eq!((medium.cell_w, medium.cell_h, medium.icon, medium.lines), (96, 104, 48, 2));
-        assert_eq!(medium.columns, 8);
+        assert_eq!((medium.cell_w, medium.cell_h, medium.icon, medium.lines, medium.content_w), (86, 114, 48, 2, 74));
+        assert_eq!(medium.columns, (800 - 14) / 86);
         assert_eq!(medium.rows, 3);
 
         let large = layout(Mode::Large, 96, 800, 11);
-        assert_eq!((large.cell_w, large.cell_h, large.icon), (144, 160, 96));
-        assert_eq!(large.columns, 5);
-        assert_eq!(large.rows, 3);
+        assert_eq!((large.cell_w, large.cell_h, large.icon, large.content_w), (107, 147, 96, 105));
+        assert_eq!(large.columns, (800 - 14) / 107);
+        assert_eq!(large.rows, 2);
 
         let extra = layout(Mode::ExtraLarge, 96, 800, 5);
-        assert_eq!((extra.cell_w, extra.cell_h, extra.icon), (272, 324, 256));
+        assert_eq!((extra.cell_w, extra.cell_h, extra.icon), (271, 277, 256));
         assert_eq!(extra.columns, 2);
         assert_eq!(extra.rows, 3);
-        assert_eq!(layout(Mode::ExtraLarge, 96, 1200, 5).columns, 4);
+        assert_eq!(layout(Mode::ExtraLarge, 96, 1200, 5).columns, (1200 - 14) / 271);
 
-        // 144 DPI scales the 180 DIP tile to 270 px. 800 / 270 is 2 columns.
+        // 461 px client, the measured pane: five medium columns, one extra-large column.
+        let hosted = layout(Mode::Medium, 96, 461, 30);
+        assert_eq!(hosted.columns, 5);
+        assert_eq!(cell_rect(0, 0, &hosted, 461, 400).map(|r| (r.left, r.top)), Some((14, 6)));
+        assert_eq!(cell_rect(1, 0, &hosted, 461, 400).map(|r| r.left), Some(14 + 86));
+        assert_eq!(hit_cell(14, 6, 0, &hosted), Some(0));
+        assert_eq!(hit_cell(13, 6, 0, &hosted), None);
+        assert_eq!(layout(Mode::ExtraLarge, 96, 461, 8).columns, 1);
+
+        // 144 DPI. 308*144/96 = 462, 21*144/96 = 31, origin 21. One column in 800 px.
         let hidpi = layout(Mode::Small, 144, 800, 10);
-        assert_eq!((hidpi.cell_w, hidpi.cell_h, hidpi.icon), (270, 42, 24));
-        assert_eq!(hidpi.columns, 2);
+        assert_eq!((hidpi.cell_w, hidpi.cell_h, hidpi.icon, hidpi.origin_x), (462, 31, 24, 21));
+        assert_eq!(hidpi.columns, 1);
+        let med_hi = layout(Mode::Medium, 144, 900, 4);
+        assert_eq!((med_hi.cell_w, med_hi.cell_h, med_hi.content_w, med_hi.origin_y), (129, 171, 111, 9));
         assert_eq!(layout(Mode::Large, 144, 800, 4).icon, 144);
         assert_eq!(layout(Mode::ExtraLarge, 120, 2000, 3).icon, 320);
         assert_eq!(layout(Mode::Medium, 192, 400, 2).icon, 96);

@@ -95,6 +95,8 @@ pub(super) struct Live {
     pub icon_columns: usize,
     pub cell_w: i32,
     pub cell_h: i32,
+    pub grid_x: i32,
+    pub grid_y: i32,
     pub flow: Option<Flow>,
 }
 
@@ -141,6 +143,8 @@ struct Book {
     icon_columns: usize,
     cell_w: i32,
     cell_h: i32,
+    grid_x: i32,
+    grid_y: i32,
     flow: Option<Flow>,
 }
 
@@ -197,6 +201,8 @@ impl Book {
             icon_columns: live.icon_columns.max(1),
             cell_w: live.cell_w,
             cell_h: live.cell_h,
+            grid_x: live.grid_x,
+            grid_y: live.grid_y,
             flow: live.flow,
         }
     }
@@ -469,6 +475,9 @@ impl Book {
             icon: 1,
             lines: 1,
             count: self.len(),
+            origin_x: self.grid_x,
+            origin_y: self.grid_y,
+            content_w: self.cell_w.max(1),
         };
         grid::hit_cell(x, y, self.top, &grid).map(Child::Item)
     }
@@ -593,6 +602,8 @@ fn empty_book() -> Book {
         icon_columns: 1,
         cell_w: 0,
         cell_h: 0,
+        grid_x: 0,
+        grid_y: 0,
         flow: None,
     }
 }
@@ -1560,6 +1571,8 @@ mod tests {
             icon_columns: 1,
             cell_w: 800,
             cell_h: 21,
+            grid_x: 0,
+            grid_y: 0,
             flow: None,
         }
     }

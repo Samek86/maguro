@@ -3731,7 +3731,7 @@ fn band_ids(hwnd: HWND, st: &State, rect: select::Rect) -> Vec<u32> {
         })
     } else if st.icon() {
         let g = icon_geom(hwnd, st);
-        select::icon_hits(st.top, g.grid.columns, g.grid.cell_w, g.grid.cell_h, st.rows.len(), rect)
+        select::icon_hits(st.top, g.grid.columns, g.grid.cell_w, g.grid.cell_h, st.rows.len(), g.grid.origin_x, g.grid.origin_y, rect)
     } else {
         let m = metrics(st.dpi);
         select::details_hits(st.top, st.rows.len(), m.header_h, m.row_h, width, rect)
@@ -4260,10 +4260,14 @@ fn icon_rename_part(hwnd: HWND, st: &mut State, view: usize, x: i32, y: i32, tex
     let Some((cell_x, cell_y, cell_w, cell_h, icon, lines)) = icon_cell_box(hwnd, st, view) else {
         return super::rename_click::Part::Blank;
     };
-    let m = metrics(st.dpi);
-    let pad = if lines <= 1 { m.pad_x } else { m.pad_x.min(cell_w / 4).max(1) };
-    let gap = if lines <= 1 { m.icon_gap } else { (m.icon_gap / 2).max(1) };
-    super::rename_click::icon_part(x - cell_x, y - cell_y, cell_w, cell_h, pad, icon, gap, lines, text_w)
+    let box_w = icon_content_w(hwnd, st).unwrap_or(cell_w).min(cell_w);
+    let pad = if lines <= 1 { crate::px(st.dpi, 4) } else { 0 };
+    let gap = if lines <= 1 { crate::px(st.dpi, 2) } else { crate::px(st.dpi, grid::ICON_LABEL_GAP_DIP).max(1) };
+    super::rename_click::icon_part(x - cell_x, y - cell_y, box_w, cell_h, pad, icon, gap, lines, text_w)
+}
+
+fn icon_content_w(hwnd: HWND, st: &State) -> Option<i32> {
+    Some(icon_geom(hwnd, st).grid.content_w)
 }
 
 fn icon_cell_box(hwnd: HWND, st: &mut State, view: usize) -> Option<(i32, i32, i32, i32, i32, u8)> {
@@ -4987,7 +4991,7 @@ fn text_width(font: HFONT, text: &str) -> i32 {
 
 fn name_edit_rect(hwnd: HWND, st: &State, view: usize, text_w: i32) -> Option<(i32, i32, i32, i32)> {
     let m = metrics(st.dpi);
-    let font_px = (crate::LIST_FONT_BODY * st.dpi.max(96) / 96).max(1);
+    let font_px = if st.icon() { super::layout::explorer_font_px(st.dpi) } else { (crate::LIST_FONT_BODY * st.dpi.max(96) / 96).max(1) };
     if st.icon() {
         let (client_w, _) = client_size(hwnd);
         let g = icon_geom(hwnd, st);
@@ -4998,15 +5002,17 @@ fn name_edit_rect(hwnd: HWND, st: &State, view: usize, text_w: i32) -> Option<(i
             let rect = grid::cell_rect(view, st.top, &g.grid, client_w, client_size(hwnd).1)?;
             (rect.left, rect.top)
         };
-        let pad = m.pad_x.min(g.grid.cell_w / 4).max(1);
+        let content = g.grid.content_w.max(1).min(g.grid.cell_w);
         if g.grid.lines <= 1 {
-            let text_x = cell_x + pad + g.grid.icon + m.icon_gap;
-            let text_right = cell_x + g.grid.cell_w - pad;
+            let pad = crate::px(st.dpi, 4);
+            let gap = crate::px(st.dpi, 2);
+            let text_x = cell_x + pad + g.grid.icon + gap;
+            let text_right = cell_x + content - pad;
             return Some(select::detail_edit_box(cell_y, g.grid.cell_h, text_x, text_right));
         }
-        let gap = (m.icon_gap / 2).max(1);
-        let label_y = grid::label_top(cell_y, pad, g.grid.icon, gap);
-        let (mut x, y, mut w, h) = select::icon_edit_box(cell_x, g.grid.cell_w, label_y, text_w, font_px, 8);
+        let gap = crate::px(st.dpi, grid::ICON_LABEL_GAP_DIP).max(1);
+        let label_y = grid::label_top(cell_y, 0, g.grid.icon, gap);
+        let (mut x, y, mut w, h) = select::icon_edit_box(cell_x, content, label_y, text_w, font_px, 8);
         if x < 0 {
             x = 0;
         }
@@ -6937,6 +6943,8 @@ fn a11y_live(hwnd: HWND, st: &mut State) -> super::a11y::Live {
         focus,
         window_focused: unsafe { GetFocus() } == hwnd,
         icon_columns: geom.as_ref().map(|g| g.grid.columns.max(1)).unwrap_or(1),
+        grid_x: geom.as_ref().map(|g| g.grid.origin_x).unwrap_or(0),
+        grid_y: geom.as_ref().map(|g| g.grid.origin_y).unwrap_or(0),
         cell_w: geom.as_ref().map(|g| g.grid.cell_w).unwrap_or(rc.right.max(0)),
         cell_h: geom.as_ref().map(|g| g.grid.cell_h).unwrap_or(m.row_h),
         flow: st.grouped().then(|| st.flow.clone()),
@@ -7305,6 +7313,9 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
         icon_view,
         columns: g.as_ref().map(|g| g.columns).unwrap_or(1),
         cell_w: g.as_ref().map(|g| g.cell_w).unwrap_or(0),
+        content_w: g.as_ref().map(|g| g.content_w).unwrap_or(0),
+        origin_x: g.as_ref().map(|g| g.origin_x).unwrap_or(0),
+        origin_y: g.as_ref().map(|g| g.origin_y).unwrap_or(0),
         label_lines: g.as_ref().map(|g| g.lines).unwrap_or(1),
         colors: paint_colors(),
         sort: st.sort,
