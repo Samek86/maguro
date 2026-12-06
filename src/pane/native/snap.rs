@@ -173,6 +173,25 @@ mod tests {
     }
 
     #[test]
+    fn a_reordered_shown_list_stays_out_of_the_stored_string_until_a_width_edit() {
+        // The column string's order is what the embedded list applies with SetColumns.
+        // A native reorder therefore stays in `shown` for this session. Writing it back
+        // would rebuild the hosted list. Width edits still patch the stored order.
+        let text = default_details_columns();
+        let mut widths = layout::WIDTH_96;
+        let mut shown = Vec::new();
+        let mut sort = SortSpec::default();
+        assert!(!apply_columns(&mut widths, &mut shown, &mut sort, &text));
+        shown = vec![Column::Size, Column::Name, Column::DateModified];
+        assert_eq!(live_columns(&text, &shown, &widths, sort, false, false), text);
+        let probe = text_from_shown(&shown, &widths, None);
+        let (cols, _) = parse_cols(&probe);
+        assert_eq!(cols[0].0.pid, key_of(Column::Size).pid);
+        assert_eq!(cols[1].0.pid, key_of(Column::Name).pid);
+        assert!(folderview::capture_columns(&text, &probe).is_none());
+    }
+
+    #[test]
     fn a_saved_width_order_and_sort_round_trip() {
         let date = key_of(Column::DateModified);
         let name = key_of(Column::Name);

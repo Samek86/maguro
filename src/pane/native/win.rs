@@ -63,6 +63,16 @@ struct ColDrag {
     origin_w: i32,
 }
 
+/// Header reorder. `snapshot` is the order at mouse down. A short click never sets `active`.
+struct ReorderDrag {
+    column: Column,
+    from: usize,
+    origin_x: i32,
+    origin_y: i32,
+    active: bool,
+    snapshot: Vec<Column>,
+}
+
 /// Rubber-band autoscroll. One-shot: killed in the timer, armed again only
 /// while the button is still down.
 const BAND_TIMER: usize = 0x5E1;
@@ -141,6 +151,8 @@ struct State {
     /// Stored group text this list cannot draw. Echoed so a poll does not clear it.
     group_echo: Option<String>,
     drag: Option<ColDrag>,
+    /// Header cell pressed. Becomes a column reorder once the pointer passes the drag threshold.
+    reorder: Option<ReorderDrag>,
     wheel: i32,
     /// Selected listing indexes. Focus stays in `focus` (a view index).
     sel: select::Selection,
@@ -261,6 +273,7 @@ impl State {
             sort_dirty: false,
             group_echo: None,
             drag: None,
+            reorder: None,
             wheel: 0,
             sel: select::Selection::new(),
             finder: super::keys::Finder::default(),
@@ -1297,6 +1310,9 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
     // cut, paste, and delete are handled here and do not reach the hidden
     // Explorer list. F2 never falls back and never asks that view to edit.
     if crate::menu_is_open() {
+        return true;
+    }
+    if !ctrl && !alt && !shift && vk == VK_ESCAPE.0 && cancel_header_reorder(hwnd) {
         return true;
     }
     if properties_chord(hwnd, vk, ctrl, alt, shift) {
@@ -4282,6 +4298,24 @@ fn shown_name_px(st: &mut State, view: usize) -> i32 {
 }
 
 fn on_up(hwnd: HWND, (x, y): (i32, i32)) {
+    let header_sort = with_state(hwnd, |st| {
+        let drag = st.reorder.take()?;
+        if drag.active {
+            None
+        } else if route::route(Gesture::Header) == Route::Handle {
+            st.sort = next_sort(st.sort, drag.column);
+            st.sort_dirty = true;
+            Some(st.pane)
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(pane) = header_sort {
+        kick_model(hwnd);
+        invalidate_header(hwnd, "sort");
+        unsafe { crate::save_view(pane) };
+    }
     let (down, pointer_drag) = with_state(hwnd, |st| (st.rename_down.take(), st.pointer.dragging())).unwrap_or((None, false));
     let acted = with_state(hwnd, |st| {
         let dragged = st.drag.take().is_some();
@@ -4318,7 +4352,25 @@ fn on_up(hwnd: HWND, (x, y): (i32, i32)) {
     }
 }
 
+fn cancel_header_reorder(hwnd: HWND) -> bool {
+    let cancelled = with_state(hwnd, |st| {
+        let drag = st.reorder.take()?;
+        st.shown = drag.snapshot;
+        Some(())
+    })
+    .flatten()
+    .is_some();
+    if cancelled {
+        unsafe { let _ = ReleaseCapture(); }
+        invalidate_full(hwnd, "reorder");
+    }
+    cancelled
+}
+
 fn on_capture_lost(hwnd: HWND) {
+    if cancel_header_reorder(hwnd) {
+        return;
+    }
     let acted = with_state(hwnd, |st| {
         // Mouse up already took a completed click. A lost capture is not one.
         st.rename_down = None;
@@ -4472,6 +4524,30 @@ fn refresh_chrome(hwnd: HWND) {
 fn on_move(hwnd: HWND, (x, y): (i32, i32), left: bool, right: bool) {
     if super::drag::busy() {
         return;
+    }
+    if left {
+        let moved = with_state(hwnd, |st| {
+            let drag = st.reorder.as_mut()?;
+            let threshold = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(1);
+            if !drag.active && !layout::header_drag_past(x - drag.origin_x, y - drag.origin_y, threshold) {
+                return Some(false);
+            }
+            drag.active = true;
+            let content_x = x.saturating_add(st.scroll_x);
+            let slot = layout::reorder_slot(&drag.snapshot, drag.from, content_x, &st.widths);
+            let next = layout::moved_columns(&drag.snapshot, drag.from, slot);
+            let changed = next != st.shown;
+            if changed {
+                st.shown = next;
+            }
+            Some(changed)
+        });
+        if let Some(changed) = moved.flatten() {
+            if changed {
+                invalidate_full(hwnd, "reorder");
+            }
+            return;
+        }
     }
     let mut drag_out: Option<(String, Vec<String>, u32)> = None;
     let mut resize = false;
@@ -4941,8 +5017,8 @@ fn name_edit_rect(hwnd: HWND, st: &State, view: usize, text_w: i32) -> Option<(i
     }
     let visual = if st.grouped() { st.flow.detail_row_of_item(view).unwrap_or(view) } else { view };
     let top = m.header_h + (visual as i32 - st.top as i32) * m.row_h;
-    let text_x = m.pad_x + m.icon + m.icon_gap - st.scroll_x;
-    let text_right = st.widths[0] - m.pad_x - st.scroll_x;
+    let (text_x, text_right) = layout::name_label_span(shown_of(st), &st.widths, m.pad_x, m.icon, m.icon_gap, st.scroll_x)
+        .unwrap_or((m.pad_x + m.icon + m.icon_gap - st.scroll_x, st.widths[layout::col_index(Column::Name)] - m.pad_x - st.scroll_x));
     Some(select::detail_edit_box(top, m.row_h, text_x.max(0), text_right.max(text_x + 8)))
 }
 
@@ -5607,7 +5683,6 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods, alt: bool, pane_was_activ
     }
     let mut pane_active = None;
     let mut rows = Vec::new();
-    let mut header = false;
     let mut resize = false;
     let mut collapse_from = None;
     let mut capture = false;
@@ -5626,10 +5701,10 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods, alt: bool, pane_was_activ
             Hit::Header(column) => {
                 st.down = Some(open::Press::Empty);
                 if route::route(Gesture::Header) == Route::Handle {
-                    st.sort = next_sort(st.sort, column);
-                    st.sort_dirty = true;
-                    st.pending = true;
-                    header = true;
+                    let shown = shown_of(st).to_vec();
+                    let from = shown.iter().position(|item| *item == column).unwrap_or(0);
+                    st.reorder = Some(ReorderDrag { column, from, origin_x: x, origin_y: y, active: false, snapshot: shown });
+                    capture = true;
                 }
             }
             Hit::Row(row) => {
@@ -5699,8 +5774,6 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods, alt: bool, pane_was_activ
     }
     if resize {
         invalidate_full(hwnd, "size");
-    } else if header {
-        invalidate_header(hwnd, "sort");
     } else if let Some(y) = collapse_from {
         invalidate_below(hwnd, y);
         sync_bars(hwnd);
