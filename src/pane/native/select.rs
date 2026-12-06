@@ -487,6 +487,7 @@ pub(crate) fn details_hits(top: usize, count: usize, header: i32, row_h: i32, wi
     out
 }
 
+#[allow(dead_code)] // uniform helper kept for tests; variable rows hit through grid::Rows
 pub(crate) fn icon_hits(top: usize, columns: usize, cell_w: i32, cell_h: i32, count: usize, origin_x: i32, origin_y: i32, band: Rect) -> Vec<usize> {
     if columns == 0 || cell_w <= 0 || cell_h <= 0 || count == 0 {
         return Vec::new();

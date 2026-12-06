@@ -609,6 +609,8 @@ pub(crate) struct Flow {
     pub cell_w: i32,
     pub cell_h: i32,
     pub group_h: i32,
+    /// Left inset of icon cells. Details stays 0. Icon groups use the same 14 DIP as the flat grid.
+    pub origin_x: i32,
 }
 
 impl Flow {
@@ -621,6 +623,7 @@ impl Flow {
             cell_w: 1,
             cell_h: 1,
             group_h: HEADER_DIP,
+            origin_x: 0,
         }
     }
 
@@ -693,9 +696,13 @@ impl Flow {
         if self.bands[band].collapsed || self.cell_h <= 0 || self.columns == 0 {
             return Place::Miss;
         }
+        let local_x = x.saturating_sub(self.origin_x);
+        if local_x < 0 {
+            return Place::Miss;
+        }
         let local = content - top - self.group_h;
         let row = (local / self.cell_h) as usize;
-        let col = (x / self.cell_w.max(1)) as usize;
+        let col = (local_x / self.cell_w.max(1)) as usize;
         if col >= self.columns {
             return Place::Miss;
         }
@@ -715,7 +722,7 @@ impl Flow {
         let offset = item - self.bands[band].item_start as usize;
         let col = offset % self.columns;
         let row = offset / self.columns;
-        let x = col as i32 * self.cell_w.max(1);
+        let x = self.origin_x.saturating_add(col as i32 * self.cell_w.max(1));
         let y = self.icon[band].saturating_add(self.group_h).saturating_add(row as i32 * self.cell_h);
         Some((x, y))
     }
@@ -927,7 +934,7 @@ pub(crate) fn layout(spec: GroupSpec, mut bands: Vec<Band>, collapsed: &HashSet<
         detail.push(rows);
         icon.push(y);
     }
-    Flow { bands, detail, icon, columns, cell_w, cell_h, group_h }
+    Flow { bands, detail, icon, columns, cell_w, cell_h, group_h, origin_x: 0 }
 }
 
 /// Pixel shift for an icon-view scroll. `dy` follows the details blit: positive
@@ -1306,6 +1313,21 @@ mod tests {
         assert!(zip.collapsed);
         assert_eq!(zip.item_len, 2);
         assert!(!is_collapsed(&collapsed, GroupKey::Name, "type:7"));
+    }
+
+    #[test]
+    fn grouped_icons_use_the_same_left_margin_as_the_flat_grid() {
+        let bands = vec![Band { id: "type:1".into(), name: "Text".into(), count: 3, item_start: 0, item_len: 3, collapsed: false, rank: 0 }];
+        let mut flow = layout(spec(GroupKey::Type, GroupDir::Asc), bands, &HashSet::new(), 4, 86, 114, 28);
+        assert_eq!(flow.item_origin(0), Some((0, 28)));
+        assert_eq!(flow.icon_hit(10, 28 + 10, 0), Place::Item(0));
+        flow.origin_x = 14;
+        assert_eq!(flow.item_origin(1), Some((14 + 86, 28)));
+        assert_eq!(flow.icon_hit(13, 28 + 10, 0), Place::Miss);
+        assert_eq!(flow.icon_hit(14, 28 + 10, 0), Place::Item(0));
+        assert_eq!(flow.icon_hit(14 + 86, 28 + 10, 0), Place::Item(1));
+        // The header still spans the full width, including the margin.
+        assert_eq!(flow.icon_hit(2, 4, 0), Place::Header(0));
     }
 
     #[test]

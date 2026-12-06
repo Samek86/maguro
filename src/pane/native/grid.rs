@@ -125,21 +125,37 @@ pub(crate) const ICON_LABEL_GAP_DIP: i32 = 4;
 /// Cell pitch at 96 DPI: `(width, height)`.
 ///
 /// Horizontal pitch is fixed (Explorer tightened it by about 3 px on a
-/// narrower pane; that stretch is not copied). Vertical pitch is the
-/// two-line row. Explorer packs a row of one-line names shorter (medium 69,
-/// large 117) and grows only the row that wraps. A fixed two-line row keeps
-/// scroll, hit-testing, and the blit on one pitch, and a wrapped name does
-/// not run into the next icon.
+/// narrower pane; that stretch is not copied). `height` is the two-line row.
+/// Medium and large use a shorter row when every name fits on one line; see
+/// [`row_pitch_dip`].
 pub(crate) fn cell_dip(mode: Mode) -> (i32, i32) {
     match mode {
         // One column in a ~460 px pane. 16 px icon, label to the right, 21 px pitch.
         Mode::Small => (308, super::layout::EXPLORER_ROW_DIP),
         // 86 fits five columns in the 446 px list client. Explorer's pitch was
         // 89 on a 461 px hosted window and 86 on a 291 px one.
-        Mode::Medium => (86, 114),
-        Mode::Large => (107, 147),
+        Mode::Medium => (86, MEDIUM_TALL_DIP),
+        Mode::Large => (107, LARGE_TALL_DIP),
         Mode::ExtraLarge => (271, 277),
         Mode::Details => (0, super::layout::EXPLORER_ROW_DIP),
+    }
+}
+
+/// One-line and two-line row steps at 96 DPI, measured on the hosted list
+/// (Windows 10, 96 DPI, same sample). The step is the distance between item
+/// tops, one pixel more than the UIA item height. A row uses the tall step
+/// when any name in it wraps. Extra large and small do not grow.
+pub(crate) const MEDIUM_SHORT_DIP: i32 = 69;
+pub(crate) const MEDIUM_TALL_DIP: i32 = 114;
+pub(crate) const LARGE_SHORT_DIP: i32 = 117;
+pub(crate) const LARGE_TALL_DIP: i32 = 147;
+
+pub(crate) fn row_pitch_dip(mode: Mode) -> (i32, i32) {
+    match mode {
+        Mode::Medium => (MEDIUM_SHORT_DIP, MEDIUM_TALL_DIP),
+        Mode::Large => (LARGE_SHORT_DIP, LARGE_TALL_DIP),
+        Mode::ExtraLarge => (277, 277),
+        Mode::Small | Mode::Details => (super::layout::EXPLORER_ROW_DIP, super::layout::EXPLORER_ROW_DIP),
     }
 }
 
@@ -213,6 +229,7 @@ pub(crate) fn index_of(row: usize, col: usize, columns: usize) -> usize {
 }
 
 /// Fully visible grid rows. At least one, matching the details page size.
+#[allow(dead_code)] // uniform helper kept for tests; the window uses [`Rows`]
 pub(crate) fn full_rows(body_h: i32, cell_h: i32) -> usize {
     if cell_h <= 0 { 1 } else { (body_h.max(0) / cell_h).max(1) as usize }
 }
@@ -220,6 +237,7 @@ pub(crate) fn full_rows(body_h: i32, cell_h: i32) -> usize {
 /// Rows a scrollbar page and a wheel "one screen" move. One full cell row stays on screen
 /// when the body is taller than a cell, so the scroll can blit that row. Keyboard Page Up
 /// and Page Down use [`full_rows`] instead, matching the fully visible page.
+#[allow(dead_code)] // uniform helper kept for tests; the window uses [`Rows::full_from`]
 pub(crate) fn page_step(body_h: i32, cell_h: i32) -> usize {
     let full = full_rows(body_h, cell_h);
     if cell_h <= 0 || body_h <= cell_h {
@@ -252,6 +270,7 @@ pub(crate) fn visible_range(top: usize, body_h: i32, cell_h: i32, columns: usize
 }
 
 /// First visible item after a mode change or a resize, so `focus` stays on screen.
+#[allow(dead_code)] // uniform helper kept for tests; the window uses [`Rows::reveal_item`]
 pub(crate) fn top_for_focus(focus: usize, count: usize, columns: usize, page_rows: usize) -> usize {
     if count == 0 {
         return 0;
@@ -278,6 +297,7 @@ pub(crate) fn reveal_top(focus: usize, top: usize, count: usize, columns: usize,
 }
 
 /// Keep the same first item across a reflow, then bring `focus` back if the new columns hid it.
+#[allow(dead_code)] // uniform helper kept for tests; the window clamps through [`Rows`]
 pub(crate) fn reflow_top(old_top: usize, focus: usize, count: usize, columns: usize, page_rows: usize) -> usize {
     if count == 0 {
         return 0;
@@ -297,6 +317,7 @@ pub(crate) fn reflow_top(old_top: usize, focus: usize, count: usize, columns: us
 }
 
 /// Snap a scroll position to a row and keep the last page from running past the end.
+#[allow(dead_code)] // uniform helper kept for tests; the window uses [`Rows::clamp_top`]
 pub(crate) fn clamp_top(top: usize, count: usize, columns: usize, page_rows: usize) -> usize {
     if count == 0 {
         return 0;
@@ -406,6 +427,7 @@ pub(crate) fn hit_cell(x: i32, y: i32, top: usize, g: &Grid) -> Option<usize> {
 }
 
 /// Cell body clipped to the client. `None` when the item is scrolled off.
+#[allow(dead_code)] // uniform helper kept for tests; the window uses [`Rows::cell_rect`]
 pub(crate) fn cell_rect(index: usize, top: usize, g: &Grid, client_w: i32, client_h: i32) -> Option<PxRect> {
     if g.columns == 0 || g.cell_w <= 0 || g.cell_h <= 0 || client_w <= 0 || client_h <= 0 || index >= g.count {
         return None;
@@ -429,6 +451,7 @@ pub(crate) fn cell_rect(index: usize, top: usize, g: &Grid, client_w: i32, clien
 }
 
 /// Invalidate box for one cell. Grown by about 2 DIP so the rounded fill is not clipped.
+#[allow(dead_code)] // uniform helper kept for tests; the window inflates [`Rows::cell_rect`]
 pub(crate) fn dirty_rect(index: usize, top: usize, g: &Grid, client_w: i32, client_h: i32, inflate: i32) -> Option<PxRect> {
     let body = cell_rect(index, top, g, client_w, client_h)?;
     inflate_rect(body, client_w, client_h, inflate)
@@ -519,6 +542,7 @@ pub(crate) fn adjacent(index: usize, columns: usize, count: usize) -> Vec<usize>
 
 /// Pixel shift of a vertical scroll, when both ends sit on a row boundary.
 /// `None` means the scroll is not a whole number of grid rows.
+#[allow(dead_code)] // uniform helper kept for tests; variable rows use [`Rows::delta_px`]
 pub(crate) fn row_delta_px(old_top: usize, new_top: usize, columns: usize, cell_h: i32) -> Option<i32> {
     let columns = columns.max(1);
     if cell_h <= 0 || old_top % columns != 0 || new_top % columns != 0 {
@@ -529,12 +553,436 @@ pub(crate) fn row_delta_px(old_top: usize, new_top: usize, columns: usize, cell_
 }
 
 /// Icon-view scroll. The header height is 0. A page, a jump, or an unaligned top is a full paint.
+#[allow(dead_code)] // uniform helper kept for tests; the window uses [`scroll_delta_rows`]
 pub(crate) fn scroll_delta(old_top: usize, new_top: usize, columns: usize, cell_h: i32, client_w: i32, client_h: i32, inflate: i32, force: Option<FullReason>) -> ScrollPaint {
     let Some(delta_px) = row_delta_px(old_top, new_top, columns, cell_h) else {
         return ScrollPaint::Full(FullReason::Unaligned);
     };
     let view = ScrollBox { row_h: cell_h, header_h: 0, client_w, client_h, inflate };
     scroll_paint(delta_px, view, force)
+}
+
+/// Fully visible uniform rows under the top inset. Zero when the body is shorter than one cell.
+///
+/// `body_h` is the list client. The first row starts at `origin_y`, so a grid whose
+/// content is `origin_y + rows * cell_h` fits when this is at least `rows`.
+#[allow(dead_code)] // exercised by unit tests; the window asks [`Rows`]
+pub(crate) fn rows_fit(body_h: i32, origin_y: i32, cell_h: i32) -> usize {
+    if cell_h <= 0 {
+        return 1;
+    }
+    let usable = body_h.saturating_sub(origin_y.max(0));
+    (usable / cell_h).max(0) as usize
+}
+
+/// First row the scrollbar may sit on. Zero when every row fits in the body.
+#[allow(dead_code)] // exercised by unit tests; the window asks [`Rows::max_top`]
+pub(crate) fn max_scroll_row(grid_rows: usize, body_h: i32, origin_y: i32, cell_h: i32) -> usize {
+    if grid_rows == 0 || cell_h <= 0 {
+        return 0;
+    }
+    let content = origin_y.max(0).saturating_add((grid_rows as i32).saturating_mul(cell_h));
+    if content <= body_h {
+        return 0;
+    }
+    let fit = rows_fit(body_h, origin_y, cell_h).max(1).min(grid_rows);
+    grid_rows.saturating_sub(fit)
+}
+
+/// Band under the last painted row. The blit leaves this strip stale unless a paint fills it.
+pub(crate) fn tail_strip(content_bottom: i32, client_w: i32, client_h: i32) -> Option<PxRect> {
+    if client_w <= 0 || client_h <= 0 {
+        return None;
+    }
+    let top = content_bottom.max(0);
+    if top >= client_h {
+        return None;
+    }
+    Some(PxRect { left: 0, top, right: client_w, bottom: client_h })
+}
+
+/// Segoe UI 9 pt advances at 96 DPI, in 1/64 px, for bytes 32..=126.
+/// Non-ASCII names use a 12 px em. The whole folder is estimated with this table.
+/// DirectWrite is not called, so a 100k list does not stall on text layout, and a
+/// scroll cannot change a row's height. A name within a few pixels of the box may
+/// disagree with Explorer; the sample's wrapped names are on the far side of that.
+const ASCII_ADVANCE_64: [u16; 95] = [
+    210, 218, 301, 454, 414, 628, 615, 177, 232, 232, 320, 525, 166, 307, 166, 299,
+    414, 414, 414, 414, 414, 414, 414, 414, 414, 414, 166, 166, 525, 525, 525, 344,
+    733, 495, 440, 476, 538, 388, 375, 527, 545, 204, 274, 445, 362, 690, 575, 579,
+    430, 579, 459, 408, 402, 528, 477, 717, 453, 425, 438, 232, 291, 232, 525, 319,
+    206, 391, 451, 355, 452, 402, 240, 452, 435, 186, 186, 382, 186, 662, 435, 450,
+    451, 452, 267, 326, 260, 435, 368, 555, 352, 372, 347, 232, 184, 232, 525,
+];
+/// The hosted label wraps inside the selection box. "한글 문서.txt" is 67.5 px and
+/// still two lines in the 74 px medium content box.
+const WRAP_SLACK_DIP: i32 = 8;
+const CJK_ADVANCE_DIP: i32 = 12;
+
+/// Estimated label width in physical pixels. `units` is the name paint draws.
+pub(crate) fn text_width_px(units: &[u16], dpi: i32) -> i32 {
+    let scale = dpi.max(96);
+    let mut acc: i32 = 0;
+    let mut i = 0;
+    while i < units.len() {
+        let unit = units[i];
+        if (0xD800..=0xDBFF).contains(&unit) {
+            acc = acc.saturating_add(CJK_ADVANCE_DIP * 64 * scale / 96);
+            i += 1;
+            if i < units.len() && (0xDC00..=0xDFFF).contains(&units[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        if (32..127).contains(&unit) {
+            acc = acc.saturating_add(ASCII_ADVANCE_64[(unit - 32) as usize] as i32 * scale / 96);
+        } else if unit >= 128 {
+            acc = acc.saturating_add(CJK_ADVANCE_DIP * 64 * scale / 96);
+        }
+        i += 1;
+    }
+    (acc.saturating_add(32)) / 64
+}
+
+/// 1 when the name fits the content box, 2 when it wraps. Clamped at two lines.
+pub(crate) fn name_lines(units: &[u16], content_w: i32, dpi: i32) -> u8 {
+    if content_w <= 0 {
+        return 1;
+    }
+    let slack = px(dpi, WRAP_SLACK_DIP);
+    let limit = content_w.saturating_sub(slack).max(1);
+    if text_width_px(units, dpi) > limit { 2 } else { 1 }
+}
+
+/// Variable-height icon grid. `top_of[row]` is the y of that row under the origin.
+/// `top_of` ends with the sum, so its length is `grid rows + 1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Rows {
+    pub columns: usize,
+    pub count: usize,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub cell_w: i32,
+    pub content_w: i32,
+    pub icon: i32,
+    pub short_h: i32,
+    pub tall_h: i32,
+    pub top_of: Vec<i32>,
+}
+
+impl Rows {
+    pub(crate) fn grid_rows(&self) -> usize {
+        self.top_of.len().saturating_sub(1)
+    }
+
+    pub(crate) fn uniform(&self) -> bool {
+        self.short_h == self.tall_h
+    }
+
+    pub(crate) fn content_h(&self) -> i32 {
+        self.origin_y.saturating_add(*self.top_of.last().unwrap_or(&0))
+    }
+
+    pub(crate) fn fits(&self, body_h: i32) -> bool {
+        self.count == 0 || self.content_h() <= body_h
+    }
+
+    pub(crate) fn row_h(&self, row: usize) -> i32 {
+        let n = self.grid_rows();
+        if row >= n {
+            return self.short_h.max(1);
+        }
+        self.top_of[row + 1].saturating_sub(self.top_of[row]).max(1)
+    }
+
+    pub(crate) fn row_lines(&self, row: usize) -> u8 {
+        if self.uniform() {
+            return 1;
+        }
+        if self.row_h(row) > self.short_h { 2 } else { 1 }
+    }
+
+    /// Client y of `row` when `top_row` is the first row on screen.
+    pub(crate) fn screen_y(&self, row: usize, top_row: usize) -> i32 {
+        let n = self.grid_rows();
+        let top_row = top_row.min(n.saturating_sub(1));
+        let base = self.top_of.get(top_row).copied().unwrap_or(0);
+        let y = self.top_of.get(row).copied().unwrap_or(0);
+        self.origin_y + y - base
+    }
+
+    pub(crate) fn full_from(&self, top_row: usize, body_h: i32) -> usize {
+        let n = self.grid_rows();
+        if n == 0 {
+            return 1;
+        }
+        let top_row = top_row.min(n - 1);
+        let mut count = 0usize;
+        while top_row + count < n {
+            let bottom = self.screen_y(top_row + count, top_row).saturating_add(self.row_h(top_row + count));
+            if bottom > body_h {
+                break;
+            }
+            count += 1;
+        }
+        count.max(1)
+    }
+
+    pub(crate) fn max_top(&self, body_h: i32) -> usize {
+        let n = self.grid_rows();
+        if n == 0 || self.content_h() <= body_h {
+            return 0;
+        }
+        let mut lo = 0usize;
+        let mut hi = n - 1;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let bottom = self.origin_y.saturating_add(self.top_of[n] - self.top_of[mid]);
+            if bottom <= body_h { hi = mid } else { lo = mid + 1 }
+        }
+        lo
+    }
+
+    pub(crate) fn clamp_top(&self, top: usize, body_h: i32) -> usize {
+        let columns = self.columns.max(1);
+        if self.count == 0 {
+            return 0;
+        }
+        let row = (top / columns).min(self.max_top(body_h));
+        row * columns
+    }
+
+    pub(crate) fn reveal_item(&self, focus: usize, top: usize, body_h: i32) -> usize {
+        if self.count == 0 {
+            return 0;
+        }
+        let columns = self.columns.max(1);
+        let n = self.grid_rows().max(1);
+        let focus_row = focus.min(self.count - 1) / columns;
+        let mut top_row = (top / columns).min(n - 1);
+        if focus_row < top_row {
+            top_row = focus_row;
+        }
+        while top_row < focus_row {
+            let bottom = self.screen_y(focus_row, top_row).saturating_add(self.row_h(focus_row));
+            if bottom <= body_h {
+                break;
+            }
+            top_row += 1;
+        }
+        self.clamp_top(top_row * columns, body_h)
+    }
+
+    pub(crate) fn page_item(&self, focus: usize, top: usize, body_h: i32, down: bool) -> usize {
+        if self.count == 0 {
+            return 0;
+        }
+        let columns = self.columns.max(1);
+        let last = self.count - 1;
+        let focus = focus.min(last);
+        let n = self.grid_rows().max(1);
+        let top_row = (top / columns).min(n - 1);
+        let focus_row = focus / columns;
+        let col = focus % columns;
+        let full = self.full_from(top_row, body_h).max(1);
+        let max_top_row = self.max_top(body_h);
+        let edge_row = top_row.saturating_add(full - 1).min(n - 1);
+        let span = full.saturating_sub(1).max(1);
+        let dest_row = if down {
+            if focus_row < edge_row {
+                edge_row
+            } else if top_row >= max_top_row {
+                n - 1
+            } else {
+                let new_top = top_row.saturating_add(span).min(max_top_row);
+                let new_full = self.full_from(new_top, body_h).max(1);
+                new_top.saturating_add(new_full - 1).min(n - 1)
+            }
+        } else if focus_row != top_row {
+            top_row
+        } else {
+            self.page_back(top_row, body_h)
+        };
+        item_on_row(dest_row, col, columns, self.count)
+    }
+
+    fn page_back(&self, top_row: usize, body_h: i32) -> usize {
+        if top_row == 0 {
+            return 0;
+        }
+        let usable = body_h.saturating_sub(self.origin_y.max(0)).max(0);
+        let mut row = top_row;
+        let mut used = self.row_h(top_row);
+        while row > 0 {
+            let prev = self.row_h(row - 1);
+            if used.saturating_add(prev) > usable {
+                break;
+            }
+            used = used.saturating_add(prev);
+            row -= 1;
+        }
+        row
+    }
+
+    pub(crate) fn hit(&self, x: i32, y: i32, top: usize) -> Option<usize> {
+        if self.count == 0 || self.cell_w <= 0 || self.grid_rows() == 0 {
+            return None;
+        }
+        let columns = self.columns.max(1);
+        let x = x.saturating_sub(self.origin_x);
+        if x < 0 || y < self.origin_y {
+            return None;
+        }
+        let col = (x / self.cell_w) as usize;
+        if col >= columns {
+            return None;
+        }
+        let n = self.grid_rows();
+        let top_row = (top / columns).min(n - 1);
+        let local = y - self.origin_y + self.top_of[top_row];
+        let total = self.top_of[n];
+        if local < self.top_of[top_row] || local >= total {
+            return None;
+        }
+        let mut lo = top_row;
+        let mut hi = n;
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if self.top_of[mid] <= local { lo = mid } else { hi = mid }
+        }
+        let index = lo * columns + col;
+        (index < self.count).then_some(index)
+    }
+
+    pub(crate) fn cell_rect(&self, index: usize, top: usize, client_w: i32, client_h: i32) -> Option<PxRect> {
+        if index >= self.count || self.cell_w <= 0 || client_w <= 0 || client_h <= 0 {
+            return None;
+        }
+        let columns = self.columns.max(1);
+        let row = index / columns;
+        let col = index % columns;
+        let top_row = top / columns;
+        if row < top_row {
+            return None;
+        }
+        let y = self.screen_y(row, top_row);
+        if y >= client_h {
+            return None;
+        }
+        let x = self.origin_x + col as i32 * self.cell_w;
+        if x >= client_w {
+            return None;
+        }
+        let bottom = y.saturating_add(self.row_h(row)).min(client_h);
+        let right = x.saturating_add(self.cell_w).min(client_w);
+        (bottom > y && right > x).then_some(PxRect { left: x, top: y, right, bottom })
+    }
+
+    pub(crate) fn visible(&self, top: usize, body_h: i32) -> Range {
+        let columns = self.columns.max(1);
+        let n = self.grid_rows();
+        if self.count == 0 || n == 0 || body_h <= 0 {
+            let start = (top / columns * columns).min(self.count);
+            return Range { start, end: start, row: start / columns, rows: 0 };
+        }
+        let top_row = (top / columns).min(n - 1);
+        let mut rows = 0usize;
+        while top_row + rows < n {
+            if self.screen_y(top_row + rows, top_row) >= body_h {
+                break;
+            }
+            rows += 1;
+        }
+        let start = top_row * columns;
+        let end = top_row.saturating_add(rows).saturating_mul(columns).min(self.count);
+        Range { start, end, row: top_row, rows }
+    }
+
+    pub(crate) fn tail(&self, top: usize, body_h: i32, client_w: i32) -> Option<PxRect> {
+        let n = self.grid_rows();
+        if n == 0 {
+            return tail_strip(self.origin_y, client_w, body_h);
+        }
+        let columns = self.columns.max(1);
+        let top_row = (top / columns).min(n - 1);
+        let last = n - 1;
+        let bottom = self.screen_y(last, top_row).saturating_add(self.row_h(last));
+        tail_strip(bottom, client_w, body_h)
+    }
+
+    pub(crate) fn head(&self, client_w: i32) -> Option<PxRect> {
+        if self.origin_y <= 0 || client_w <= 0 {
+            return None;
+        }
+        Some(PxRect { left: 0, top: 0, right: client_w, bottom: self.origin_y })
+    }
+
+    /// Pixel shift of a row-aligned scroll. `None` when the tops are not on a row.
+    pub(crate) fn delta_px(&self, old_top: usize, new_top: usize) -> Option<i32> {
+        let columns = self.columns.max(1);
+        if old_top % columns != 0 || new_top % columns != 0 {
+            return None;
+        }
+        let old_row = old_top / columns;
+        let new_row = new_top / columns;
+        let old_y = self.top_of.get(old_row).copied()?;
+        let new_y = self.top_of.get(new_row).copied()?;
+        Some(new_y.saturating_sub(old_y))
+    }
+}
+
+/// One icon grid. `line_of` is 2 when that item's name wraps. A fixed pitch ignores it.
+/// The scan is a width estimate, not a text layout, so it stays cheap for a large folder.
+pub(crate) fn build_rows(columns: usize, count: usize, origin_x: i32, origin_y: i32, cell_w: i32, content_w: i32, icon: i32, short_h: i32, tall_h: i32, mut line_of: impl FnMut(usize) -> u8) -> Rows {
+    let columns = columns.max(1);
+    let short_h = short_h.max(1);
+    let tall_h = tall_h.max(short_h);
+    let rows_n = if count == 0 { 0 } else { count.div_ceil(columns) };
+    let mut top_of = Vec::with_capacity(rows_n + 1);
+    top_of.push(0);
+    let mut y = 0i32;
+    for row in 0..rows_n {
+        let start = row * columns;
+        let end = (start + columns).min(count);
+        let mut wrap = false;
+        if short_h != tall_h {
+            for index in start..end {
+                if line_of(index) >= 2 {
+                    wrap = true;
+                    break;
+                }
+            }
+        }
+        y = y.saturating_add(if wrap { tall_h } else { short_h });
+        top_of.push(y);
+    }
+    Rows { columns, count, origin_x, origin_y, cell_w, content_w, icon, short_h, tall_h, top_of }
+}
+
+pub(crate) fn rows_from_grid(grid: &Grid, mode: Mode, dpi: i32, line_of: impl FnMut(usize) -> u8) -> Rows {
+    let (short_h, tall_h) = {
+        let (s, t) = row_pitch_dip(mode);
+        (px(dpi, s).max(1), px(dpi, t).max(1))
+    };
+    build_rows(grid.columns, grid.count, grid.origin_x, grid.origin_y, grid.cell_w, grid.content_w, grid.icon, short_h, tall_h, line_of)
+}
+
+/// Scroll paint for a variable grid. Mixed row heights cannot reuse one pitch, so they repaint.
+pub(crate) fn scroll_delta_rows(rows: &Rows, old_top: usize, new_top: usize, client_w: i32, client_h: i32, inflate: i32, force: Option<FullReason>) -> ScrollPaint {
+    if !rows.uniform() {
+        if force.is_some() || old_top != new_top {
+            return ScrollPaint::Full(force.unwrap_or(FullReason::Unaligned));
+        }
+    }
+    let Some(delta) = rows.delta_px(old_top, new_top) else {
+        return ScrollPaint::Full(FullReason::Unaligned);
+    };
+    let pitch = rows.short_h.max(1);
+    if delta != 0 && delta.abs() % pitch != 0 {
+        return ScrollPaint::Full(FullReason::Unaligned);
+    }
+    let view = ScrollBox { row_h: pitch, header_h: 0, client_w, client_h, inflate };
+    scroll_paint(delta, view, force)
 }
 
 #[cfg(test)]
@@ -764,5 +1212,171 @@ mod tests {
         // Small (tile) and medium use the same grid math.
         assert_eq!(vacated(8, 7, 0, layout(Mode::Small, 96, 800, 7).columns, 400, 28).len(), 1);
         assert_eq!(vacated(8, 7, 0, layout(Mode::Medium, 96, 800, 7).columns, 400, 104).len(), 1);
+    }
+
+    fn six_tall() -> Rows {
+        let grid = layout(Mode::Medium, 96, 461, 30);
+        assert_eq!((grid.columns, grid.rows), (5, 6));
+        // The old fixed pitch: every row is the two-line step, which is what scrolled too far.
+        build_rows(grid.columns, grid.count, grid.origin_x, grid.origin_y, grid.cell_w, grid.content_w, grid.icon, 114, 114, |_| 1)
+    }
+
+    #[test]
+    fn an_exact_or_near_fit_does_not_scroll_and_one_pixel_short_does() {
+        let origin = GRID_ORIGIN_Y_DIP;
+        let cell = MEDIUM_TALL_DIP;
+        assert_eq!((origin, cell), (6, 114));
+        // 6 rows * 114 + 6 = 690. A 693 px body still holds every row.
+        assert_eq!(rows_fit(693, origin, cell), 6);
+        assert_eq!(max_scroll_row(6, 693, origin, cell), 0);
+        assert_eq!(rows_fit(690, origin, cell), 6);
+        assert_eq!(max_scroll_row(6, 690, origin, cell), 0);
+        assert_eq!(rows_fit(691, origin, cell), 6);
+        assert_eq!(max_scroll_row(6, 691, origin, cell), 0);
+        assert_eq!(rows_fit(689, origin, cell), 5);
+        assert_eq!(max_scroll_row(6, 689, origin, cell), 1);
+        let rows = six_tall();
+        assert!(rows.fits(693));
+        assert_eq!(rows.max_top(693), 0);
+        assert_eq!(rows.clamp_top(5, 693), 0);
+        assert_eq!(rows.full_from(0, 693), 6);
+        // One pixel short of the six-row stack: the last row is clipped, so one row of scroll remains.
+        assert!(!rows.fits(689));
+        assert_eq!(rows.max_top(689), 1);
+        assert_eq!(rows.clamp_top(99, 689), 5);
+
+        let origin_hi = px(144, 6);
+        let cell_hi = px(144, 114);
+        assert_eq!((origin_hi, cell_hi), (9, 171));
+        let exact = origin_hi + 6 * cell_hi;
+        assert_eq!(rows_fit(exact, origin_hi, cell_hi), 6);
+        assert_eq!(max_scroll_row(6, exact, origin_hi, cell_hi), 0);
+        assert_eq!(rows_fit(exact + 3, origin_hi, cell_hi), 6);
+        assert_eq!(max_scroll_row(6, exact + 3, origin_hi, cell_hi), 0);
+        assert_eq!(rows_fit(exact - 1, origin_hi, cell_hi), 5);
+        assert_eq!(max_scroll_row(6, exact - 1, origin_hi, cell_hi), 1);
+        let hi = build_rows(5, 30, px(144, 14), origin_hi, 120, 100, 72, cell_hi, cell_hi, |_| 1);
+        assert_eq!(hi.grid_rows(), 6);
+        assert!(hi.fits(exact));
+        assert_eq!(hi.max_top(exact - 1), 1);
+        let short = rows_from_grid(&layout(Mode::Medium, 144, 900, 30), Mode::Medium, 144, |_| 1);
+        assert_eq!((short.short_h, short.tall_h, short.origin_y), (px(144, 69), cell_hi, origin_hi));
+    }
+
+    #[test]
+    fn the_strip_under_the_last_row_is_the_uncleared_band() {
+        let rows = six_tall();
+        let fitted = rows.tail(0, 693, 446).expect("tail");
+        assert_eq!((fitted.top, fitted.bottom, fitted.left, fitted.right), (690, 693, 0, 446));
+        // Scrolled one row, five rows remain. The last one ends at 6 + 5*114 and the rest is stale.
+        let stale = rows.tail(5, 693, 446).expect("scrolled tail");
+        assert_eq!((stale.top, stale.bottom), (6 + 5 * 114, 693));
+        assert!(rows.head(446).is_some_and(|head| head.bottom == 6 && head.top == 0));
+        assert!(tail_strip(693, 446, 693).is_none());
+        assert!(tail_strip(700, 446, 693).is_none());
+        let hi = {
+            let grid = layout(Mode::Medium, 144, 900, 12);
+            rows_from_grid(&grid, Mode::Medium, 144, |_| 1)
+        };
+        let body = hi.origin_y + hi.grid_rows() as i32 * hi.short_h + 4;
+        let band = hi.tail(0, body, 400).expect("144 tail");
+        assert_eq!(band.top, hi.content_h());
+        assert_eq!(band.bottom - band.top, 4);
+    }
+
+    fn mixed() -> Rows {
+        // 4 columns. Row 0 wraps, row 1 does not, row 2 wraps.
+        let lines = [1u8, 1, 2, 1, 1, 1, 1, 1, 1, 2, 1, 1];
+        build_rows(4, 12, 14, 6, 86, 74, 48, 69, 114, |index| lines[index])
+    }
+
+    #[test]
+    fn mixed_rows_stack_and_a_rename_that_wraps_grows_only_that_row() {
+        let rows = mixed();
+        assert_eq!(rows.row_h(0), 114);
+        assert_eq!(rows.row_h(1), 69);
+        assert_eq!(rows.row_h(2), 114);
+        assert_eq!(rows.screen_y(0, 0), 6);
+        assert_eq!(rows.screen_y(1, 0), 6 + 114);
+        assert_eq!(rows.screen_y(2, 0), 6 + 114 + 69);
+        assert_eq!(rows.content_h(), 6 + 114 + 69 + 114);
+        let flat = build_rows(4, 12, 14, 6, 86, 74, 48, 69, 114, |_| 1);
+        assert_eq!(flat.row_h(2), 69);
+        let grown = build_rows(4, 12, 14, 6, 86, 74, 48, 69, 114, |index| if index == 9 { 2 } else { 1 });
+        assert_eq!(grown.row_h(2), 114);
+        assert_eq!(grown.row_h(1), 69);
+        assert!(grown.content_h() > flat.content_h());
+        let hi = build_rows(4, 12, px(144, 14), px(144, 6), px(144, 86), px(144, 74), px(144, 48), px(144, 69), px(144, 114), |index| if index == 2 { 2 } else { 1 });
+        assert_eq!(hi.row_h(0), px(144, 114));
+        assert_eq!(hi.row_h(1), px(144, 69));
+        assert_eq!(hi.screen_y(1, 0), px(144, 6) + px(144, 114));
+    }
+
+    #[test]
+    fn hits_land_on_the_row_that_owns_the_boundary() {
+        let rows = mixed();
+        assert_eq!(rows.hit(13, 6, 0), None);
+        assert_eq!(rows.hit(14, 5, 0), None);
+        assert_eq!(rows.hit(14, 6, 0), Some(0));
+        let boundary = 6 + 114;
+        assert_eq!(rows.hit(14, boundary - 1, 0), Some(0));
+        assert_eq!(rows.hit(14, boundary, 0), Some(4));
+        assert_eq!(rows.hit(14 + 86, boundary, 0), Some(5));
+        let past = rows.content_h();
+        assert_eq!(rows.hit(14, past, 0), None);
+        let rect = rows.cell_rect(9, 0, 800, 800).expect("tall cell");
+        assert_eq!(rect.top, 6 + 114 + 69);
+        assert_eq!(rect.bottom - rect.top, 114);
+        assert_eq!(rows.hit(rect.left + 1, rect.top + 1, 0), Some(9));
+    }
+
+    #[test]
+    fn reveal_and_page_use_the_real_row_heights() {
+        let rows = mixed();
+        let body = 6 + 114 + 40;
+        // The tall first row fills the body. The focus on the short second row must scroll.
+        assert_eq!(rows.reveal_item(4, 0, body), 4);
+        assert_eq!(rows.screen_y(1, 1), 6);
+        // A tall row at the bottom of a short body is pinned to the top inset, not clipped above it.
+        let tall_body = 6 + 114;
+        assert_eq!(rows.reveal_item(8, 0, tall_body), 8);
+        assert_eq!(rows.screen_y(2, 2), 6);
+        // Page Down from the top lands on the last fully visible row, then advances by that page.
+        let page_body = 6 + 114 + 69;
+        assert_eq!(rows.full_from(0, page_body), 2);
+        assert_eq!(rows.page_item(0, 0, page_body, true), 4);
+        assert_eq!(rows.page_item(4, 0, page_body, true), 8);
+        assert_eq!(rows.page_item(8, 4, page_body, false), 4);
+        assert_eq!(rows.max_top(page_body), 1);
+        assert_eq!(rows.full_from(1, page_body), 2);
+        // 144 DPI keeps the same row counts for the scaled pitches.
+        let hi = build_rows(4, 12, px(144, 14), px(144, 6), 100, 80, 48, px(144, 69), px(144, 114), |index| if index == 2 { 2 } else { 1 });
+        let hi_body = hi.origin_y + hi.row_h(0) + hi.row_h(1);
+        assert_eq!(hi.full_from(0, hi_body), 2);
+        assert_eq!(hi.page_item(0, 0, hi_body, true), 4);
+    }
+
+    #[test]
+    fn sample_names_wrap_only_when_explorer_wraps_them() {
+        let grid = layout(Mode::Medium, 96, 461, 8);
+        let wrap = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), grid.content_w, 96) == 2;
+        assert!(wrap("Long Folder Name With Spaces"));
+        assert!(wrap("SupercalifragilisticFolder"));
+        assert!(wrap("quarterly report draft version two.txt"));
+        assert!(wrap("Supercalifragilisticexpialidocious.txt"));
+        assert!(wrap("한글 문서.txt"));
+        assert!(!wrap("docs"));
+        assert!(!wrap("pictures"));
+        assert!(!wrap("한글폴더"));
+        assert!(!wrap("notes.md"));
+        assert!(!wrap("photo.png"));
+        assert!(!wrap("写真.jpg"));
+        let large = layout(Mode::Large, 96, 800, 4);
+        let wrap_l = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), large.content_w, 96) == 2;
+        assert!(wrap_l("Long Folder Name With Spaces"));
+        assert!(!wrap_l("docs"));
+        assert!(!wrap_l("한글폴더"));
+        let wide = text_width_px(&"notes.md".encode_utf16().collect::<Vec<_>>(), 144);
+        assert!(wide > text_width_px(&"notes.md".encode_utf16().collect::<Vec<_>>(), 96));
     }
 }

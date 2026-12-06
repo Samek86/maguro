@@ -60,10 +60,15 @@ pub(crate) struct RowPaint {
     /// Index in the filtered view, not the position inside `Frame::rows`.
     /// In a grouped details list this is the visual row, header included.
     pub slot: usize,
-    /// Icon view with group headers. `origin_*` is the cell's client position.
+    /// Icon view with group headers, or a flat icon cell with its own pitch.
+    /// `origin_*` is the cell's client position.
     pub placed: bool,
     pub origin_x: i32,
     pub origin_y: i32,
+    /// Icon row pitch. Zero uses [`Frame::row_h`].
+    pub cell_h: i32,
+    /// Label lines for this icon cell. Zero uses [`Frame::label_lines`].
+    pub lines: u8,
     /// An ok mark in this folder. The star is drawn on the icon, not by the overlay.
     pub marked: bool,
 }
@@ -1041,6 +1046,7 @@ impl Renderer {
     fn icon_cells(&mut self, frame: &Frame) {
         let columns = frame.columns.max(1);
         for row in &frame.rows {
+            let h = if row.cell_h > 0 { row.cell_h } else { frame.row_h };
             let (x, y) = if row.placed {
                 (row.origin_x, row.origin_y)
             } else {
@@ -1052,24 +1058,25 @@ impl Renderer {
                 }
                 (frame.origin_x + col as i32 * frame.cell_w, frame.origin_y + (grid_row - top_row) as i32 * frame.row_h)
             };
-            if row.placed && (y >= self.h as i32 || y.saturating_add(frame.row_h) <= 0) {
+            if y >= self.h as i32 || y.saturating_add(h) <= 0 {
                 continue;
             }
-            self.cell_back(frame, row.look, row.focused, row.focus_live, x, y);
-            if frame.label_lines <= 1 {
-                self.tile_cell(frame, row, x, y);
+            self.cell_back(frame, row.look, row.focused, row.focus_live, x, y, h);
+            let lines = if row.lines > 0 { row.lines } else { frame.label_lines };
+            if lines <= 1 && frame.label_lines <= 1 {
+                self.tile_cell(frame, row, x, y, h);
             } else {
-                self.grid_cell(frame, row, x, y);
+                self.grid_cell(frame, row, x, y, h, lines);
             }
         }
     }
 
-    fn cell_back(&self, frame: &Frame, look: RowLook, focused: bool, focus_live: bool, x: i32, y: i32) {
+    fn cell_back(&self, frame: &Frame, look: RowLook, focused: bool, focus_live: bool, x: i32, y: i32, h: i32) {
         // Explorer's icon selection is a square content box, left-aligned in the
         // pitch, not a rounded fill of the whole cell.
         let w = frame.content_w.max(1).min(frame.cell_w);
         let rr = D2D1_ROUNDED_RECT {
-            rect: d2rect(x as f32, y as f32, (x + w) as f32, (y + frame.row_h) as f32),
+            rect: d2rect(x as f32, y as f32, (x + w) as f32, (y + h) as f32),
             radiusX: 0.0,
             radiusY: 0.0,
         };
@@ -1080,38 +1087,45 @@ impl Renderer {
             unsafe { self.target.FillRoundedRectangle(&rr, fill) };
         }
         let bar_r = (x + frame.content_w.max(1).min(frame.cell_w)) as f32;
-        self.paint_bar(look, x as f32, y as f32, bar_r, (y + frame.row_h) as f32, frame.dpi);
+        self.paint_bar(look, x as f32, y as f32, bar_r, (y + h) as f32, frame.dpi);
         if focused && focus_live {
             self.focus_outline(&rr, true);
         }
     }
 
-    fn tile_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32) {
+    fn tile_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32, h: i32) {
         let icon = frame.icon.max(1);
         // Small icons: 16 px glyph, label on the right, one line. Not the details pad.
         let pad = px(frame.dpi, 4);
         let gap = px(frame.dpi, 2);
         let left = x + pad;
-        self.draw_glyph(frame, row, left as f32, y as f32 + (frame.row_h - icon) as f32 / 2.0, icon);
+        self.draw_glyph(frame, row, left as f32, y as f32 + (h - icon) as f32 / 2.0, icon);
         let text_left = left + icon + gap;
         let text_right = x + frame.content_w.max(1).min(frame.cell_w) - pad;
-        let rect = d2rect(text_left as f32, y as f32, text_right as f32, (y + frame.row_h) as f32);
+        let rect = d2rect(text_left as f32, y as f32, text_right as f32, (y + h) as f32);
         let brush = self.name_brush(row);
         let text = String::from_utf16_lossy(&row.name);
         self.draw_cached(&text, TextRole::Tile, rect, &brush);
     }
 
-    fn grid_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32) {
+    fn grid_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32, h: i32, lines: u8) {
         let icon = frame.icon.max(1);
         let content = frame.content_w.max(1).min(frame.cell_w);
         let gap = px(frame.dpi, super::grid::ICON_LABEL_GAP_DIP).max(1);
         let (glyph_x, glyph_y) = super::grid::icon_box_origin(x, y, content, 0, icon);
         self.draw_glyph(frame, row, glyph_x as f32, glyph_y as f32, icon);
         let text_top = super::grid::label_top(y, 0, icon, gap) as f32;
-        let text_bottom = (y + frame.row_h) as f32;
+        let text_bottom = (y + h) as f32;
         let rect = d2rect(x as f32, text_top, (x + content) as f32, text_bottom);
         let brush = self.name_brush(row);
         let text = String::from_utf16_lossy(&row.name);
+        if lines <= 1 {
+            if self.draw_ascii_label(&text, rect, &brush) {
+                return;
+            }
+            self.draw_cached(&text, TextRole::Center, rect, &brush);
+            return;
+        }
         if self.draw_ascii_label(&text, rect, &brush) {
             return;
         }
