@@ -199,6 +199,17 @@ pub(crate) fn label_lines(mode: Mode) -> u8 {
     if matches!(mode, Mode::Medium | Mode::Large | Mode::ExtraLarge) { 2 } else { 1 }
 }
 
+/// Large-icon tile plate. Explorer draws the 96 px white tile for a file icon
+/// such as `.txt`. A folder has no plate. A photographic thumbnail is the
+/// picture itself, so it has no plate either.
+///
+/// `noext` and `tool.exe` on the hosted list also had no 96 px plate (the
+/// glyph sits inside a white margin). They still take the file-icon plate:
+/// the paint does not have a separate kind for those glyphs.
+pub(crate) fn large_tile_has_frame(is_folder: bool, has_thumbnail: bool) -> bool {
+    !is_folder && !has_thumbnail
+}
+
 /// Top-left of the square icon box. The box is `icon` px on a side and starts `pad` below the cell.
 pub(crate) fn icon_box_origin(cell_x: i32, cell_y: i32, cell_w: i32, pad: i32, icon: i32) -> (i32, i32) {
     let icon = icon.max(1);
@@ -1228,6 +1239,26 @@ mod tests {
         assert_eq!(parse("Extra-Large"), Some(Mode::ExtraLarge));
         assert_eq!(crate::LIST_ICON_GAP_DIP, 10);
         assert_eq!(crate::LIST_PAD_X_DIP, 12);
+    }
+
+    #[test]
+    fn large_tile_frame_skips_a_folder() {
+        assert!(!large_tile_has_frame(true, false));
+    }
+
+    #[test]
+    fn large_tile_frame_draws_for_a_file_icon() {
+        assert!(large_tile_has_frame(false, false), "txt and other file icons");
+    }
+
+    #[test]
+    fn large_tile_frame_skips_a_thumbnail() {
+        assert!(!large_tile_has_frame(false, true), "photo.png and 写真.jpg");
+    }
+
+    #[test]
+    fn large_tile_frame_folder_wins_over_a_thumbnail_flag() {
+        assert!(!large_tile_has_frame(true, true));
     }
 
     #[test]

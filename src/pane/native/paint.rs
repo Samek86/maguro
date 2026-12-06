@@ -153,6 +153,8 @@ pub(crate) struct Renderer {
     bg: ID2D1SolidColorBrush,
     header: ID2D1SolidColorBrush,
     text: ID2D1SolidColorBrush,
+    /// Date, Type, and Size. [`ListColors::column`].
+    column: ID2D1SolidColorBrush,
     sub: ID2D1SolidColorBrush,
     line: ID2D1SolidColorBrush,
     hover: ID2D1SolidColorBrush,
@@ -490,6 +492,7 @@ impl Renderer {
         let bg = solid(&target, colors.bg)?;
         let header = solid(&target, colors.header)?;
         let text = solid(&target, colors.text)?;
+        let column = solid(&target, colors.column)?;
         let sub = solid(&target, colors.sub)?;
         let line = solid(&target, colors.line)?;
         let hover = solid(&target, colors.hover)?;
@@ -504,8 +507,8 @@ impl Renderer {
         let header_text = solid(&target, colors.header_text)?;
         let sort_mark = solid(&target, colors.sort_mark)?;
         let header_rule = solid(&target, colors.header_rule)?;
-        let plate = solid(&target, 0xFFFFFF)?;
-        let plate_edge = solid(&target, 0xC6C6C6)?;
+        let plate = solid(&target, crate::LIST_TILE_FILL)?;
+        let plate_edge = solid(&target, crate::LIST_TILE_EDGE)?;
         let icon_px = crate::ui::px(dpi, 16).max(1) as u32;
         super::timing::mark("stock_icons_begin");
         let folder = stock_bitmap(&target, SIID_FOLDER, icon_px);
@@ -525,6 +528,7 @@ impl Renderer {
             bg,
             header,
             text,
+            column,
             sub,
             line,
             hover,
@@ -681,6 +685,7 @@ impl Renderer {
         self.bg = solid(&self.target, colors.bg)?;
         self.header = solid(&self.target, colors.header)?;
         self.text = solid(&self.target, colors.text)?;
+        self.column = solid(&self.target, colors.column)?;
         self.sub = solid(&self.target, colors.sub)?;
         self.line = solid(&self.target, colors.line)?;
         self.hover = solid(&self.target, colors.hover)?;
@@ -944,9 +949,9 @@ impl Renderer {
             let bottom = top + frame.row_h;
             self.row_back(frame, row.look, row.focused, row.focus_live, top, bottom);
             self.cell(frame, top, Column::Name, row);
-            self.cell_str(frame, top, Column::DateModified, &row.date);
-            self.cell_str(frame, top, Column::Type, &row.kind);
-            self.cell_str(frame, top, Column::Size, &row.size);
+            self.cell_str(frame, top, Column::DateModified, &row.date, row);
+            self.cell_str(frame, top, Column::Type, &row.kind, row);
+            self.cell_str(frame, top, Column::Size, &row.size, row);
         }
     }
 
@@ -996,13 +1001,15 @@ impl Renderer {
         Some(bitmap)
     }
 
-    fn cell_str(&mut self, frame: &Frame, top: i32, column: Column, text: &str) {
+    fn cell_str(&mut self, frame: &Frame, top: i32, column: Column, text: &str, row: &RowPaint) {
         let Some(display) = frame.shown.iter().position(|item| *item == column) else { return };
         let i = col_index(column);
-        let left = shown_left(&frame.widths, &frame.shown, display) - frame.scroll_x + frame.pad_x;
-        let right = left + frame.widths[i] - frame.pad_x - frame.pad_x;
+        let origin = shown_left(&frame.widths, &frame.shown, display) - frame.scroll_x;
+        let (left, right) = super::layout::meta_text_span(origin, frame.widths[i], frame.dpi);
         let rect = d2rect(left as f32, top as f32, right as f32, (top + frame.row_h) as f32);
-        let brush = self.text.clone();
+        let dark = self.colors.bg == crate::LIST_BG_DARK;
+        let ink = super::layout::column_text_color(dark, row.look, row.cut);
+        let brush = if ink == self.colors.text { self.text.clone() } else { self.column.clone() };
         self.draw_cached(text, role_for(column, false), rect, &brush);
     }
 
@@ -1238,29 +1245,29 @@ impl Renderer {
 
     fn draw_glyph(&mut self, frame: &Frame, row: &RowPaint, x: f32, y: f32, icon: i32) {
         let px = icon.max(1) as u32;
-        // Large icons sit on a white tile with a 1 px edge. The shell glyph is
-        // transparent around a folder, so the plate shows. Medium and smaller
-        // do not draw one.
-        let plated = frame.shell_icon == 96;
+        // The plate is decided after the thumbnail lookup. A photo that has
+        // pixels is not a file-icon tile. A folder never is.
+        let thumb = if row.thumb_w > 0 && row.thumb_h > 0 { self.thumb_bitmap(frame, row, px) } else { None };
+        let plated = frame.shell_icon == 96 && super::grid::large_tile_has_frame(row.dir, thumb.is_some());
         if plated {
             let rect = d2rect(x, y, x + icon as f32, y + icon as f32);
             fill(&self.target, &rect, &self.plate);
             hairline(&self.target, rect, &self.plate_edge);
         }
         let mut drew = false;
-        if row.thumb_w > 0 && row.thumb_h > 0 {
-            if let Some(bitmap) = self.thumb_bitmap(frame, row, px) {
-                let place = super::thumbs::aspect_fit(row.thumb_w, row.thumb_h, px);
-                let left = x + place.x as f32;
-                let top = y + place.y as f32;
-                let dest = d2rect(left, top, left + place.w as f32, top + place.h as f32);
-                let opacity = super::icons::icon_opacity(row.hidden, row.cut);
-                unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
-                if !plated {
-                    hairline(&self.target, dest, &self.line);
-                }
-                drew = true;
+        if let Some(bitmap) = thumb {
+            let place = super::thumbs::aspect_fit(row.thumb_w, row.thumb_h, px);
+            let left = x + place.x as f32;
+            let top = y + place.y as f32;
+            let dest = d2rect(left, top, left + place.w as f32, top + place.h as f32);
+            let opacity = super::icons::icon_opacity(row.hidden, row.cut);
+            unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
+            // Medium photos keep the line around the fitted bitmap. A large
+            // thumbnail has no tile and no extra stroke.
+            if !plated && frame.shell_icon != 96 {
+                hairline(&self.target, dest, &self.line);
             }
+            drew = true;
         }
         if !drew {
             let shell = if row.icon_ready { self.shell_bitmap(row.icon_index, row.icon_overlay, px) } else { None };

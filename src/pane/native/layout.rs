@@ -6,9 +6,9 @@
 
 use super::model::{Column, Direction, SortSpec};
 use crate::{
-    px, ACCENT, LINE_DARK, LINE_LIGHT, LIST_BG_DARK, LIST_BG_LIGHT, LIST_FONT_BODY, LIST_HEADER_HOVER_DARK, LIST_HEADER_HOVER_LIGHT, LIST_HOVER_DARK,
-    LIST_HOVER_LIGHT, LIST_ICON_GAP_DIP, LIST_INFLATE_DIP, LIST_LINE_STRONG_DARK, LIST_LINE_STRONG_LIGHT, LIST_PAD_X_DIP, LIST_RADIUS_DIP, LIST_SEL_FOCUS_LIGHT,
-    LIST_SEL_HOT_LIGHT, LIST_SEL_IDLE_LIGHT, SUB_DARK, SUB_LIGHT, TEXT_DARK,
+    px, ACCENT, LINE_DARK, LINE_LIGHT, LIST_BG_DARK, LIST_BG_LIGHT, LIST_COLUMN_DARK, LIST_COLUMN_LIGHT, LIST_FONT_BODY, LIST_HEADER_HOVER_DARK,
+    LIST_HEADER_HOVER_LIGHT, LIST_HOVER_DARK, LIST_HOVER_LIGHT, LIST_ICON_GAP_DIP, LIST_INFLATE_DIP, LIST_LINE_STRONG_DARK, LIST_LINE_STRONG_LIGHT, LIST_PAD_X_DIP,
+    LIST_RADIUS_DIP, LIST_SEL_FOCUS_LIGHT, LIST_SEL_HOT_LIGHT, LIST_SEL_IDLE_LIGHT, SUB_DARK, SUB_LIGHT,
 };
 
 /// Colours for one theme. Fills match the embedded Explorer list on this PC.
@@ -17,6 +17,8 @@ pub(crate) struct ListColors {
     pub bg: u32,
     pub header: u32,
     pub text: u32,
+    /// Date, Type, and Size. Not the file name, and not [`SUB_LIGHT`].
+    pub column: u32,
     pub sub: u32,
     pub line: u32,
     pub line_strong: u32,
@@ -51,7 +53,10 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
         ListColors {
             bg: LIST_BG_DARK,
             header: LIST_BG_DARK,
-            text: TEXT_DARK,
+            // Hosted dark list, 96 DPI. Name stem is white. Date, Type, and
+            // Size are LIST_COLUMN_DARK.
+            text: 0xFFFFFF,
+            column: LIST_COLUMN_DARK,
             sub: SUB_DARK,
             line: LINE_DARK,
             line_strong: LIST_LINE_STRONG_DARK,
@@ -72,9 +77,10 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
         ListColors {
             bg: LIST_BG_LIGHT,
             header: LIST_BG_LIGHT,
-            // Embedded Explorer draws list text in black. The app body colour
+            // Embedded Explorer draws the file name in black. The app body colour
             // (TEXT_LIGHT) is lighter; the measured CJK stem was about (3, 1, 9).
             text: 0x000000,
+            column: LIST_COLUMN_LIGHT,
             sub: SUB_LIGHT,
             line: LINE_LIGHT,
             line_strong: LIST_LINE_STRONG_LIGHT,
@@ -135,6 +141,16 @@ pub(crate) fn row_style(dark: bool, look: RowLook) -> (u32, Option<u32>) {
     (fill, bar)
 }
 
+/// Ink for Date, Type, and Size.
+///
+/// Hover, selection, and a cut row change the fill or the icon opacity. They
+/// do not change this colour. Light is the measured `#6D6D6D`. Dark is the
+/// measured `#DEDEDE`. The name uses [`ListColors::text`] instead.
+pub(crate) fn column_text_color(dark: bool, look: RowLook, cut: bool) -> u32 {
+    let _ = (look, cut);
+    list_colors(dark).column
+}
+
 /// Explorer details widths at 96 DPI, in the column order Name, Date, Type, Size.
 pub(crate) const WIDTH_96: [i32; 4] = [280, 160, 140, 90];
 /// Details row pitch at 96 DPI.
@@ -150,6 +166,20 @@ pub(crate) const EXPLORER_ROW_DIP: i32 = 21;
 pub(crate) const HEADER_DIP: i32 = 28;
 /// Header label inset at 96 DPI. Date and Size text start 6 px into the cell.
 pub(crate) const HEADER_TEXT_PAD_DIP: i32 = 6;
+/// Date, Type, and Size inset at 96 DPI.
+///
+/// On the hosted list the date stem starts at x=287 when that column starts
+/// at 280. A 6 px origin plus the glyph's side bearing lands on that ink.
+/// The name column keeps the 12 px pad, which is where the icon sits.
+pub(crate) const META_PAD_DIP: i32 = 6;
+
+/// Text box for Date, Type, or Size. `column_left` is the cell's left edge.
+pub(crate) fn meta_text_span(column_left: i32, column_width: i32, dpi: i32) -> (i32, i32) {
+    let inset = px(dpi, META_PAD_DIP).max(1);
+    let left = column_left.saturating_add(inset);
+    let right = column_left.saturating_add(column_width.max(0)).saturating_sub(inset).max(left);
+    (left, right)
+}
 /// Extra left inset of the Name header, on top of [`HEADER_TEXT_PAD_DIP`].
 ///
 /// Explorer's Name label is not at the same 6 px inset as Date and Size.
@@ -1120,6 +1150,8 @@ mod tests {
         assert_eq!(light.bg, LIST_BG_LIGHT);
         assert_eq!(light.header, LIST_BG_LIGHT);
         assert_eq!(light.text, 0x000000);
+        assert_eq!(light.column, LIST_COLUMN_LIGHT);
+        assert_eq!(dark.column, LIST_COLUMN_DARK);
         assert_eq!(text_smooth(false, 2), TextSmooth::Off);
         assert_eq!(text_smooth(true, 1), TextSmooth::Gray);
         assert_eq!(text_smooth(true, 2), TextSmooth::ClearType);
@@ -1128,7 +1160,7 @@ mod tests {
         assert_eq!(light.line, LINE_LIGHT);
         assert_eq!(light.line_strong, LIST_LINE_STRONG_LIGHT);
         assert_eq!(dark.bg, LIST_BG_DARK);
-        assert_eq!(dark.text, TEXT_DARK);
+        assert_eq!(dark.text, 0xFFFFFF);
         assert_eq!(dark.line, LINE_DARK);
         assert_eq!(dark.line_strong, LIST_LINE_STRONG_DARK);
         assert_eq!(light.accent, ACCENT);
@@ -1190,6 +1222,50 @@ mod tests {
         assert_eq!(row_look(true, false, true), RowLook::SelectedIdleHover);
         assert_eq!(row_look(false, true, true), RowLook::Hover);
         assert_eq!(row_look(false, false, false), RowLook::Normal);
+    }
+
+    #[test]
+    fn meta_text_span_uses_the_six_dip_inset() {
+        assert_eq!(meta_text_span(280, 160, 96), (286, 434));
+        assert_eq!(meta_text_span(280, 48, 96), (286, 322));
+        assert_eq!(meta_text_span(0, 90, 144), (9, 81));
+        let (left, right) = meta_text_span(440, 48, 96);
+        assert_eq!(right - left, 48 - 2 * META_PAD_DIP);
+        assert!(right - left > 48 - 2 * LIST_PAD_X_DIP);
+    }
+
+    #[test]
+    fn column_text_light_normal_is_the_measured_grey() {
+        assert_eq!(column_text_color(false, RowLook::Normal, false), 0x6D6D6D);
+    }
+
+    #[test]
+    fn column_text_light_selected_stays_grey() {
+        assert_eq!(column_text_color(false, RowLook::SelectedFocus, false), 0x6D6D6D);
+        assert_eq!(column_text_color(false, RowLook::SelectedFocusHover, false), 0x6D6D6D);
+        assert_eq!(column_text_color(false, RowLook::SelectedIdle, false), 0x6D6D6D);
+        assert_eq!(column_text_color(false, RowLook::SelectedIdleHover, false), 0x6D6D6D);
+    }
+
+    #[test]
+    fn column_text_light_cut_stays_grey() {
+        assert_eq!(column_text_color(false, RowLook::Normal, true), 0x6D6D6D);
+        assert_eq!(column_text_color(false, RowLook::SelectedFocus, true), 0x6D6D6D);
+    }
+
+    #[test]
+    fn column_text_light_hover_stays_grey() {
+        assert_eq!(column_text_color(false, RowLook::Hover, false), 0x6D6D6D);
+        assert_eq!(column_text_color(false, RowLook::Hover, true), 0x6D6D6D);
+    }
+
+    #[test]
+    fn column_text_dark_is_the_measured_grey() {
+        assert_eq!(column_text_color(true, RowLook::Normal, false), 0xDEDEDE);
+        assert_eq!(column_text_color(true, RowLook::Hover, false), 0xDEDEDE);
+        assert_eq!(column_text_color(true, RowLook::SelectedFocus, false), 0xDEDEDE);
+        assert_eq!(column_text_color(true, RowLook::SelectedIdle, false), 0xDEDEDE);
+        assert_eq!(column_text_color(true, RowLook::Normal, true), 0xDEDEDE);
     }
 
     #[test]
