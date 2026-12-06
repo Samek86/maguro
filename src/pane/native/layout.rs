@@ -148,6 +148,35 @@ pub(crate) const EXPLORER_ROW_DIP: i32 = 21;
 pub(crate) const HEADER_DIP: i32 = 28;
 /// Header label inset at 96 DPI. Date and Size text start 6 px into the cell.
 pub(crate) const HEADER_TEXT_PAD_DIP: i32 = 6;
+/// Extra left inset of the Name header, on top of [`HEADER_TEXT_PAD_DIP`].
+///
+/// Explorer's Name label is not at the same 6 px inset as Date and Size.
+/// At 96 DPI the hosted ItemsView (Windows 10 19045) draws Name's first ink
+/// at x=18 and Date/Size at column+6. The 9 pt face adds about 1 px of left
+/// side bearing, so the draw origin that lands on that ink is 17 px: the
+/// shared 6 plus this 11. The gap is not `scroll_x`, not [`shown_left`], and
+/// not the row indent (`pad_x` + icon + gap, which is where the file name
+/// sits). It stays on the Name column after a reorder, with the icon.
+pub(crate) const HEADER_NAME_EXTRA_DIP: i32 = 11;
+
+/// Column-header label box in physical pixels. `column_left` is the cell's
+/// left edge in the same space as the paint (client pixels, scroll applied).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderLabel {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+pub(crate) fn header_label_rect(column_left: i32, column_width: i32, header_h: i32, dpi: i32, name: bool) -> HeaderLabel {
+    let pad = px(dpi, HEADER_TEXT_PAD_DIP).max(1);
+    let extra = if name { px(dpi, HEADER_NAME_EXTRA_DIP).max(0) } else { 0 };
+    let left = column_left.saturating_add(pad).saturating_add(extra);
+    let right = column_left.saturating_add(column_width.max(0)).saturating_sub(pad);
+    let right = right.max(left.saturating_add(1));
+    HeaderLabel { left, top: 0, right, bottom: header_h.max(0) }
+}
 /// Minimum column width at 96 DPI.
 pub(crate) const MIN_COL_DIP: i32 = 40;
 /// Divider hit slop at 96 DPI, total width (half on each side of the line).
@@ -1004,6 +1033,26 @@ mod tests {
     }
 
     #[test]
+    fn name_header_label_is_eleven_dip_past_the_other_columns() {
+        let name = header_label_rect(0, 280, 28, 96, true);
+        assert_eq!((name.left, name.top, name.right, name.bottom), (17, 0, 274, 28));
+        let date = header_label_rect(280, 160, 28, 96, false);
+        assert_eq!((date.left, date.right), (286, 434));
+        let size = header_label_rect(440, 90, 28, 96, false);
+        assert_eq!(size.left, 446);
+        // 144 DPI: 6*144/96 = 9, 11*144/96 = 16, so Name starts at 25.
+        let name_hi = header_label_rect(0, 420, 42, 144, true);
+        assert_eq!(name_hi.left, 25);
+        assert_eq!(name_hi.bottom, 42);
+        assert_eq!(name_hi.right, 420 - 9);
+        let date_hi = header_label_rect(420, 240, 42, 144, false);
+        assert_eq!(date_hi.left, 420 + 9);
+        // A reordered Name column keeps the extra inset inside that column.
+        let moved = header_label_rect(280, 280, 28, 96, true);
+        assert_eq!(moved.left, 280 + 17);
+        assert_eq!(header_label_rect(-40, 280, 28, 96, true).left, -40 + 17);
+    }
+
     fn sort_chevron_sits_on_the_column_centre() {
         let up = sort_chevron(0, 280, true, 96);
         assert_eq!(up[1].0, 140.0);

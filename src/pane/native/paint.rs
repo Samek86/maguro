@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontFace, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_GLYPH_METRICS, DWRITE_GLYPH_RUN,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN};
@@ -27,8 +27,8 @@ use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHSTOCKICONINFO, SHGSI_ICON,
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
 
 use super::layout::{
-    col_index, detail_row_fill, empty_text_band, explorer_font_px, shown_left, shown_width, sort_chevron, sort_chevron_stroke, ListColors, PxRect, RowLook,
-    HEADER_TEXT_PAD_DIP,
+    col_index, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, shown_left, shown_width, sort_chevron, sort_chevron_stroke, ListColors,
+    PxRect, RowLook,
 };
 use crate::{px, LIST_FONT_BODY, LIST_FONT_META, LIST_SEL_BAR_DIP};
 use super::model::{Column, Direction, SortSpec};
@@ -60,10 +60,15 @@ pub(crate) struct RowPaint {
     /// Index in the filtered view, not the position inside `Frame::rows`.
     /// In a grouped details list this is the visual row, header included.
     pub slot: usize,
-    /// Icon view with group headers. `origin_*` is the cell's client position.
+    /// Icon view with group headers, or a flat icon cell with its own pitch.
+    /// `origin_*` is the cell's client position.
     pub placed: bool,
     pub origin_x: i32,
     pub origin_y: i32,
+    /// Icon row pitch. Zero uses [`Frame::row_h`].
+    pub cell_h: i32,
+    /// Label lines for this icon cell. Zero uses [`Frame::label_lines`].
+    pub lines: u8,
     /// An ok mark in this folder. The star is drawn on the icon, not by the overlay.
     pub marked: bool,
 }
@@ -97,6 +102,10 @@ pub(crate) struct Frame {
     pub icon_view: bool,
     pub columns: usize,
     pub cell_w: i32,
+    /// Selection width. Left-aligned in the cell.
+    pub content_w: i32,
+    pub origin_x: i32,
+    pub origin_y: i32,
     /// 1 for small-icon tiles, 2 for medium and larger.
     pub label_lines: u8,
     pub colors: ListColors,
@@ -298,9 +307,9 @@ fn build_formats(dpi: i32, face: &'static str, version: u64) -> windows::core::R
         head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, false, body_px)?,
         size_meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, true, meta_px)?,
         col_head: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, name_px)?,
-        tile: name_format(body_px, false)?,
-        label: name_format(body_px, true)?,
-        center: centered_line(body_px)?,
+        tile: name_format(name_px, false)?,
+        label: name_format(name_px, true)?,
+        center: centered_line(name_px)?,
     })
 }
 
@@ -308,7 +317,9 @@ fn build_formats(dpi: i32, face: &'static str, version: u64) -> windows::core::R
 fn name_format(dip: f32, wrap: bool) -> windows::core::Result<IDWriteTextFormat> {
     let format = text_format(DWRITE_FONT_WEIGHT_NORMAL, false, dip)?;
     unsafe {
-        let _ = format.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
+        // Break at spaces. A long word that does not fit breaks mid-word, then
+        // the last line ellipsizes. That is the hosted icon label.
+        let _ = format.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_EMERGENCY_BREAK } else { DWRITE_WORD_WRAPPING_NO_WRAP });
         let _ = format.SetParagraphAlignment(if wrap { DWRITE_PARAGRAPH_ALIGNMENT_NEAR } else { DWRITE_PARAGRAPH_ALIGNMENT_CENTER });
         let _ = format.SetTextAlignment(if wrap { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING });
         let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
@@ -827,14 +838,14 @@ impl Renderer {
         let width = shown_width(&frame.widths, &frame.shown).max(frame.client_w.saturating_add(frame.scroll_x)).max(1) as f32;
         let header = d2rect(-frame.scroll_x as f32, 0.0, -frame.scroll_x as f32 + width, frame.header_h as f32);
         fill(&self.target, &header, &self.header);
-        let pad = px(frame.dpi, HEADER_TEXT_PAD_DIP).max(1);
         let stroke = sort_chevron_stroke(frame.dpi);
         for (display, column) in frame.shown.iter().copied().enumerate() {
             let slot = col_index(column);
             let left = shown_left(&frame.widths, &frame.shown, display) - frame.scroll_x;
             let col_w = frame.widths[slot];
             let right = left + col_w;
-            let rect = d2rect((left + pad) as f32, 0.0, (right - pad) as f32, frame.header_h as f32);
+            let label = header_label_rect(left, col_w, frame.header_h, frame.dpi, column == Column::Name);
+            let rect = d2rect(label.left as f32, label.top as f32, label.right as f32, label.bottom as f32);
             self.draw_cached(&frame.headers[slot], role_for(column, true), rect, &text_brush);
             if col_w > 1 {
                 let x = right as f32 - 1.0;
@@ -1035,6 +1046,7 @@ impl Renderer {
     fn icon_cells(&mut self, frame: &Frame) {
         let columns = frame.columns.max(1);
         for row in &frame.rows {
+            let h = if row.cell_h > 0 { row.cell_h } else { frame.row_h };
             let (x, y) = if row.placed {
                 (row.origin_x, row.origin_y)
             } else {
@@ -1044,25 +1056,29 @@ impl Renderer {
                 if grid_row < top_row {
                     continue;
                 }
-                (col as i32 * frame.cell_w, (grid_row - top_row) as i32 * frame.row_h)
+                (frame.origin_x + col as i32 * frame.cell_w, frame.origin_y + (grid_row - top_row) as i32 * frame.row_h)
             };
-            if row.placed && (y >= self.h as i32 || y.saturating_add(frame.row_h) <= 0) {
+            if y >= self.h as i32 || y.saturating_add(h) <= 0 {
                 continue;
             }
-            self.cell_back(frame, row.look, row.focused, row.focus_live, x, y);
-            if frame.label_lines <= 1 {
-                self.tile_cell(frame, row, x, y);
+            self.cell_back(frame, row.look, row.focused, row.focus_live, x, y, h);
+            let lines = if row.lines > 0 { row.lines } else { frame.label_lines };
+            if lines <= 1 && frame.label_lines <= 1 {
+                self.tile_cell(frame, row, x, y, h);
             } else {
-                self.grid_cell(frame, row, x, y);
+                self.grid_cell(frame, row, x, y, h, lines);
             }
         }
     }
 
-    fn cell_back(&self, frame: &Frame, look: RowLook, focused: bool, focus_live: bool, x: i32, y: i32) {
+    fn cell_back(&self, frame: &Frame, look: RowLook, focused: bool, focus_live: bool, x: i32, y: i32, h: i32) {
+        // Explorer's icon selection is a square content box, left-aligned in the
+        // pitch, not a rounded fill of the whole cell.
+        let w = frame.content_w.max(1).min(frame.cell_w);
         let rr = D2D1_ROUNDED_RECT {
-            rect: d2rect(x as f32 + 1.0, y as f32 + 1.0, (x + frame.cell_w) as f32 - 1.0, (y + frame.row_h) as f32 - 1.0),
-            radiusX: frame.radius as f32,
-            radiusY: frame.radius as f32,
+            rect: d2rect(x as f32, y as f32, (x + w) as f32, (y + h) as f32),
+            radiusX: 0.0,
+            radiusY: 0.0,
         };
         if rr.rect.bottom <= rr.rect.top || rr.rect.right <= rr.rect.left {
             return;
@@ -1070,40 +1086,51 @@ impl Renderer {
         if let Some(fill) = self.look_brush(look) {
             unsafe { self.target.FillRoundedRectangle(&rr, fill) };
         }
-        self.paint_bar(look, x as f32, (y + 1) as f32, (x + frame.cell_w) as f32, (y + frame.row_h - 1) as f32, frame.dpi);
+        let bar_r = (x + frame.content_w.max(1).min(frame.cell_w)) as f32;
+        self.paint_bar(look, x as f32, y as f32, bar_r, (y + h) as f32, frame.dpi);
         if focused && focus_live {
             self.focus_outline(&rr, true);
         }
     }
 
-    fn tile_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32) {
+    fn tile_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32, h: i32) {
         let icon = frame.icon.max(1);
-        let left = x + frame.pad_x;
-        self.draw_glyph(frame, row, left as f32, y as f32 + (frame.row_h - icon) as f32 / 2.0, icon);
-        let text_left = left + icon + frame.icon_gap;
-        let text_right = x + frame.cell_w - frame.pad_x;
-        let rect = d2rect(text_left as f32, y as f32, text_right as f32, (y + frame.row_h) as f32);
+        // Small icons: 16 px glyph, label on the right, one line. Not the details pad.
+        let pad = px(frame.dpi, 4);
+        let gap = px(frame.dpi, 2);
+        let left = x + pad;
+        self.draw_glyph(frame, row, left as f32, y as f32 + (h - icon) as f32 / 2.0, icon);
+        let text_left = left + icon + gap;
+        let text_right = x + frame.content_w.max(1).min(frame.cell_w) - pad;
+        let rect = d2rect(text_left as f32, y as f32, text_right as f32, (y + h) as f32);
         let brush = self.name_brush(row);
         let text = String::from_utf16_lossy(&row.name);
         self.draw_cached(&text, TextRole::Tile, rect, &brush);
     }
 
-    fn grid_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32) {
+    fn grid_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32, h: i32, lines: u8) {
         let icon = frame.icon.max(1);
-        let pad = frame.pad_x.min(frame.cell_w / 4).max(1);
-        let gap = (frame.icon_gap / 2).max(1);
-        let (glyph_x, glyph_y) = super::grid::icon_box_origin(x, y, frame.cell_w, pad, icon);
+        let content = frame.content_w.max(1).min(frame.cell_w);
+        let gap = px(frame.dpi, super::grid::ICON_LABEL_GAP_DIP).max(1);
+        let (glyph_x, glyph_y) = super::grid::icon_box_origin(x, y, content, 0, icon);
         self.draw_glyph(frame, row, glyph_x as f32, glyph_y as f32, icon);
-        let text_top = super::grid::label_top(y, pad, icon, gap) as f32;
-        let text_bottom = (y + frame.row_h - pad) as f32;
-        let rect = d2rect((x + pad) as f32, text_top, (x + frame.cell_w - pad) as f32, text_bottom);
+        let text_top = super::grid::label_top(y, 0, icon, gap) as f32;
+        let text_bottom = (y + h) as f32;
+        let rect = d2rect(x as f32, text_top, (x + content) as f32, text_bottom);
         let brush = self.name_brush(row);
         let text = String::from_utf16_lossy(&row.name);
+        if lines <= 1 {
+            if self.draw_ascii_label(&text, rect, &brush) {
+                return;
+            }
+            self.draw_cached(&text, TextRole::Center, rect, &brush);
+            return;
+        }
         if self.draw_ascii_label(&text, rect, &brush) {
             return;
         }
         // A wrapping layout is several times a single line. Names that fit stay on the fast path.
-        let em = (LIST_FONT_BODY * frame.dpi.max(96) / 96).max(1);
+        let em = super::layout::explorer_font_px(frame.dpi);
         let estimate = text.chars().count() as i32 * em;
         let role = if estimate > (rect.right - rect.left) as i32 { TextRole::Label } else { TextRole::Center };
         self.draw_cached(&text, role, rect, &brush);
@@ -1114,10 +1141,10 @@ impl Renderer {
         if text.is_empty() || text.len() > 64 || !text.is_ascii() {
             return false;
         }
-        let font_px = LIST_FONT_BODY as f32 * self.dpi.max(96) as f32 / 96.0;
+        let font_px = super::layout::explorer_font_px(self.dpi) as f32;
         let stale = self.ascii.as_ref().is_none_or(|run| run.version != self.font_version || (run.font_px - font_px).abs() > 0.1);
         if stale {
-            self.ascii = ascii_run(&self.body, self.font_version, font_px);
+            self.ascii = ascii_run(&self.tile, self.font_version, font_px);
         }
         let Some(run) = self.ascii.as_ref() else { return false };
         let max_w = rect.right - rect.left;

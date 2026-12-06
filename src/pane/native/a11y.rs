@@ -95,6 +95,10 @@ pub(super) struct Live {
     pub icon_columns: usize,
     pub cell_w: i32,
     pub cell_h: i32,
+    pub grid_x: i32,
+    pub grid_y: i32,
+    /// Prefix of icon-row offsets under `grid_y`. Empty keeps a uniform `cell_h`.
+    pub icon_tops: Vec<i32>,
     pub flow: Option<Flow>,
 }
 
@@ -141,6 +145,9 @@ struct Book {
     icon_columns: usize,
     cell_w: i32,
     cell_h: i32,
+    grid_x: i32,
+    grid_y: i32,
+    icon_tops: Vec<i32>,
     flow: Option<Flow>,
 }
 
@@ -197,6 +204,9 @@ impl Book {
             icon_columns: live.icon_columns.max(1),
             cell_w: live.cell_w,
             cell_h: live.cell_h,
+            grid_x: live.grid_x,
+            grid_y: live.grid_y,
+            icon_tops: live.icon_tops,
             flow: live.flow,
         }
     }
@@ -305,11 +315,18 @@ impl Book {
             let columns = self.icon_columns.max(1);
             let (row, col) = grid::cell_of(index, columns);
             let top_row = self.top / columns;
+            let (y, h) = if self.icon_tops.len() > row.saturating_add(1) && self.icon_tops.len() > top_row {
+                let base = self.icon_tops[top_row];
+                let y0 = self.icon_tops[row];
+                (self.grid_y + y0 - base, self.icon_tops[row + 1].saturating_sub(y0).max(0))
+            } else {
+                (self.grid_y + (row as i32 - top_row as i32) * self.cell_h, self.cell_h.max(0))
+            };
             Rect {
-                x: self.origin_x + col as i32 * self.cell_w,
-                y: self.origin_y + (row as i32 - top_row as i32) * self.cell_h,
+                x: self.origin_x + self.grid_x + col as i32 * self.cell_w,
+                y: self.origin_y + y,
                 w: self.cell_w.max(0),
-                h: self.cell_h.max(0),
+                h,
             }
         }
     }
@@ -392,6 +409,29 @@ impl Book {
     }
 
     fn icon_rows(&self) -> Vec<Body> {
+        if self.icon_tops.len() >= 2 {
+            let columns = self.icon_columns.max(1);
+            let n = self.icon_tops.len() - 1;
+            if n == 0 || self.len() == 0 {
+                return Vec::new();
+            }
+            let top_row = (self.top / columns).min(n - 1);
+            let mut out = Vec::new();
+            for row in top_row..n {
+                let y = self.grid_y + self.icon_tops[row] - self.icon_tops[top_row];
+                if y >= self.client_h {
+                    break;
+                }
+                let start = row * columns;
+                let end = (start + columns).min(self.len());
+                for index in start..end {
+                    if !self.item_offscreen(index) {
+                        out.push(Body::Item { index });
+                    }
+                }
+            }
+            return out;
+        }
         let range = grid::visible_range(self.top, self.client_h, self.cell_h, self.icon_columns.max(1), self.len());
         (range.start..range.end).filter(|index| !self.item_offscreen(*index)).map(|index| Body::Item { index }).collect()
     }
@@ -461,6 +501,35 @@ impl Book {
                 Place::Miss => None,
             };
         }
+        if self.icon_tops.len() >= 2 && self.cell_w > 0 {
+            let columns = self.icon_columns.max(1);
+            let x = x.saturating_sub(self.grid_x);
+            if x < 0 || y < self.grid_y {
+                return None;
+            }
+            let col = (x / self.cell_w) as usize;
+            if col >= columns {
+                return None;
+            }
+            let n = self.icon_tops.len() - 1;
+            if n == 0 {
+                return None;
+            }
+            let top_row = (self.top / columns).min(n - 1);
+            let local = y - self.grid_y + self.icon_tops[top_row];
+            let total = self.icon_tops[n];
+            if local < self.icon_tops[top_row] || local >= total {
+                return None;
+            }
+            let mut lo = top_row;
+            let mut hi = n;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if self.icon_tops[mid] <= local { lo = mid } else { hi = mid }
+            }
+            let index = lo * columns + col;
+            return (index < self.len()).then_some(Child::Item(index));
+        }
         let grid = Grid {
             columns: self.icon_columns.max(1),
             rows: 0,
@@ -469,6 +538,9 @@ impl Book {
             icon: 1,
             lines: 1,
             count: self.len(),
+            origin_x: self.grid_x,
+            origin_y: self.grid_y,
+            content_w: self.cell_w.max(1),
         };
         grid::hit_cell(x, y, self.top, &grid).map(Child::Item)
     }
@@ -593,6 +665,9 @@ fn empty_book() -> Book {
         icon_columns: 1,
         cell_w: 0,
         cell_h: 0,
+        grid_x: 0,
+        grid_y: 0,
+        icon_tops: Vec::new(),
         flow: None,
     }
 }
@@ -1560,6 +1635,9 @@ mod tests {
             icon_columns: 1,
             cell_w: 800,
             cell_h: 21,
+            grid_x: 0,
+            grid_y: 0,
+            icon_tops: Vec::new(),
             flow: None,
         }
     }

@@ -487,7 +487,8 @@ pub(crate) fn details_hits(top: usize, count: usize, header: i32, row_h: i32, wi
     out
 }
 
-pub(crate) fn icon_hits(top: usize, columns: usize, cell_w: i32, cell_h: i32, count: usize, band: Rect) -> Vec<usize> {
+#[allow(dead_code)] // uniform helper kept for tests; variable rows hit through grid::Rows
+pub(crate) fn icon_hits(top: usize, columns: usize, cell_w: i32, cell_h: i32, count: usize, origin_x: i32, origin_y: i32, band: Rect) -> Vec<usize> {
     if columns == 0 || cell_w <= 0 || cell_h <= 0 || count == 0 {
         return Vec::new();
     }
@@ -498,8 +499,8 @@ pub(crate) fn icon_hits(top: usize, columns: usize, cell_w: i32, cell_h: i32, co
         if row < top_row {
             continue;
         }
-        let y = (row - top_row) as i32 * cell_h;
-        let x = col as i32 * cell_w;
+        let y = origin_y + (row - top_row) as i32 * cell_h;
+        let x = origin_x + col as i32 * cell_w;
         let cell = Rect { left: x, top: y, right: x + cell_w, bottom: y + cell_h };
         if band.intersects(cell) {
             out.push(index);
@@ -769,7 +770,7 @@ mod tests {
     fn band_hit_tests_account_for_scroll_in_details_icons_and_groups() {
         let details = details_hits(10, 30, 28, 28, 400, Rect::norm(0, 28, 100, 28 + 28 * 2));
         assert_eq!(details, vec![10, 11]);
-        let icons = icon_hits(4, 2, 100, 80, 10, Rect::norm(0, 80, 200, 160));
+        let icons = icon_hits(4, 2, 100, 80, 10, 0, 0, Rect::norm(0, 80, 200, 160));
         assert_eq!(icons, vec![6, 7]);
         let grouped = visual_hits(0, 6, 0, 10, 200, Rect::norm(0, 10, 50, 50), |visual| match visual {
             0 | 3 => None,
