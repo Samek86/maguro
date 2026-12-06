@@ -30,6 +30,12 @@ pub(crate) struct ListColors {
     pub bar_focus: Option<u32>,
     pub bar_idle: Option<u32>,
     pub accent: u32,
+    /// Column-header label. Not the row text colour.
+    pub header_text: u32,
+    /// 1 px rule at the right edge of each header cell. Dark matches the header fill.
+    pub header_rule: u32,
+    /// Sort chevron stroke.
+    pub sort_mark: u32,
 }
 
 pub(crate) fn list_colors(dark: bool) -> ListColors {
@@ -58,6 +64,9 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
             bar_focus: Some(focus.bar),
             bar_idle: Some(idle.bar),
             accent,
+            header_text: 0xDEDEDE,
+            header_rule: LIST_BG_DARK,
+            sort_mark: 0xC6C6C6,
         }
     } else {
         ListColors {
@@ -76,6 +85,9 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
             bar_focus: None,
             bar_idle: None,
             accent,
+            header_text: 0x4C607A,
+            header_rule: 0xE5E5E5,
+            sort_mark: 0x595959,
         }
     }
 }
@@ -131,8 +143,11 @@ pub(crate) const WIDTH_96: [i32; 4] = [280, 160, 140, 90];
 /// edge. That pitch is the 16 px small icon plus the ItemsView pad of 5.
 /// `LIST_ROW_DIP` stays the small-icon tile.
 pub(crate) const EXPLORER_ROW_DIP: i32 = 21;
-/// Header at 96 DPI. Tall enough for the 13 DIP medium header face.
+/// Header band at 96 DPI. The hosted Explorer header on this PC is 25 px
+/// (DirectUI, Windows 10 19045, 96 DPI). This stays 28.
 pub(crate) const HEADER_DIP: i32 = 28;
+/// Header label inset at 96 DPI. Date and Size text start 6 px into the cell.
+pub(crate) const HEADER_TEXT_PAD_DIP: i32 = 6;
 /// Minimum column width at 96 DPI.
 pub(crate) const MIN_COL_DIP: i32 = 40;
 /// Divider hit slop at 96 DPI, total width (half on each side of the line).
@@ -447,6 +462,77 @@ fn header_shown(content_x: i32, m: &Metrics, widths: &[i32; 4], shown: &[Column]
         x = right;
     }
     Hit::None
+}
+
+/// Sort chevron in physical pixels. Centred on the column, in the top of the header.
+/// Ascending points up. The stroke is one DIP. Measured on the ItemsView header:
+/// a `#595959` `^` / `v` about 8 by 5 px, not a triangle at the right of the label.
+pub(crate) fn sort_chevron(left: i32, width: i32, ascending: bool, dpi: i32) -> [(f32, f32); 3] {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let mid = left as f32 + width.max(1) as f32 * 0.5;
+    let half = 4.0 * scale;
+    let top = 0.5 * scale;
+    let bot = 4.0 * scale;
+    if ascending {
+        [(mid - half, bot), (mid, top), (mid + half, bot)]
+    } else {
+        [(mid - half, top), (mid, bot), (mid + half, top)]
+    }
+}
+
+pub(crate) fn sort_chevron_stroke(dpi: i32) -> f32 {
+    (dpi.max(96) as f32 / 96.0).max(1.0)
+}
+
+/// The pointer moved far enough to be a header reorder, not a click.
+pub(crate) fn header_drag_past(dx: i32, dy: i32, threshold: i32) -> bool {
+    let threshold = threshold.max(1);
+    dx.abs() >= threshold || dy.abs() >= threshold
+}
+
+/// Where `from` lands in the final order. `content_x` is in the original layout.
+/// Past the midpoint of another column, the dragged column sits on that side of it.
+pub(crate) fn reorder_slot(shown: &[Column], from: usize, content_x: i32, widths: &[i32; 4]) -> usize {
+    let len = shown.len();
+    if len == 0 || from >= len {
+        return 0;
+    }
+    let mut x = 0i32;
+    for (i, column) in shown.iter().enumerate() {
+        let w = widths[col_index(*column)].max(1);
+        if content_x < x + w {
+            if i == from {
+                return from;
+            }
+            let mut slot = if content_x < x + w / 2 { i } else { i + 1 };
+            if slot > from {
+                slot -= 1;
+            }
+            return slot.min(len - 1);
+        }
+        x += w;
+    }
+    len - 1
+}
+
+/// `shown` with the column at `from` moved to `slot`. Same order when the indexes match.
+pub(crate) fn moved_columns(shown: &[Column], from: usize, slot: usize) -> Vec<Column> {
+    let mut next = shown.to_vec();
+    if from >= next.len() || slot >= next.len() || from == slot {
+        return next;
+    }
+    let column = next.remove(from);
+    next.insert(slot, column);
+    next
+}
+
+/// Name-cell text span in client pixels. The icon stays on the Name column, wherever it sits.
+pub(crate) fn name_label_span(shown: &[Column], widths: &[i32; 4], pad: i32, icon: i32, gap: i32, scroll_x: i32) -> Option<(i32, i32)> {
+    let display = shown.iter().position(|column| *column == Column::Name)?;
+    let left = shown_left(widths, shown, display) - scroll_x;
+    let text_x = left + pad + icon + gap;
+    let text_right = left + widths[col_index(Column::Name)] - pad;
+    Some((text_x, text_right))
 }
 
 pub(crate) fn resize_width(width: i32, min_col: i32) -> i32 {
@@ -918,6 +1004,45 @@ mod tests {
     }
 
     #[test]
+    fn sort_chevron_sits_on_the_column_centre() {
+        let up = sort_chevron(0, 280, true, 96);
+        assert_eq!(up[1].0, 140.0);
+        assert!(up[1].1 < up[0].1 && up[1].1 < up[2].1, "ascending points up");
+        assert_eq!(up[0].0, 136.0);
+        assert_eq!(up[2].0, 144.0);
+        let date = sort_chevron(280, 160, false, 96);
+        assert_eq!(date[1].0, 360.0);
+        assert!(date[1].1 > date[0].1, "descending points down");
+        assert_eq!(sort_chevron_stroke(96), 1.0);
+        assert_eq!(sort_chevron_stroke(144), 1.5);
+        let wide = sort_chevron(0, 420, true, 144);
+        assert_eq!(wide[1].0, 210.0);
+        assert_eq!(wide[0].0, 204.0);
+    }
+
+    #[test]
+    fn reorder_moves_size_before_date_and_keeps_a_click() {
+        let shown = [Column::Name, Column::DateModified, Column::Type, Column::Size];
+        let widths = WIDTH_96;
+        assert!(!header_drag_past(2, 1, 4));
+        assert!(header_drag_past(4, 0, 4));
+        assert_eq!(reorder_slot(&shown, 3, 300, &widths), 1, "before the date midpoint");
+        assert_eq!(moved_columns(&shown, 3, 1), vec![Column::Name, Column::Size, Column::DateModified, Column::Type]);
+        assert_eq!(reorder_slot(&shown, 3, 400, &widths), 2, "past the date midpoint, still before type");
+        assert_eq!(reorder_slot(&shown, 3, 600, &widths), 3, "still inside the dragged column");
+        assert_eq!(moved_columns(&shown, 3, 3), shown.to_vec());
+        assert_eq!(reorder_slot(&shown, 0, 400, &widths), 1, "name past the date midpoint");
+        assert_eq!(moved_columns(&shown, 0, 1), vec![Column::DateModified, Column::Name, Column::Type, Column::Size]);
+        let (x, right) = name_label_span(&shown, &widths, 12, 16, 8, 0).unwrap();
+        assert_eq!(x, 36);
+        assert_eq!(right, 280 - 12);
+        let reordered = moved_columns(&shown, 0, 2);
+        let (x, right) = name_label_span(&reordered, &widths, 12, 16, 8, 0).unwrap();
+        assert_eq!(x, 160 + 140 + 12 + 16 + 8);
+        assert_eq!(right, 160 + 140 + 280 - 12);
+    }
+
+    #[test]
     fn theme_colours_follow_tokens_and_tint_with_the_accent() {
         let light = list_colors(false);
         let dark = list_colors(true);
@@ -933,6 +1058,12 @@ mod tests {
         assert_eq!(dark.line_strong, LIST_LINE_STRONG_DARK);
         assert_eq!(light.accent, ACCENT);
         assert_eq!(dark.accent, ACCENT);
+        assert_eq!(light.header_text, 0x4C607A);
+        assert_eq!(light.header_rule, 0xE5E5E5);
+        assert_eq!(light.sort_mark, 0x595959);
+        assert_eq!(dark.header_text, 0xDEDEDE);
+        assert_eq!(dark.header_rule, LIST_BG_DARK);
+        assert_eq!(dark.sort_mark, 0xC6C6C6);
         assert_eq!(light.hover, LIST_HOVER_LIGHT);
         assert_eq!(dark.hover, LIST_HOVER_DARK);
         assert_ne!(light.bg, dark.bg);

@@ -26,7 +26,10 @@ use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, Delete
 use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHSTOCKICONINFO, SHGSI_ICON, SHGSI_SMALLICON, SIID_DOCNOASSOC, SIID_FOLDER};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
 
-use super::layout::{col_index, detail_row_fill, empty_text_band, explorer_font_px, shown_left, shown_width, ListColors, PxRect, RowLook};
+use super::layout::{
+    col_index, detail_row_fill, empty_text_band, explorer_font_px, shown_left, shown_width, sort_chevron, sort_chevron_stroke, ListColors, PxRect, RowLook,
+    HEADER_TEXT_PAD_DIP,
+};
 use crate::{px, LIST_FONT_BODY, LIST_FONT_META, LIST_SEL_BAR_DIP};
 use super::model::{Column, Direction, SortSpec};
 use crate::ui_face;
@@ -130,7 +133,7 @@ pub(crate) struct Renderer {
     meta: IDWriteTextFormat,
     head: IDWriteTextFormat,
     size_meta: IDWriteTextFormat,
-    size_head: IDWriteTextFormat,
+    col_head: IDWriteTextFormat,
     tile: IDWriteTextFormat,
     label: IDWriteTextFormat,
     center: IDWriteTextFormat,
@@ -148,6 +151,9 @@ pub(crate) struct Renderer {
     bar_focus: ID2D1SolidColorBrush,
     bar_idle: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
+    header_text: ID2D1SolidColorBrush,
+    sort_mark: ID2D1SolidColorBrush,
+    header_rule: ID2D1SolidColorBrush,
     folder: Option<ID2D1Bitmap>,
     file: Option<ID2D1Bitmap>,
     /// Generic shell placeholders at the icon-view size. Keyed by (folder, px).
@@ -215,7 +221,8 @@ enum TextRole {
     Meta = 2,
     Head = 3,
     SizeMeta = 4,
-    SizeHead = 5,
+    /// Column header. 9 pt regular, left aligned. Group headers stay on [`TextRole::Head`].
+    ColHead = 5,
     Tile = 6,
     Label = 7,
     Center = 8,
@@ -235,7 +242,7 @@ struct TextFormats {
     meta: IDWriteTextFormat,
     head: IDWriteTextFormat,
     size_meta: IDWriteTextFormat,
-    size_head: IDWriteTextFormat,
+    col_head: IDWriteTextFormat,
     tile: IDWriteTextFormat,
     label: IDWriteTextFormat,
     center: IDWriteTextFormat,
@@ -252,7 +259,7 @@ impl Clone for TextFormats {
             meta: self.meta.clone(),
             head: self.head.clone(),
             size_meta: self.size_meta.clone(),
-            size_head: self.size_head.clone(),
+            col_head: self.col_head.clone(),
             tile: self.tile.clone(),
             label: self.label.clone(),
             center: self.center.clone(),
@@ -290,7 +297,7 @@ fn build_formats(dpi: i32, face: &'static str, version: u64) -> windows::core::R
         meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, meta_px)?,
         head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, false, body_px)?,
         size_meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, true, meta_px)?,
-        size_head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, true, body_px)?,
+        col_head: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, name_px)?,
         tile: name_format(body_px, false)?,
         label: name_format(body_px, true)?,
         center: centered_line(body_px)?,
@@ -434,6 +441,9 @@ impl Renderer {
         let bar_focus = solid(&target, colors.bar_focus.unwrap_or(colors.accent))?;
         let bar_idle = solid(&target, colors.bar_idle.unwrap_or(colors.accent))?;
         let accent = solid(&target, colors.accent)?;
+        let header_text = solid(&target, colors.header_text)?;
+        let sort_mark = solid(&target, colors.sort_mark)?;
+        let header_rule = solid(&target, colors.header_rule)?;
         let icon_px = crate::ui::px(dpi, 16).max(1) as u32;
         super::timing::mark("stock_icons_begin");
         let folder = stock_bitmap(&target, SIID_FOLDER, icon_px);
@@ -446,7 +456,7 @@ impl Renderer {
             meta: formats.meta,
             head: formats.head,
             size_meta: formats.size_meta,
-            size_head: formats.size_head,
+            col_head: formats.col_head,
             tile: formats.tile,
             label: formats.label,
             center: formats.center,
@@ -464,6 +474,9 @@ impl Renderer {
             bar_focus,
             bar_idle,
             accent,
+            header_text,
+            sort_mark,
+            header_rule,
             folder,
             file,
             stocks: std::collections::HashMap::new(),
@@ -592,7 +605,7 @@ impl Renderer {
             self.meta = formats.meta;
             self.head = formats.head;
             self.size_meta = formats.size_meta;
-            self.size_head = formats.size_head;
+            self.col_head = formats.col_head;
             self.tile = formats.tile;
             self.label = formats.label;
             self.center = formats.center;
@@ -615,6 +628,9 @@ impl Renderer {
         self.bar_focus = solid(&self.target, colors.bar_focus.unwrap_or(colors.accent))?;
         self.bar_idle = solid(&self.target, colors.bar_idle.unwrap_or(colors.accent))?;
         self.accent = solid(&self.target, colors.accent)?;
+        self.header_text = solid(&self.target, colors.header_text)?;
+        self.sort_mark = solid(&self.target, colors.sort_mark)?;
+        self.header_rule = solid(&self.target, colors.header_rule)?;
         self.colors = *colors;
         Ok(())
     }
@@ -805,25 +821,43 @@ impl Renderer {
     }
 
     fn header_bar(&mut self, frame: &Frame) {
-        let text_brush = self.text.clone();
-        let accent = self.accent.clone();
+        let text_brush = self.header_text.clone();
+        let mark = self.sort_mark.clone();
+        let rule = self.header_rule.clone();
         let width = shown_width(&frame.widths, &frame.shown).max(frame.client_w.saturating_add(frame.scroll_x)).max(1) as f32;
         let header = d2rect(-frame.scroll_x as f32, 0.0, -frame.scroll_x as f32 + width, frame.header_h as f32);
         fill(&self.target, &header, &self.header);
-        let y1 = frame.header_h as f32 - 1.0;
-        line(&self.target, 0.0, y1, width, y1, &self.line);
+        let pad = px(frame.dpi, HEADER_TEXT_PAD_DIP).max(1);
+        let stroke = sort_chevron_stroke(frame.dpi);
         for (display, column) in frame.shown.iter().copied().enumerate() {
             let slot = col_index(column);
             let left = shown_left(&frame.widths, &frame.shown, display) - frame.scroll_x;
-            let right = left + frame.widths[slot];
-            let text_right = right - frame.pad_x - if frame.sort.column == column { frame.pad_x + frame.icon / 2 } else { 0 };
-            let rect = d2rect((left + frame.pad_x) as f32, 0.0, text_right as f32, frame.header_h as f32);
+            let col_w = frame.widths[slot];
+            let right = left + col_w;
+            let rect = d2rect((left + pad) as f32, 0.0, (right - pad) as f32, frame.header_h as f32);
             self.draw_cached(&frame.headers[slot], role_for(column, true), rect, &text_brush);
-            if frame.sort.column == column {
-                let arrow = if frame.sort.direction == Direction::Ascending { "\u{25B2}" } else { "\u{25BC}" };
-                let arect = d2rect((right - frame.pad_x - frame.icon) as f32, 0.0, (right - 2) as f32, frame.header_h as f32);
-                self.draw_cached(arrow, TextRole::Head, arect, &accent);
+            if col_w > 1 {
+                let x = right as f32 - 1.0;
+                line(&self.target, x, 0.0, x, frame.header_h as f32, &rule);
             }
+            if frame.sort.column == column {
+                let [a, b, c] = sort_chevron(left, col_w, frame.sort.direction == Direction::Ascending, frame.dpi);
+                self.stroke_chevron(a, b, c, stroke, &mark);
+            }
+        }
+    }
+
+    /// 1 px sort chevron. `b` is the point. The other two are the feet.
+    fn stroke_chevron(&self, a: (f32, f32), b: (f32, f32), c: (f32, f32), stroke: f32, brush: &ID2D1SolidColorBrush) {
+        unsafe {
+            let previous = self.target.GetAntialiasMode();
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let a = std::mem::transmute::<[f32; 2], _>([a.0, a.1]);
+            let b = std::mem::transmute::<[f32; 2], _>([b.0, b.1]);
+            let c = std::mem::transmute::<[f32; 2], _>([c.0, c.1]);
+            let _ = self.target.DrawLine(a, b, brush, stroke, None::<&ID2D1StrokeStyle>);
+            let _ = self.target.DrawLine(b, c, brush, stroke, None::<&ID2D1StrokeStyle>);
+            self.target.SetAntialiasMode(previous);
         }
     }
 
@@ -1221,7 +1255,7 @@ impl Renderer {
             TextRole::Meta => &self.meta,
             TextRole::Head => &self.head,
             TextRole::SizeMeta => &self.size_meta,
-            TextRole::SizeHead => &self.size_head,
+            TextRole::ColHead => &self.col_head,
             TextRole::Tile => &self.tile,
             TextRole::Label => &self.label,
             TextRole::Center => &self.center,
@@ -1233,7 +1267,7 @@ fn role_of_column(column: usize, header: bool) -> TextRole {
     let size = column == super::layout::col_index(Column::Size);
     let name = column == super::layout::col_index(Column::Name);
     if header {
-        if size { TextRole::SizeHead } else { TextRole::Head }
+        TextRole::ColHead
     } else if size {
         TextRole::SizeMeta
     } else if name {
@@ -1245,7 +1279,7 @@ fn role_of_column(column: usize, header: bool) -> TextRole {
 
 fn role_for(column: Column, header: bool) -> TextRole {
     if header {
-        if column == Column::Size { TextRole::SizeHead } else { TextRole::Head }
+        TextRole::ColHead
     } else if column == Column::Size {
         TextRole::SizeMeta
     } else if column == Column::Name {
