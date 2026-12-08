@@ -380,7 +380,7 @@ unsafe fn place(h: HWND, g: &Geo, sn: &Snap) {
             }
         }
     }
-    move_to(ctl(h, S_SEARCH), inset(g.search, sc(sn.dpi, 2)), true);
+    move_edit(ctl(h, S_SEARCH), inset(g.search, sc(sn.dpi, 2)), true);
     move_to(ctl(h, S_CLOSE), g.close, true);
     let content = g.content;
     for item in &g.items {
@@ -406,7 +406,7 @@ unsafe fn place(h: HWND, g: &Geo, sn: &Snap) {
                 }
             }
             Item::KeyBar { edit, reset } => {
-                move_to(ctl(h, S_KEYQ), inset(*edit, sc(sn.dpi, 2)), intersects(*edit, content));
+                move_edit(ctl(h, S_KEYQ), inset(*edit, sc(sn.dpi, 2)), intersects(*edit, content));
                 move_to(ctl(h, S_RESET), *reset, intersects(*reset, content));
             }
             Item::FavRow { i, rename, btn, .. } if *i != usize::MAX && *i < 128 && btn.right > btn.left => {
@@ -447,6 +447,34 @@ unsafe fn move_to(h: HWND, r: RECT, show: bool) {
         return;
     }
     let _ = SetWindowPos(h, None, r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+/// A single-line EDIT draws its line from the top of its client area, and fonts such as
+/// Malgun Gothic carry a tall descent, so the glyphs ride high in a tall frame. Push the
+/// control down until the glyph band (internal leading to baseline) sits at the frame's middle.
+unsafe fn move_edit(h: HWND, r: RECT, show: bool) {
+    let avail = r.bottom - r.top;
+    let Some((lead, ascent)) = edit_metrics(h) else { return move_to(h, r, show) };
+    let glyph_mid = (lead + ascent) / 2;
+    let shift = (avail / 2 - glyph_mid).clamp(0, (avail - ascent - 2).max(0));
+    move_to(h, RECT { top: r.top + shift, ..r }, show);
+}
+
+unsafe fn edit_metrics(h: HWND) -> Option<(i32, i32)> {
+    if h.0.is_null() {
+        return None;
+    }
+    let font = HFONT(SendMessageW(h, WM_GETFONT, None, None).0 as _);
+    let dc = GetDC(Some(h));
+    if dc.is_invalid() {
+        return None;
+    }
+    let old = SelectObject(dc, font.into());
+    let mut tm = TEXTMETRICW::default();
+    let ok = GetTextMetricsW(dc, &mut tm).as_bool();
+    SelectObject(dc, old);
+    ReleaseDC(Some(h), dc);
+    ok.then_some((tm.tmInternalLeading, tm.tmAscent))
 }
 
 unsafe fn paint(h: HWND) {
@@ -1618,6 +1646,21 @@ thread_local! {
 
 unsafe extern "system" fn ask_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => {
+            let dc = HDC(wp.0 as _);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(h, &mut rc);
+            crate::fill(dc, rc, crate::pal().card);
+            return LRESULT(1);
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+            let dc = HDC(wp.0 as _);
+            SetBkMode(dc, TRANSPARENT);
+            SetBkColor(dc, crate::cref(crate::pal().card));
+            SetTextColor(dc, crate::cref(crate::pal().text));
+            SetDCBrushColor(dc, crate::cref(crate::pal().card));
+            return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+        }
         WM_DRAWITEM => {
             draw_btn(&*(lp.0 as *const DRAWITEMSTRUCT));
             return LRESULT(1);
@@ -1667,19 +1710,23 @@ unsafe fn ask(owner: HWND, title: &str, initial: &str) -> Option<String> {
     let _ = GetWindowRect(owner, &mut orc);
     let x = orc.left + (orc.right - orc.left - ww) / 2;
     let y = orc.top + (orc.bottom - orc.top - hh) / 2;
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    // Shown only after the dark caption attributes are set, or the first frame stays light.
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     let h = CreateWindowExW(WS_EX_DLGMODALFRAME, w!("GridsAsk"), &HSTRING::from(title), style, x, y, ww, hh, Some(owner), None, None, None).unwrap_or_default();
     if h.0.is_null() {
         return None;
     }
+    style_window(h);
     let font = ST.with(|s| s.borrow().font);
     let edit = child_at(h, w!("EDIT"), initial, 0x80 | 0x00010000 | WS_BORDER.0, 10, font);
+    theme_ctl(edit);
     ASK_EDIT.with(|e| e.set(edit));
     let _ = child_at(h, w!("BUTTON"), tx(s("OK", "확인", "OK")), 0xB | 0x00010000, 1, font);
     let _ = child_at(h, w!("BUTTON"), tx(CLOSE_L), 0xB | 0x00010000, 2, font);
     let _ = SetWindowPos(edit, None, sc(dpi, 16), sc(dpi, 16), ww - sc(dpi, 48), sc(dpi, 28), SWP_NOZORDER);
     let _ = SetWindowPos(ctl(h, 1), None, ww - sc(dpi, 200), sc(dpi, 60), sc(dpi, 80), sc(dpi, 28), SWP_NOZORDER);
     let _ = SetWindowPos(ctl(h, 2), None, ww - sc(dpi, 108), sc(dpi, 60), sc(dpi, 80), sc(dpi, 28), SWP_NOZORDER);
+    let _ = ShowWindow(h, SW_SHOW);
     crate::keys::set_modal(true);
     let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(owner, false);
     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
