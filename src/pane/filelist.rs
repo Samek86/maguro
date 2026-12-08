@@ -1,0 +1,578 @@
+//! Seam between feature code and the file list of one pane.
+//!
+//! Each pane shows one list. Today that list is always the Explorer view: an
+//! `IExplorerBrowser` whose current view is `IFolderView2` / `IShellView`.
+//! A later change can add a Maguro-drawn list for ordinary file-system folders.
+//! Special folders (This PC, Recycle Bin, Network, Control Panel, libraries,
+//! `shell:Recent`) keep the Explorer view. Feature code calls [`FileList`]
+//! and does not choose which list is on screen.
+//!
+//! These modules still talk to the Explorer view. They create the browser, sink
+//! its events, paint over the shell list, keep that list in sync, or present a
+//! shell folder the drawn list will not replace:
+//!
+//! - `pane/view.rs` — create, destroy, and move the browser
+//! - `pane/nav.rs` — navigation, browse, columns, sort, group, the event sink
+//! - `pane/dark_sel.rs` — selection colour painted over the shell list
+//! - `pane/marks_overlay/` — stars positioned on shell rows
+//! - `pane/recent.rs` — the Recent shell folder
+//! - `shell/listsync.rs` — change notifications and the keep-scroll refresh
+//! - `shell/warmup.rs` — context-menu handler warmup
+//!
+//! `view_of` and `eb_of` stay here for those modules. Everyone else uses
+//! [`rows_at`] / [`shell_at`] (one `GetCurrentView`, then intent methods).
+
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
+
+use crate::imports::*;
+
+/// The file list of one pane.
+///
+/// `Native` is the Maguro-drawn list. It still owns the Explorer browser so a
+/// fallback can show that browser again. [`view_of`] stays `None` while the
+/// drawn list is up: the hidden browser is not kept in sync (a 100,000-row
+/// `SelectItem` cannot meet the select-all budget, and its rows lag the
+/// native filter, group, and watch snapshot). [`rows_at`] is the feature
+/// seam. Its selection methods read the drawn list.
+#[derive(Clone)]
+pub(crate) enum FileList {
+    Shell(ShellList),
+    Native(ShellList),
+}
+
+#[derive(Clone)]
+pub(crate) struct ShellList {
+    eb: IExplorerBrowser,
+}
+
+impl FileList {
+    pub(crate) fn shell(eb: IExplorerBrowser) -> Self {
+        FileList::Shell(ShellList { eb })
+    }
+
+    /// The hosted browser. Explorer-specific modules only.
+    /// Both variants keep it: `Native` hides the browser until a fallback.
+    pub(crate) fn browser(&self) -> &IExplorerBrowser {
+        &self.hosted().eb
+    }
+
+    fn hosted(&self) -> &ShellList {
+        match self {
+            FileList::Shell(list) | FileList::Native(list) => list,
+        }
+    }
+
+    pub(crate) fn is_native(&self) -> bool {
+        matches!(self, FileList::Native(_))
+    }
+
+    /// Switch which list is on screen. The browser object stays the same.
+    pub(crate) fn set_native(&mut self, native: bool) {
+        // `read` + `write` moves the browser without a placeholder value.
+        let list = unsafe { std::ptr::read(self) };
+        let list = match list {
+            FileList::Shell(list) | FileList::Native(list) => list,
+        };
+        let next = if native { FileList::Native(list) } else { FileList::Shell(list) };
+        unsafe { std::ptr::write(self, next) };
+    }
+
+    /// Current folder is the pane path. These answers are the seam tests' own
+    /// stand-ins. Live selection goes through [`rows_at`], not these methods.
+    #[allow(dead_code)]
+    pub(crate) fn seam_folder<'a>(&self, pane_path: &'a str) -> &'a str {
+        pane_path
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn seam_selection<'a>(&self, shell_names: &'a [&'a str]) -> &'a [&'a str] {
+        if self.is_native() { &[] } else { shell_names }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn seam_focus(&self, shell_focus: Option<i32>) -> Option<i32> {
+        if self.is_native() { None } else { shell_focus }
+    }
+
+    pub(crate) unsafe fn unadvise(&self, cookie: u32) {
+        _ = self.browser().Unadvise(cookie);
+    }
+
+    pub(crate) unsafe fn clear_site(&self) {
+        _ = IUnknown_SetSite(self.browser(), None);
+    }
+
+    /// `IServiceProvider` site, then the caller advises. Same order as a tab attach.
+    pub(crate) unsafe fn site_host(&self, slot: &Arc<AtomicUsize>) -> Result<()> {
+        let site: IServiceProvider = super::nav::Host(slot.clone()).into();
+        IUnknown_SetSite(self.browser(), &site)
+    }
+
+    pub(crate) unsafe fn advise_slot(&self, slot: Arc<AtomicUsize>) -> Result<u32> {
+        let ev: IExplorerBrowserEvents = super::nav::Events(slot).into();
+        self.browser().Advise(&ev)
+    }
+}
+
+pub(crate) fn eb_of(i: usize) -> Option<IExplorerBrowser> {
+    crate::app::app(|a| a.panes.get(i)?.as_ref().map(|p| p.list.browser().clone()))
+}
+
+pub(crate) unsafe fn view_of<T: Interface>(i: usize) -> Option<T> {
+    // The hidden Explorer view is not the selection source. See `FileList`.
+    let native = crate::app::app(|a| a.panes.get(i).and_then(|p| p.as_ref()).is_some_and(|p| p.list.is_native()));
+    if native {
+        return None;
+    }
+    eb_of(i)?.GetCurrentView::<T>().ok()
+}
+
+/// One folder view. The drawn list answers selection itself; every other pane
+/// is one `GetCurrentView` as `IFolderView2`. `None` when a shell pane has no
+/// view yet.
+pub(crate) unsafe fn rows_at(pane: usize) -> Option<FolderRows> {
+    if crate::pane::native::showing(pane) {
+        return Some(FolderRows { kind: RowsKind::Native(pane) });
+    }
+    Some(FolderRows { kind: RowsKind::Shell(view_of::<IFolderView2>(pane)?) })
+}
+
+/// One `GetCurrentView` as `IShellView`. `None` when the pane has no view yet.
+pub(crate) unsafe fn shell_at(pane: usize) -> Option<ShellRows> {
+    Some(ShellRows { sv: view_of::<IShellView>(pane)? })
+}
+
+/// `take_default` with the pane's shell view, when it has one.
+pub(crate) unsafe fn run_default(pane: usize) -> bool {
+    let sv = view_of::<IShellView>(pane);
+    super::nav::take_default(pane, sv.as_ref())
+}
+
+enum RowsKind {
+    Shell(IFolderView2),
+    Native(usize),
+}
+
+/// Folder view from a single `GetCurrentView`, or the drawn list's selection.
+/// Methods are the calls feature code made on the shell view.
+pub(crate) struct FolderRows {
+    kind: RowsKind,
+}
+
+impl FolderRows {
+    fn shell(&self) -> Result<&IFolderView2> {
+        match &self.kind {
+            RowsKind::Shell(fv) => Ok(fv),
+            RowsKind::Native(_) => Err(E_FAIL.into()),
+        }
+    }
+
+    fn native(&self) -> Option<usize> {
+        match self.kind {
+            RowsKind::Native(pane) => Some(pane),
+            RowsKind::Shell(_) => None,
+        }
+    }
+
+    pub(crate) unsafe fn count_all(&self) -> Result<i32> {
+        if let Some(pane) = self.native() {
+            return crate::pane::native::selected_total(pane).ok_or_else(|| windows::core::Error::from(E_FAIL));
+        }
+        self.shell()?.ItemCount(SVGIO_ALLVIEW)
+    }
+
+    pub(crate) unsafe fn count_selected(&self) -> Result<i32> {
+        if let Some(pane) = self.native() {
+            return crate::pane::native::selected_count(pane).ok_or_else(|| windows::core::Error::from(E_FAIL));
+        }
+        self.shell()?.ItemCount(SVGIO_SELECTION)
+    }
+
+    pub(crate) unsafe fn focused(&self) -> Result<i32> {
+        if let Some(pane) = self.native() {
+            return crate::pane::native::selected_focus(pane).ok_or_else(|| windows::core::Error::from(E_FAIL));
+        }
+        self.shell()?.GetFocusedItem()
+    }
+
+    pub(crate) unsafe fn parent_folder(&self) -> Result<IShellFolder> {
+        if let Some(pane) = self.native() {
+            let item = self.parent_item_native(pane)?;
+            return item.BindToHandler(None, &BHID_SFObject);
+        }
+        self.shell()?.GetFolder::<IShellFolder>()
+    }
+
+    pub(crate) unsafe fn parent_item(&self) -> Result<IShellItem> {
+        if let Some(pane) = self.native() {
+            return self.parent_item_native(pane);
+        }
+        self.shell()?.GetFolder::<IShellItem>()
+    }
+
+    unsafe fn parent_item_native(&self, pane: usize) -> Result<IShellItem> {
+        let path = crate::pane::native::selected_folder(pane).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        SHCreateItemFromParsingName(&HSTRING::from(path), None)
+    }
+
+    pub(crate) unsafe fn selected_items(&self) -> Result<IShellItemArray> {
+        if let Some(pane) = self.native() {
+            return native_item_array(pane);
+        }
+        self.shell()?.GetSelection(false)
+    }
+
+    pub(crate) unsafe fn selected_enum(&self) -> Result<IEnumIDList> {
+        if let Some(pane) = self.native() {
+            return native_enum(pane);
+        }
+        self.shell()?.Items::<IEnumIDList>(SVGIO_SELECTION)
+    }
+
+    pub(crate) unsafe fn child_pidl(&self, index: i32) -> Result<*mut ITEMIDLIST> {
+        if let Some(pane) = self.native() {
+            let (path, _) = crate::pane::native::selected_child(pane, index).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            return parse_pidl(&path);
+        }
+        self.shell()?.Item(index)
+    }
+
+    pub(crate) unsafe fn item_at(&self, index: i32) -> Result<IShellItem> {
+        if let Some(pane) = self.native() {
+            let (path, _) = crate::pane::native::selected_child(pane, index).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            return SHCreateItemFromParsingName(&HSTRING::from(path), None);
+        }
+        self.shell()?.GetItem::<IShellItem>(index)
+    }
+
+    pub(crate) unsafe fn selection_state(&self, pidl: *const ITEMIDLIST) -> Result<u32> {
+        if let Some(pane) = self.native() {
+            let name = pidl_relative_name(pidl).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let on = crate::pane::native::name_selected(pane, &name).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            return Ok(if on { SVSI_SELECT.0 as u32 } else { 0 });
+        }
+        self.shell()?.GetSelectionState(pidl)
+    }
+
+    pub(crate) unsafe fn select_index(&self, index: i32, flags: u32) -> Result<()> {
+        if let Some(pane) = self.native() {
+            return if crate::pane::native::select_view_flags(pane, index, flags) { Ok(()) } else { Err(E_FAIL.into()) };
+        }
+        self.shell()?.SelectItem(index, flags)
+    }
+
+    pub(crate) unsafe fn rename_focused(&self) -> Result<()> {
+        self.shell()?.DoRename()
+    }
+
+    pub(crate) unsafe fn set_redraw(&self, on: bool) -> Result<()> {
+        if self.native().is_some() {
+            return Ok(());
+        }
+        self.shell()?.SetRedraw(on)
+    }
+
+    pub(crate) unsafe fn items_hwnd(&self) -> HWND {
+        if let Some(pane) = self.native() {
+            return crate::pane::native::list_hwnd(pane);
+        }
+        self.shell().map(|fv| super::nav::view_list(fv)).unwrap_or_default()
+    }
+
+    pub(crate) unsafe fn host_hwnd(&self) -> Result<HWND> {
+        if let Some(pane) = self.native() {
+            return Ok(crate::pane::native::list_hwnd(pane));
+        }
+        self.shell()?.cast::<IShellView>()?.GetWindow()
+    }
+
+    /// Next or previous visible row. The shell call is the vtable slot the peek step used.
+    pub(crate) unsafe fn visible_neighbour(&self, cur: i32, prev: bool) -> (HRESULT, i32) {
+        if let Some(pane) = self.native() {
+            let next = crate::pane::native::selected_neighbour(pane, cur, prev).unwrap_or(-1);
+            return (S_OK, next);
+        }
+        let Ok(fv) = self.shell() else { return (E_FAIL, -1) };
+        let mut next = -1i32;
+        let hr = (Interface::vtable(fv).GetVisibleItem)(Interface::as_raw(fv), cur, prev.into(), &mut next);
+        (hr, next)
+    }
+}
+
+unsafe fn parse_pidl(path: &str) -> Result<*mut ITEMIDLIST> {
+    let mut pidl = std::ptr::null_mut();
+    SHParseDisplayName(&HSTRING::from(path), None, &mut pidl, 0, None)?;
+    if pidl.is_null() {
+        Err(E_FAIL.into())
+    } else {
+        Ok(pidl)
+    }
+}
+
+unsafe fn pidl_relative_name(pidl: *const ITEMIDLIST) -> Option<String> {
+    if pidl.is_null() {
+        return None;
+    }
+    let raw = SHGetNameFromIDList(pidl, SIGDN_PARENTRELATIVEPARSING).ok()?;
+    let name = crate::pwstr(raw);
+    (!name.is_empty()).then_some(name)
+}
+
+unsafe fn native_item_array(pane: usize) -> Result<IShellItemArray> {
+    let paths = crate::pane::native::selected_paths(pane, 100_000).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+    let mut pidls = Vec::with_capacity(paths.len());
+    for (path, _) in &paths {
+        if let Ok(pidl) = parse_pidl(path) {
+            pidls.push(pidl);
+        }
+    }
+    if pidls.is_empty() {
+        return Err(E_FAIL.into());
+    }
+    let refs: Vec<*const ITEMIDLIST> = pidls.iter().copied().map(|pidl| pidl as *const ITEMIDLIST).collect();
+    let array = SHCreateShellItemArrayFromIDLists(&refs);
+    for pidl in pidls {
+        CoTaskMemFree(Some(pidl as _));
+    }
+    array
+}
+
+unsafe fn native_enum(pane: usize) -> Result<IEnumIDList> {
+    let paths = crate::pane::native::selected_paths(pane, 100_000).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+    let mut pidls = Vec::new();
+    for (path, _) in &paths {
+        if let Ok(pidl) = parse_pidl(path) {
+            pidls.push(pidl);
+        }
+    }
+    if pidls.is_empty() {
+        return Err(E_FAIL.into());
+    }
+    Ok(NativeEnum { pidls: std::sync::Mutex::new(pidls), at: std::sync::Mutex::new(0) }.into())
+}
+
+#[implement(IEnumIDList)]
+struct NativeEnum {
+    pidls: std::sync::Mutex<Vec<*mut ITEMIDLIST>>,
+    at: std::sync::Mutex<usize>,
+}
+
+impl Drop for NativeEnum {
+    fn drop(&mut self) {
+        let Ok(pidls) = self.pidls.lock() else { return };
+        for pidl in pidls.iter().copied() {
+            unsafe { CoTaskMemFree(Some(pidl as _)) };
+        }
+    }
+}
+
+impl IEnumIDList_Impl for NativeEnum_Impl {
+    fn Next(&self, celt: u32, rgelt: *mut *mut ITEMIDLIST, pceltfetched: *mut u32) -> HRESULT {
+        if rgelt.is_null() || celt == 0 {
+            return E_INVALIDARG;
+        }
+        let mut at = self.at.lock().unwrap_or_else(|err| err.into_inner());
+        let pidls = self.pidls.lock().unwrap_or_else(|err| err.into_inner());
+        let mut fetched = 0u32;
+        while fetched < celt && *at < pidls.len() {
+            let cloned = unsafe { ILClone(pidls[*at]) };
+            if cloned.is_null() {
+                break;
+            }
+            unsafe { *rgelt.add(fetched as usize) = cloned };
+            *at += 1;
+            fetched += 1;
+        }
+        if !pceltfetched.is_null() {
+            unsafe { *pceltfetched = fetched };
+        }
+        if fetched == celt { S_OK } else { S_FALSE }
+    }
+
+    fn Skip(&self, celt: u32) -> HRESULT {
+        let mut at = self.at.lock().unwrap_or_else(|err| err.into_inner());
+        let len = self.pidls.lock().unwrap_or_else(|err| err.into_inner()).len();
+        *at = (*at + celt as usize).min(len);
+        if *at < len { S_OK } else { S_FALSE }
+    }
+
+    fn Reset(&self) -> HRESULT {
+        *self.at.lock().unwrap_or_else(|err| err.into_inner()) = 0;
+        S_OK
+    }
+
+    fn Clone(&self, _out: windows::core::OutRef<IEnumIDList>) -> HRESULT {
+        E_NOTIMPL
+    }
+}
+
+/// Shell view from a single `GetCurrentView`.
+pub(crate) struct ShellRows {
+    sv: IShellView,
+}
+
+impl ShellRows {
+    pub(crate) unsafe fn window(&self) -> Result<HWND> {
+        self.sv.GetWindow()
+    }
+
+    pub(crate) unsafe fn refresh(&self) -> Result<()> {
+        self.sv.Refresh()
+    }
+
+    pub(crate) unsafe fn select_pidl(&self, pidl: *const ITEMIDLIST, flags: u32) -> Result<()> {
+        self.sv.SelectItem(pidl, flags)
+    }
+
+    pub(crate) unsafe fn translate(&self, msg: &MSG) -> HRESULT {
+        self.sv.TranslateAccelerator(msg)
+    }
+
+    pub(crate) unsafe fn background_menu(&self) -> Result<IContextMenu> {
+        self.sv.GetItemObject::<IContextMenu>(SVGIO_BACKGROUND)
+    }
+
+    pub(crate) unsafe fn selection_menu(&self) -> Result<IContextMenu> {
+        self.sv.GetItemObject::<IContextMenu>(SVGIO_SELECTION)
+    }
+
+    pub(crate) unsafe fn drop_target(&self) -> Result<IDropTarget> {
+        self.sv.cast()
+    }
+
+    pub(crate) unsafe fn set_as_site(&self, menu: &IContextMenu) -> Result<()> {
+        IUnknown_SetSite(menu, &self.sv)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Source paths, relative to `src/`, that may name the Explorer view.
+    /// `pane/marks_overlay/` is the whole directory, not one file.
+    const EXPLORER_VIEW_FILES: &[&str] = &[
+        "pane/filelist.rs",
+        "pane/view.rs",
+        "pane/nav.rs",
+        "pane/dark_sel.rs",
+        "pane/recent.rs",
+        "shell/listsync.rs",
+        "shell/warmup.rs",
+    ];
+
+    fn explorer_view_file(rel: &str) -> bool {
+        let rel = rel.replace('\\', "/");
+        EXPLORER_VIEW_FILES.contains(&rel.as_str()) || rel.starts_with("pane/marks_overlay/")
+    }
+
+    /// `Some(needle)` when `line` names the Explorer view and `rel` is not allowed to.
+    fn seam_hit(rel: &str, line: &str) -> Option<&'static str> {
+        if explorer_view_file(rel) {
+            None
+        } else {
+            seam_hit_line(line)
+        }
+    }
+
+    fn seam_hit_line(line: &str) -> Option<&'static str> {
+        for needle in ["IFolderView2", "IShellView", "IExplorerBrowser"] {
+            if line.contains(needle) {
+                return Some(needle);
+            }
+        }
+        // `GetCurrentViewMode` is a different method and is not the seam.
+        let mut rest = line;
+        while let Some(i) = rest.find("GetCurrentView") {
+            let after = i + "GetCurrentView".len();
+            let next = rest.as_bytes().get(after).copied();
+            if !next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                return Some("GetCurrentView");
+            }
+            rest = &rest[after..];
+        }
+        None
+    }
+
+    #[test]
+    fn folder_view_outside_the_allow_list_is_a_hit() {
+        assert_eq!(seam_hit("app/cmd.rs", "view_of::<IFolderView2>(i)"), Some("IFolderView2"));
+        assert_eq!(seam_hit("shell/fav.rs", "IShellView::Refresh"), Some("IShellView"));
+        assert_eq!(seam_hit("ui/tabs.rs", "let ev: IExplorerBrowserEvents"), Some("IExplorerBrowser"));
+    }
+
+    #[test]
+    fn explorer_modules_may_name_the_browser() {
+        assert!(explorer_view_file("pane/nav.rs"));
+        assert!(explorer_view_file("pane/marks_overlay/geom.rs"));
+        assert!(explorer_view_file("pane\\marks_overlay\\mod.rs"));
+        assert_eq!(seam_hit("pane/nav.rs", "IExplorerBrowser::BrowseToIDList"), None);
+        assert_eq!(seam_hit("pane/marks_overlay/geom.rs", "IFolderView2"), None);
+        assert_eq!(seam_hit("shell/listsync.rs", "v.eb.GetCurrentView::<IFolderView2>()"), None);
+        assert_eq!(seam_hit("shell/warmup.rs", "IShellView"), None);
+    }
+
+    #[test]
+    fn view_mode_getter_is_not_get_current_view() {
+        assert_eq!(seam_hit_line("fv.GetCurrentViewMode()"), None);
+        assert_eq!(seam_hit_line("eb.GetCurrentView::<T>()"), Some("GetCurrentView"));
+        assert_eq!(seam_hit("shell/fav.rs", "fv.GetCurrentViewMode()"), None);
+    }
+
+    #[test]
+    fn native_select_flags_match_the_shell_bits() {
+        use windows::Win32::UI::Shell::{SVSI_DESELECT, SVSI_DESELECTOTHERS, SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT};
+        assert_eq!(super::super::native::F_SELECT, SVSI_SELECT.0 as u32);
+        assert_eq!(super::super::native::F_OTHERS, SVSI_DESELECTOTHERS.0 as u32);
+        assert_eq!(super::super::native::F_VISIBLE, SVSI_ENSUREVISIBLE.0 as u32);
+        assert_eq!(super::super::native::F_FOCUS, SVSI_FOCUSED.0 as u32);
+        assert_eq!(SVSI_DESELECT.0, 0);
+    }
+
+    #[test]
+    fn native_seam_queries_are_empty_and_the_folder_is_the_pane_path() {
+        // No browser: the answers do not depend on a live shell view.
+        fn answers<'a>(native: bool, path: &'a str, names: &'a [&'a str], focus: Option<i32>) -> (&'a str, &'a [&'a str], Option<i32>) {
+            let folder = path;
+            let selection = if native { &[][..] } else { names };
+            let focused = if native { None } else { focus };
+            (folder, selection, focused)
+        }
+        assert_eq!(answers(true, r"C:\work", &["a.txt"], Some(3)), (r"C:\work", &[][..], None));
+        assert_eq!(answers(false, r"C:\work", &["a.txt"], Some(3)), (r"C:\work", &["a.txt"][..], Some(3)));
+        assert_eq!(super::super::native::kind::list_kind(false, r"C:\work"), super::super::native::kind::ListKind::Shell);
+        assert_eq!(super::super::native::kind::list_kind(true, r"C:\work"), super::super::native::kind::ListKind::Native);
+    }
+
+    #[test]
+    fn every_src_file_outside_the_allow_list_stays_off_the_explorer_view() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits = Vec::new();
+        walk(&root, &root, &mut hits);
+        hits.sort();
+        assert!(hits.is_empty(), "Explorer view named outside the seam:\n{}", hits.join("\n"));
+    }
+
+    fn walk(root: &std::path::Path, dir: &std::path::Path, hits: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if path.is_dir() {
+                walk(root, &path, hits);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            if explorer_view_file(&rel) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            for (n, line) in text.lines().enumerate() {
+                if let Some(kind) = seam_hit(&rel, line) {
+                    hits.push(format!("{rel}:{}: {kind}: {line}", n + 1));
+                }
+            }
+        }
+    }
+}

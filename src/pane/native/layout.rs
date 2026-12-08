@@ -1,0 +1,933 @@
+//! Details-view geometry. Pure functions: no window, no disk.
+//!
+//! Widths match Explorer's details columns at 96 DPI (name 280, date 160,
+//! type 140, size 90) and scale with the window DPI. A paint draws the
+//! visible rows plus one.
+
+use super::model::{Column, Direction, SortSpec};
+use crate::{
+    px, ACCENT, LINE_DARK, LINE_LIGHT, LIST_BG_DARK, LIST_BG_LIGHT, LIST_FONT_BODY, LIST_HOVER_DARK, LIST_HOVER_LIGHT, LIST_ICON_GAP_DIP, LIST_INFLATE_DIP,
+    LIST_LINE_STRONG_DARK, LIST_LINE_STRONG_LIGHT, LIST_PAD_X_DIP, LIST_RADIUS_DIP, LIST_ROW_DIP, LIST_SEL_FOCUS_DARK, LIST_SEL_FOCUS_LIGHT, LIST_SEL_IDLE_DARK,
+    LIST_SEL_IDLE_LIGHT, SUB_DARK, SUB_LIGHT, TEXT_DARK, TEXT_LIGHT,
+};
+
+/// Colours for one theme. Fills are the approved list tokens, not a tint of the accent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ListColors {
+    pub bg: u32,
+    pub header: u32,
+    pub text: u32,
+    pub sub: u32,
+    pub line: u32,
+    pub line_strong: u32,
+    pub hover: u32,
+    pub sel_focus: u32,
+    pub sel_idle: u32,
+    pub accent: u32,
+}
+
+pub(crate) fn list_colors(dark: bool) -> ListColors {
+    if dark {
+        ListColors {
+            bg: LIST_BG_DARK,
+            header: LIST_BG_DARK,
+            text: TEXT_DARK,
+            sub: SUB_DARK,
+            line: LINE_DARK,
+            line_strong: LIST_LINE_STRONG_DARK,
+            hover: LIST_HOVER_DARK,
+            sel_focus: LIST_SEL_FOCUS_DARK,
+            sel_idle: LIST_SEL_IDLE_DARK,
+            accent: ACCENT,
+        }
+    } else {
+        ListColors {
+            bg: LIST_BG_LIGHT,
+            header: LIST_BG_LIGHT,
+            text: TEXT_LIGHT,
+            sub: SUB_LIGHT,
+            line: LINE_LIGHT,
+            line_strong: LIST_LINE_STRONG_LIGHT,
+            hover: LIST_HOVER_LIGHT,
+            sel_focus: LIST_SEL_FOCUS_LIGHT,
+            sel_idle: LIST_SEL_IDLE_LIGHT,
+            accent: ACCENT,
+        }
+    }
+}
+
+/// How one row is painted. Selection is a fill. Focus is a 1px outline on top of that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowLook {
+    Normal,
+    Hover,
+    SelectedFocus,
+    SelectedIdle,
+}
+
+pub(crate) fn row_look(selected: bool, window_focused: bool, hover: bool) -> RowLook {
+    if selected {
+        if window_focused { RowLook::SelectedFocus } else { RowLook::SelectedIdle }
+    } else if hover {
+        RowLook::Hover
+    } else {
+        RowLook::Normal
+    }
+}
+
+/// Fill only. The native list does not paint a selection bar.
+pub(crate) fn row_style(dark: bool, look: RowLook) -> (u32, Option<u32>) {
+    let colors = list_colors(dark);
+    match look {
+        RowLook::Normal => (colors.bg, None),
+        RowLook::Hover => (colors.hover, None),
+        RowLook::SelectedFocus => (colors.sel_focus, None),
+        RowLook::SelectedIdle => (colors.sel_idle, None),
+    }
+}
+
+/// Explorer details widths at 96 DPI, in the column order Name, Date, Type, Size.
+pub(crate) const WIDTH_96: [i32; 4] = [280, 160, 140, 90];
+/// Row body at 96 DPI. [`LIST_ROW_DIP`].
+pub(crate) const ROW_DIP: i32 = LIST_ROW_DIP;
+/// Header at 96 DPI. Tall enough for the 13 DIP medium header face.
+pub(crate) const HEADER_DIP: i32 = 28;
+/// Minimum column width at 96 DPI.
+pub(crate) const MIN_COL_DIP: i32 = 40;
+/// Divider hit slop at 96 DPI, total width (half on each side of the line).
+pub(crate) const DIVIDER_DIP: i32 = 8;
+/// Selection and hover corner radius at 96 DPI.
+pub(crate) const RADIUS_DIP: i32 = LIST_RADIUS_DIP;
+/// A partial paint of more than this share of the client draws every visible row.
+pub(crate) const FULL_PAINT_PERCENT: i64 = 60;
+/// Pixel slack for a scroll that is almost a whole number of rows.
+pub(crate) const SCROLL_ROW_SLOP: i32 = 1;
+/// Pages of context on each side of the visible page when a divider is double-clicked.
+pub(crate) const AUTOFIT_PAGES: usize = 2;
+
+pub(crate) const COLUMNS: [Column; 4] = [Column::Name, Column::DateModified, Column::Type, Column::Size];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Metrics {
+    pub dpi: i32,
+    pub row_h: i32,
+    pub header_h: i32,
+    pub icon: i32,
+    pub pad_x: i32,
+    pub icon_gap: i32,
+    pub radius: i32,
+    pub inflate: i32,
+    pub divider: i32,
+    pub min_col: i32,
+    pub font_dip: i32,
+}
+
+pub(crate) fn metrics(dpi: i32) -> Metrics {
+    let dpi = dpi.max(96);
+    Metrics {
+        dpi,
+        row_h: px(dpi, ROW_DIP).max(1),
+        header_h: px(dpi, HEADER_DIP).max(1),
+        icon: px(dpi, 16).max(1),
+        pad_x: px(dpi, LIST_PAD_X_DIP).max(1),
+        icon_gap: px(dpi, LIST_ICON_GAP_DIP).max(1),
+        radius: px(dpi, RADIUS_DIP).max(1),
+        inflate: px(dpi, LIST_INFLATE_DIP).max(1),
+        divider: px(dpi, DIVIDER_DIP).max(4),
+        min_col: px(dpi, MIN_COL_DIP).max(1),
+        font_dip: LIST_FONT_BODY,
+    }
+}
+
+/// Client rectangle in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PxRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+fn intersects(a: PxRect, b: PxRect) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// Physical rectangle of one row, grown by about 2 DIP and clipped under the header.
+/// `None` when the row is scrolled off the client.
+pub(crate) fn row_invalidate_rect(row: usize, top: usize, m: &Metrics, client_w: i32, client_h: i32) -> Option<PxRect> {
+    if client_w <= 0 || client_h <= 0 || m.row_h <= 0 || row < top {
+        return None;
+    }
+    let y = m.header_h.saturating_add(((row - top) as i32).saturating_mul(m.row_h));
+    if y >= client_h {
+        return None;
+    }
+    let inf = m.inflate;
+    let mut top_px = y.saturating_sub(inf);
+    let mut bot = y.saturating_add(m.row_h).saturating_add(inf);
+    if top_px < m.header_h {
+        top_px = m.header_h;
+    }
+    if bot > client_h {
+        bot = client_h;
+    }
+    if bot <= top_px {
+        return None;
+    }
+    Some(PxRect { left: inf.saturating_neg(), top: top_px, right: client_w.saturating_add(inf), bottom: bot })
+}
+
+/// One rectangle per row whose hover changed. The same row yields nothing.
+pub(crate) fn hover_rows(prev: Option<usize>, next: Option<usize>) -> Option<[Option<usize>; 2]> {
+    if prev == next { None } else { Some([prev, next]) }
+}
+
+pub(crate) fn invalidate_rects(rows: &[Option<usize>], top: usize, m: &Metrics, client_w: i32, client_h: i32) -> Vec<PxRect> {
+    let mut out = Vec::new();
+    for row in rows.iter().copied().flatten() {
+        if let Some(rect) = row_invalidate_rect(row, top, m, client_w, client_h) {
+            if !out.contains(&rect) {
+                out.push(rect);
+            }
+        }
+    }
+    out
+}
+
+/// Body of one on-screen row, without the invalidate inflate.
+fn row_body(row: usize, top: usize, m: &Metrics, client_w: i32, client_h: i32) -> Option<PxRect> {
+    if client_w <= 0 || m.row_h <= 0 || row < top {
+        return None;
+    }
+    let y = m.header_h.saturating_add(((row - top) as i32).saturating_mul(m.row_h));
+    if y >= client_h {
+        return None;
+    }
+    let bot = y.saturating_add(m.row_h).min(client_h);
+    if bot <= y {
+        return None;
+    }
+    Some(PxRect { left: 0, top: y, right: client_w, bottom: bot })
+}
+
+/// Rows whose body intersects `update`. A gap between two update rects is not filled in.
+pub(crate) fn rows_touching(updates: &[PxRect], top: usize, count: usize, m: &Metrics, client_w: i32, client_h: i32) -> Vec<usize> {
+    if count == 0 || updates.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for row in top..count {
+        let Some(body) = row_body(row, top, m, client_w, client_h) else { break };
+        if updates.iter().copied().any(|update| intersects(body, update)) {
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// True when `update` covers more than about 60% of the client.
+pub(crate) fn update_covers_most(update: PxRect, client_w: i32, client_h: i32) -> bool {
+    if client_w <= 0 || client_h <= 0 {
+        return true;
+    }
+    let w = (update.right.max(update.left) - update.left).max(0) as i64;
+    let h = (update.bottom.max(update.top) - update.top).max(0) as i64;
+    let list = (client_w as i64).saturating_mul(client_h as i64);
+    if list <= 0 {
+        return true;
+    }
+    w.saturating_mul(h).saturating_mul(100) > list.saturating_mul(FULL_PAINT_PERCENT)
+}
+
+pub(crate) fn default_widths(dpi: i32) -> [i32; 4] {
+    let dpi = dpi.max(96);
+    WIDTH_96.map(|w| px(dpi, w).max(1))
+}
+
+pub(crate) fn col_index(column: Column) -> usize {
+    COLUMNS.iter().position(|c| *c == column).unwrap_or(0)
+}
+
+pub(crate) fn col_left(widths: &[i32; 4], index: usize) -> i32 {
+    widths[..index.min(4)].iter().sum()
+}
+
+pub(crate) fn content_width(widths: &[i32; 4]) -> i32 {
+    widths.iter().sum()
+}
+
+/// Rows `[start, end)` to paint. `end` is one past the last painted row,
+/// including the extra row past the visible ones.
+pub(crate) fn visible_band(top: usize, body_h: i32, row_h: i32, count: usize) -> (usize, usize) {
+    if count == 0 || row_h <= 0 || body_h <= 0 {
+        let start = top.min(count);
+        return (start, start);
+    }
+    let shown = (body_h as usize).div_ceil(row_h as usize).saturating_add(1);
+    let start = top.min(count);
+    let end = start.saturating_add(shown).min(count);
+    (start, end)
+}
+
+/// Fully visible body rows. At least one when the body is shorter than a row.
+pub(crate) fn page_rows(body_h: i32, row_h: i32) -> usize {
+    if row_h <= 0 {
+        return 1;
+    }
+    ((body_h.max(0) / row_h) as usize).max(1)
+}
+
+pub(crate) fn clamp_top(top: usize, count: usize, page: usize) -> usize {
+    let max = count.saturating_sub(page.max(1));
+    top.min(max)
+}
+
+/// Top row after a re-sort. `anchor` is the listing index that was at the top.
+pub(crate) fn anchor_row(rows: &[u32], anchor: Option<u32>, page: usize) -> usize {
+    let count = rows.len();
+    if count == 0 {
+        return 0;
+    }
+    let raw = match anchor {
+        Some(id) => rows.iter().position(|&row| row == id).unwrap_or(0),
+        None => 0,
+    };
+    clamp_top(raw, count, page)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hit {
+    None,
+    Header(Column),
+    /// Right edge of this column.
+    Divider(usize),
+    /// Index into the filtered view, not the listing.
+    Row(usize),
+    /// Group header. The index is the band, so Left/Right can collapse it later.
+    Group(usize),
+}
+
+pub(crate) fn hit_test(x: i32, y: i32, scroll_x: i32, top: usize, m: &Metrics, widths: &[i32; 4], count: usize) -> Hit {
+    if x < 0 || y < 0 {
+        return Hit::None;
+    }
+    let content_x = x.saturating_add(scroll_x);
+    if y < m.header_h {
+        return header_hit(content_x, m, widths);
+    }
+    if m.row_h <= 0 || count == 0 {
+        return Hit::None;
+    }
+    let row = top.saturating_add(((y - m.header_h) / m.row_h) as usize);
+    if row < count { Hit::Row(row) } else { Hit::None }
+}
+
+fn header_hit(content_x: i32, m: &Metrics, widths: &[i32; 4]) -> Hit {
+    if content_x < 0 {
+        return Hit::None;
+    }
+    let slop = (m.divider / 2).max(1);
+    let mut x = 0i32;
+    for (i, width) in widths.iter().copied().enumerate() {
+        let right = x.saturating_add(width);
+        if content_x >= right.saturating_sub(slop) && content_x < right.saturating_add(slop) {
+            return Hit::Divider(i);
+        }
+        if content_x >= x && content_x < right {
+            return Hit::Header(COLUMNS[i]);
+        }
+        x = right;
+    }
+    Hit::None
+}
+
+pub(crate) fn resize_width(width: i32, min_col: i32) -> i32 {
+    width.max(min_col)
+}
+
+/// Widest sample plus padding, and at least `min_col`.
+pub(crate) fn fitted_width(header: i32, cells: &[i32], pad: i32, min_col: i32) -> i32 {
+    let widest = cells.iter().copied().max().unwrap_or(0).max(header);
+    widest.saturating_add(pad).max(min_col)
+}
+
+pub(crate) fn clamp_hscroll(x: i32, content: i32, view: i32) -> i32 {
+    let max = (content - view).max(0);
+    x.clamp(0, max)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Move {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cursor {
+    pub focus: usize,
+    pub top: usize,
+}
+
+pub(crate) fn move_cursor(cur: Cursor, count: usize, page: usize, mv: Move) -> Cursor {
+    if count == 0 {
+        return Cursor { focus: 0, top: 0 };
+    }
+    let page = page.max(1);
+    let last = count - 1;
+    let focus = match mv {
+        Move::Up => cur.focus.saturating_sub(1),
+        Move::Down => (cur.focus + 1).min(last),
+        Move::PageUp => cur.focus.saturating_sub(page),
+        Move::PageDown => (cur.focus + page).min(last),
+        Move::Home => 0,
+        Move::End => last,
+    };
+    let top = reveal(focus, cur.top, page, count);
+    Cursor { focus, top }
+}
+
+pub(crate) fn reveal(focus: usize, top: usize, page: usize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let page = page.max(1).min(count);
+    let focus = focus.min(count - 1);
+    let top = if focus < top {
+        focus
+    } else if focus >= top.saturating_add(page) {
+        focus + 1 - page
+    } else {
+        top
+    };
+    clamp_top(top, count, page)
+}
+
+/// One notch of a standard wheel is 120. High-resolution wheels add less.
+pub(crate) const WHEEL_DELTA: i32 = 120;
+/// `lines` is negative when the system setting is "one screen".
+pub(crate) fn wheel_rows(carry: &mut i32, delta: i32, lines: i32) -> i32 {
+    if lines < 0 {
+        *carry = 0;
+        return if delta > 0 { -1 } else if delta < 0 { 1 } else { 0 };
+    }
+    *carry = carry.saturating_add(delta);
+    let notches = *carry / WHEEL_DELTA;
+    *carry -= notches * WHEEL_DELTA;
+    -notches * lines.max(0)
+}
+
+pub(crate) fn first_direction(column: Column) -> Direction {
+    match column {
+        Column::DateModified | Column::Size => Direction::Descending,
+        Column::Name | Column::Type => Direction::Ascending,
+    }
+}
+
+pub(crate) fn next_sort(cur: SortSpec, clicked: Column) -> SortSpec {
+    let direction = if cur.column == clicked { flip(cur.direction) } else { first_direction(clicked) };
+    SortSpec { column: clicked, direction, folders: cur.folders }
+}
+
+fn flip(direction: Direction) -> Direction {
+    match direction {
+        Direction::Ascending => Direction::Descending,
+        Direction::Descending => Direction::Ascending,
+    }
+}
+
+/// Restoring a shell scroll position is cheap only for a real list-view of a modest size.
+pub(crate) fn shell_scroll_is_cheap(list_view: bool, count: i32) -> bool {
+    list_view && count > 0 && count <= 4096
+}
+
+/// Why a scroll redraws the whole body instead of moving pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FullReason {
+    /// Resize, DPI, theme, sort, new data, device loss, or a horizontal scroll.
+    /// The label is the paint reason already used by the window.
+    Blocked(&'static str),
+    /// The delta is not within a pixel of a whole number of row heights.
+    Unaligned,
+    /// The kept band would be under one row, so almost nothing can move.
+    Jump,
+    /// The top row did not change.
+    Still,
+}
+
+/// What a vertical scroll should do with the pixels already on the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollPaint {
+    Blit(BlitBand),
+    Full(FullReason),
+}
+
+/// Client box for [`scroll_paint`]. Heights are physical pixels. `inflate` is about 2 DIP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrollBox {
+    pub row_h: i32,
+    pub header_h: i32,
+    pub client_w: i32,
+    pub client_h: i32,
+    pub inflate: i32,
+}
+
+/// `dy` is the pixel shift of body content. Positive moves existing pixels up
+/// (the user scrolled down). `exposed` is the new band plus about 2 DIP on the
+/// leading edge. `partial` is a row that was clipped by the client, at its new
+/// position. The header is not in either rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlitBand {
+    pub dy: i32,
+    pub exposed: PxRect,
+    pub partial: Option<PxRect>,
+}
+
+/// Decide a vertical scroll. `delta_px` is `(new_top - old_top) * row_h`.
+/// A horizontal scroll is not passed here: the header moves with the columns,
+/// so that path stays a full paint. `force` covers resize, DPI, theme, sort,
+/// new data, and device loss.
+pub(crate) fn scroll_paint(delta_px: i32, view: ScrollBox, force: Option<FullReason>) -> ScrollPaint {
+    if let Some(reason) = force {
+        return ScrollPaint::Full(reason);
+    }
+    if view.row_h <= 0 || view.client_w <= 0 || view.client_h <= view.header_h {
+        return ScrollPaint::Full(FullReason::Jump);
+    }
+    if delta_px == 0 {
+        return ScrollPaint::Full(FullReason::Still);
+    }
+    if delta_px == i32::MIN {
+        return ScrollPaint::Full(FullReason::Jump);
+    }
+    let row_h = view.row_h;
+    let mag = delta_px.abs();
+    let rem = mag % row_h;
+    let near_down = rem <= SCROLL_ROW_SLOP;
+    let near_up = rem != 0 && row_h - rem <= SCROLL_ROW_SLOP;
+    if !near_down && !near_up {
+        return ScrollPaint::Full(FullReason::Unaligned);
+    }
+    let rows = if near_up { mag / row_h + 1 } else { mag / row_h };
+    let shift = rows.saturating_mul(row_h);
+    if shift <= 0 {
+        return ScrollPaint::Full(FullReason::Still);
+    }
+    let body_h = view.client_h - view.header_h;
+    // A page leaves less than one full row of overlap. Moving that sliver ghosts
+    // the rounded highlight, so the whole body is painted instead.
+    if shift >= body_h || body_h - shift < row_h {
+        return ScrollPaint::Full(FullReason::Jump);
+    }
+    let dy = if delta_px > 0 { shift } else { -shift };
+    let Some(exposed) = exposed_band(dy, &view) else {
+        return ScrollPaint::Full(FullReason::Jump);
+    };
+    ScrollPaint::Blit(BlitBand { dy, exposed, partial: partial_moved(dy, &view) })
+}
+
+fn exposed_band(dy: i32, view: &ScrollBox) -> Option<PxRect> {
+    let shift = dy.abs();
+    let extra = view.inflate.max(0);
+    if dy > 0 {
+        let top = view.client_h.saturating_sub(shift).saturating_sub(extra);
+        clip_body(top, view.client_h, view)
+    } else {
+        let bottom = view.header_h.saturating_add(shift).saturating_add(extra);
+        clip_body(view.header_h, bottom, view)
+    }
+}
+
+/// The bottom row was only partly on screen. After the shift, its missing
+/// pixels are not in the copied block, so the whole row is invalidated.
+fn partial_moved(dy: i32, view: &ScrollBox) -> Option<PxRect> {
+    let body_h = view.client_h.saturating_sub(view.header_h);
+    if view.row_h <= 0 || body_h <= 0 {
+        return None;
+    }
+    let rem = body_h % view.row_h;
+    if rem == 0 {
+        return None;
+    }
+    let old_top = view.client_h - rem;
+    let new_top = old_top - dy;
+    clip_body(new_top, new_top.saturating_add(view.row_h), view)
+}
+
+fn clip_body(top: i32, bottom: i32, view: &ScrollBox) -> Option<PxRect> {
+    let top = top.max(view.header_h);
+    let bottom = bottom.min(view.client_h);
+    if bottom <= top || view.client_w <= 0 {
+        return None;
+    }
+    Some(PxRect {
+        left: view.inflate.saturating_neg(),
+        top,
+        right: view.client_w.saturating_add(view.inflate),
+        bottom,
+    })
+}
+
+/// Listing slots a divider double-click measures. The visible page, plus
+/// [`AUTOFIT_PAGES`] pages above and below. Not the whole folder.
+pub(crate) fn autofit_span(top: usize, page: usize, count: usize) -> std::ops::Range<usize> {
+    if count == 0 {
+        return 0..0;
+    }
+    let page = page.max(1);
+    let pad = page.saturating_mul(AUTOFIT_PAGES);
+    let start = top.saturating_sub(pad);
+    let end = top.saturating_add(page).saturating_add(pad).min(count);
+    start..end.max(start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sort_name() -> SortSpec {
+        SortSpec::default()
+    }
+
+    #[test]
+    fn widths_and_row_height_scale_from_96_to_144() {
+        assert_eq!(default_widths(96), WIDTH_96);
+        assert_eq!(default_widths(144), [420, 240, 210, 135]);
+        let a = metrics(96);
+        let b = metrics(144);
+        assert_eq!(a.row_h, ROW_DIP);
+        assert_eq!(b.row_h, ROW_DIP * 144 / 96);
+        assert_eq!(a.header_h, HEADER_DIP);
+        assert_eq!(b.header_h, HEADER_DIP * 144 / 96);
+        assert_eq!(a.font_dip, LIST_FONT_BODY);
+        assert_eq!(b.radius, crate::px(144, RADIUS_DIP));
+        assert_ne!(a.row_h, b.row_h);
+        assert_eq!(metrics(80).dpi, 96);
+    }
+
+    #[test]
+    fn visible_band_is_the_window_plus_one_row() {
+        assert_eq!(visible_band(0, 100, 20, 1000), (0, 6));
+        assert_eq!(visible_band(50, 100, 20, 1000), (50, 56));
+        assert_eq!(visible_band(998, 100, 20, 1000), (998, 1000));
+        assert_eq!(visible_band(0, 0, 20, 10), (0, 0));
+        assert_eq!(visible_band(3, 40, 20, 0), (0, 0));
+    }
+
+    #[test]
+    fn hit_test_covers_header_divider_and_scrolled_rows() {
+        let m = metrics(96);
+        let w = default_widths(96);
+        assert_eq!(hit_test(8, 4, 0, 0, &m, &w, 100), Hit::Header(Column::Name));
+        assert_eq!(hit_test(280, 4, 0, 0, &m, &w, 100), Hit::Divider(0));
+        assert_eq!(hit_test(280 + 160, 8, 0, 0, &m, &w, 100), Hit::Divider(1));
+        assert_eq!(hit_test(280 + 80, 8, 0, 0, &m, &w, 100), Hit::Header(Column::DateModified));
+        assert_eq!(hit_test(280 + 160 + 70, 4, 0, 0, &m, &w, 100), Hit::Header(Column::Type));
+        assert_eq!(hit_test(280 + 160 + 140 + 20, 4, 0, 0, &m, &w, 100), Hit::Header(Column::Size));
+        let body = m.header_h + 3;
+        assert_eq!(hit_test(10, body, 0, 0, &m, &w, 100), Hit::Row(0));
+        assert_eq!(hit_test(10, body + m.row_h, 0, 40, &m, &w, 100), Hit::Row(41));
+        assert_eq!(hit_test(10, body, 200, 0, &m, &w, 100), Hit::Row(0));
+        assert_eq!(hit_test(10, 4, 200, 0, &m, &w, 100), Hit::Header(Column::Name));
+        assert_eq!(hit_test(100, 4, 200, 0, &m, &w, 100), Hit::Header(Column::DateModified));
+        assert_eq!(hit_test(10, body, 0, 0, &m, &w, 0), Hit::None);
+
+        let m144 = metrics(144);
+        let w144 = default_widths(144);
+        assert_eq!(hit_test(12, 6, 0, 0, &m144, &w144, 10), Hit::Header(Column::Name));
+        assert_eq!(hit_test(420, 6, 0, 0, &m144, &w144, 10), Hit::Divider(0));
+        assert_eq!(hit_test(8, m144.header_h + 2, 0, 7, &m144, &w144, 20), Hit::Row(7));
+    }
+
+    #[test]
+    fn fitted_width_uses_the_widest_cell_and_the_minimum() {
+        assert_eq!(fitted_width(40, &[10, 80, 20], 8, 48), 88);
+        assert_eq!(fitted_width(10, &[4], 2, 48), 48);
+        assert_eq!(fitted_width(30, &[], 4, 10), 34);
+    }
+
+    #[test]
+    fn scroll_position_is_kept_across_resort() {
+        let rows: Vec<u32> = (0..10).collect();
+        let anchor = Some(rows[3]);
+        let resorted = vec![9, 8, 7, 3, 2, 1, 0, 4, 5, 6];
+        let top = anchor_row(&resorted, anchor, 4);
+        assert_eq!(resorted[top], 3);
+        assert_eq!(anchor_row(&resorted, Some(3), 4), 3);
+        assert_eq!(anchor_row(&rows, None, 4), 0);
+        let end = anchor_row(&rows, Some(9), 4);
+        assert_eq!(rows[end], 6);
+        assert_eq!(anchor_row(&[], Some(1), 4), 0);
+    }
+
+    #[test]
+    fn keys_and_wheel_move_the_cursor() {
+        let cur = Cursor { focus: 10, top: 8 };
+        assert_eq!(move_cursor(cur, 100, 5, Move::Up).focus, 9);
+        assert_eq!(move_cursor(cur, 100, 5, Move::Down).focus, 11);
+        assert_eq!(move_cursor(cur, 100, 5, Move::PageDown), Cursor { focus: 15, top: 11 });
+        assert_eq!(move_cursor(cur, 100, 5, Move::Home), Cursor { focus: 0, top: 0 });
+        assert_eq!(move_cursor(cur, 100, 5, Move::End).focus, 99);
+        let mut carry = 0;
+        assert_eq!(wheel_rows(&mut carry, 120, 3), -3);
+        assert_eq!(carry, 0);
+        assert_eq!(wheel_rows(&mut carry, 40, 3), 0);
+        assert_eq!(wheel_rows(&mut carry, 80, 3), -3);
+        assert_eq!(wheel_rows(&mut carry, 120, -1), -1);
+        assert!(!shell_scroll_is_cheap(false, 10));
+        assert!(shell_scroll_is_cheap(true, 10));
+        assert!(!shell_scroll_is_cheap(true, 5000));
+    }
+
+    #[test]
+    fn header_click_toggles_and_picks_explorers_first_direction() {
+        let name = sort_name();
+        let again = next_sort(name, Column::Name);
+        assert_eq!(again.column, Column::Name);
+        assert_eq!(again.direction, Direction::Descending);
+        let date = next_sort(name, Column::DateModified);
+        assert_eq!(date.direction, Direction::Descending);
+        let size = next_sort(name, Column::Size);
+        assert_eq!(size.direction, Direction::Descending);
+        let flipped = next_sort(size, Column::Size);
+        assert_eq!(flipped.direction, Direction::Ascending);
+    }
+
+    #[test]
+    fn theme_colours_follow_tokens_and_tint_with_the_accent() {
+        let light = list_colors(false);
+        let dark = list_colors(true);
+        assert_eq!(light.bg, LIST_BG_LIGHT);
+        assert_eq!(light.header, LIST_BG_LIGHT);
+        assert_eq!(light.text, TEXT_LIGHT);
+        assert_eq!(light.sub, SUB_LIGHT);
+        assert_eq!(light.line, LINE_LIGHT);
+        assert_eq!(light.line_strong, LIST_LINE_STRONG_LIGHT);
+        assert_eq!(dark.bg, LIST_BG_DARK);
+        assert_eq!(dark.text, TEXT_DARK);
+        assert_eq!(dark.line, LINE_DARK);
+        assert_eq!(dark.line_strong, LIST_LINE_STRONG_DARK);
+        assert_eq!(light.accent, ACCENT);
+        assert_eq!(dark.accent, ACCENT);
+        assert_eq!(light.hover, LIST_HOVER_LIGHT);
+        assert_eq!(dark.hover, LIST_HOVER_DARK);
+        assert_ne!(light.bg, dark.bg);
+    }
+
+    #[test]
+    fn row_style_picks_the_approved_colour_for_each_state() {
+        for dark in [false, true] {
+            let (normal, bar) = row_style(dark, RowLook::Normal);
+            assert_eq!(normal, list_colors(dark).bg);
+            assert_eq!(bar, None);
+            let (hover, bar) = row_style(dark, RowLook::Hover);
+            assert_eq!(hover, list_colors(dark).hover);
+            assert_eq!(bar, None);
+            let (focus, bar) = row_style(dark, RowLook::SelectedFocus);
+            assert_eq!(focus, list_colors(dark).sel_focus);
+            assert_eq!(bar, None, "focused selection is fill only");
+            let (idle, bar) = row_style(dark, RowLook::SelectedIdle);
+            assert_eq!(idle, list_colors(dark).sel_idle);
+            assert_eq!(bar, None, "unfocused selection is fill only");
+        }
+        assert_eq!(row_style(false, RowLook::SelectedFocus).0, 0xD8EFF8);
+        assert_eq!(row_style(true, RowLook::SelectedFocus).0, 0x19475A);
+        assert_eq!(row_style(false, RowLook::SelectedIdle).0, 0xE8E6E1);
+        assert_eq!(row_style(true, RowLook::SelectedIdle).0, 0x3F4349);
+        assert_eq!(row_style(false, RowLook::Hover).0, 0xF3F1EC);
+        assert_eq!(row_style(true, RowLook::Hover).0, 0x32363C);
+        assert_eq!(row_look(true, true, false), RowLook::SelectedFocus);
+        assert_eq!(row_look(true, false, true), RowLook::SelectedIdle);
+        assert_eq!(row_look(false, true, true), RowLook::Hover);
+        assert_eq!(row_look(false, false, false), RowLook::Normal);
+    }
+
+    #[test]
+    fn row_rect_scales_inflates_and_stays_under_the_header() {
+        let m = metrics(96);
+        let row0 = row_invalidate_rect(0, 0, &m, 400, 800).unwrap();
+        assert_eq!(row0.top, m.header_h);
+        assert_eq!(row0.bottom, m.header_h + m.row_h + m.inflate);
+        assert_eq!(row0.left, -m.inflate);
+        assert_eq!(row0.right, 400 + m.inflate);
+        assert_eq!(m.inflate, 2);
+        assert_eq!(m.row_h, 28);
+        let row1 = row_invalidate_rect(1, 0, &m, 400, 800).unwrap();
+        assert_eq!(row1.top, m.header_h + m.row_h - m.inflate);
+
+        let m144 = metrics(144);
+        assert_eq!(m144.row_h, 28 * 144 / 96);
+        assert_eq!(m144.header_h, 28 * 144 / 96);
+        assert_eq!(m144.inflate, 2 * 144 / 96);
+        let row0 = row_invalidate_rect(0, 0, &m144, 600, 900).unwrap();
+        assert_eq!(row0.top, m144.header_h);
+        assert_eq!(row0.bottom, m144.header_h + m144.row_h + m144.inflate);
+        assert_eq!(row0.left, -m144.inflate);
+        assert!(row_invalidate_rect(0, 5, &m, 400, 800).is_none());
+    }
+
+    #[test]
+    fn update_rect_selects_only_the_rows_it_touches() {
+        let m = metrics(96);
+        let body = |row: usize| m.header_h + row as i32 * m.row_h;
+        let inside = PxRect { left: 0, top: body(3) + 2, right: 200, bottom: body(3) + m.row_h - 2 };
+        assert_eq!(rows_touching(&[inside], 0, 20, &m, 400, 800), vec![3]);
+        let gap = [
+            PxRect { left: 0, top: body(1) + 1, right: 100, bottom: body(1) + 10 },
+            PxRect { left: 0, top: body(4) + 1, right: 100, bottom: body(4) + 10 },
+        ];
+        assert_eq!(rows_touching(&gap, 0, 20, &m, 400, 800), vec![1, 4]);
+        assert!(rows_touching(&[PxRect { left: 0, top: 0, right: 10, bottom: m.header_h }], 0, 20, &m, 400, 800).is_empty());
+    }
+
+    #[test]
+    fn hover_change_invalidates_two_rows_and_a_repeat_invalidates_none() {
+        let m = metrics(96);
+        assert!(hover_rows(Some(4), Some(4)).is_none());
+        let changed = hover_rows(Some(1), Some(6)).unwrap();
+        let rects = invalidate_rects(&changed, 0, &m, 400, 800);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].top, m.header_h + m.row_h - m.inflate);
+        assert_eq!(rects[1].top, m.header_h + 6 * m.row_h - m.inflate);
+        let leave = hover_rows(Some(2), None).unwrap();
+        assert_eq!(invalidate_rects(&leave, 0, &m, 400, 800).len(), 1);
+    }
+
+    #[test]
+    fn a_large_update_is_a_full_repaint_and_one_row_is_not() {
+        let client = PxRect { left: 0, top: 0, right: 100, bottom: 100 };
+        let most = PxRect { left: 0, top: 0, right: 100, bottom: 61 };
+        let exact = PxRect { left: 0, top: 0, right: 100, bottom: 60 };
+        let row = PxRect { left: 0, top: 40, right: 100, bottom: 68 };
+        assert!(update_covers_most(most, client.right, client.bottom));
+        assert!(!update_covers_most(exact, client.right, client.bottom));
+        assert!(!update_covers_most(row, client.right, client.bottom));
+        assert!(update_covers_most(client, 0, 100));
+    }
+
+    #[test]
+    fn native_list_sources_do_not_schedule_a_repaint_timer() {
+        let src = concat!(
+            include_str!("win.rs"),
+            include_str!("paint.rs"),
+            include_str!("mod.rs"),
+            include_str!("enumerate.rs"),
+            include_str!("model.rs"),
+            include_str!("route.rs"),
+            include_str!("format.rs"),
+            include_str!("kind.rs"),
+            include_str!("timing.rs"),
+            include_str!("textcache.rs"),
+            include_str!("grid.rs"),
+            include_str!("icons.rs"),
+            include_str!("thumbs.rs"),
+            include_str!("group.rs"),
+            include_str!("open.rs"),
+            include_str!("delta.rs"),
+            include_str!("watch.rs"),
+            include_str!("select.rs"),
+            include_str!("keys.rs"),
+        );
+        // Rubber-band autoscroll is the only timer. It is a one-shot: the
+        // handler kills it, and arms it again only while the button is still
+        // down. Mouse up and capture loss both kill it, so a repaint never
+        // waits on a clock. Count the calls, not a comment that names the API.
+        let timers: Vec<_> = src.lines().filter(|line| line.contains("SetTimer(")).collect();
+        assert_eq!(timers.len(), 1, "unexpected SetTimer:\n{}", timers.join("\n"));
+        assert!(timers[0].contains("BAND_TIMER"), "the one timer must be the band autoscroll: {}", timers[0]);
+    }
+
+    fn box_at(dpi: i32, client_w: i32, client_h: i32) -> ScrollBox {
+        let m = metrics(dpi);
+        ScrollBox { row_h: m.row_h, header_h: m.header_h, client_w, client_h, inflate: m.inflate }
+    }
+
+    #[test]
+    fn scroll_blit_follows_the_decision_table() {
+        let view = box_at(96, 400, 800);
+        let body = view.client_h - view.header_h;
+        let page = body / view.row_h;
+        assert!(matches!(scroll_paint(view.row_h, view, None), ScrollPaint::Blit(_)), "one row");
+        assert!(matches!(scroll_paint(view.row_h * 3, view, None), ScrollPaint::Blit(_)), "three rows");
+        assert!(matches!(scroll_paint(-view.row_h, view, None), ScrollPaint::Blit(_)), "one row up");
+        assert!(matches!(scroll_paint(view.row_h + 1, view, None), ScrollPaint::Blit(_)), "within one pixel of a row");
+        assert_eq!(scroll_paint(view.row_h / 2, view, None), ScrollPaint::Full(FullReason::Unaligned));
+        assert_eq!(scroll_paint(view.row_h + 2, view, None), ScrollPaint::Full(FullReason::Unaligned));
+        assert_eq!(scroll_paint(view.row_h * 100, view, None), ScrollPaint::Full(FullReason::Jump));
+        assert_eq!(scroll_paint(page * view.row_h, view, None), ScrollPaint::Full(FullReason::Jump), "a page leaves under one row");
+        assert_eq!(scroll_paint(0, view, None), ScrollPaint::Full(FullReason::Still));
+        assert_eq!(scroll_paint(view.row_h, view, Some(FullReason::Blocked("size"))), ScrollPaint::Full(FullReason::Blocked("size")));
+        assert_eq!(scroll_paint(view.row_h, view, Some(FullReason::Blocked("dpi"))), ScrollPaint::Full(FullReason::Blocked("dpi")));
+        assert_eq!(scroll_paint(view.row_h, view, Some(FullReason::Blocked("theme"))), ScrollPaint::Full(FullReason::Blocked("theme")));
+        assert_eq!(scroll_paint(view.row_h, view, Some(FullReason::Blocked("data"))), ScrollPaint::Full(FullReason::Blocked("data")));
+        assert_eq!(scroll_paint(view.row_h, view, Some(FullReason::Blocked("device"))), ScrollPaint::Full(FullReason::Blocked("device")));
+    }
+
+    #[test]
+    fn the_exposed_band_excludes_the_header_at_96_and_144() {
+        let view = box_at(96, 400, 800);
+        let ScrollPaint::Blit(band) = scroll_paint(view.row_h, view, None) else { panic!("one row should blit") };
+        assert_eq!(band.dy, 28);
+        assert_eq!(band.exposed.top, 800 - 28 - 2);
+        assert_eq!(band.exposed.bottom, 800);
+        assert_eq!(band.exposed.left, -2);
+        assert_eq!(band.exposed.right, 402);
+        assert!(band.exposed.top >= view.header_h);
+        let partial = band.partial.expect("800 leaves a clipped bottom row");
+        assert_eq!(partial.top, 756);
+        assert_eq!(partial.bottom, 784);
+        assert!(partial.top >= view.header_h);
+
+        let up = scroll_paint(-view.row_h, view, None);
+        let ScrollPaint::Blit(up) = up else { panic!("one row up should blit") };
+        assert_eq!(up.dy, -28);
+        assert_eq!(up.exposed.top, view.header_h);
+        assert_eq!(up.exposed.bottom, view.header_h + 28 + 2);
+        assert!(up.exposed.top >= view.header_h);
+
+        let even_box = box_at(96, 400, 28 + 28 * 10);
+        let ScrollPaint::Blit(even) = scroll_paint(even_box.row_h, even_box, None) else { panic!("even body") };
+        assert!(even.partial.is_none(), "every on-screen row is whole");
+        assert!(even.exposed.top >= even_box.header_h);
+
+        let hi = box_at(144, 600, 900);
+        assert_eq!(hi.row_h, 42);
+        assert_eq!(hi.header_h, 42);
+        assert_eq!(hi.inflate, 3);
+        let ScrollPaint::Blit(hi_band) = scroll_paint(hi.row_h, hi, None) else { panic!("144 dpi") };
+        assert_eq!(hi_band.dy, 42);
+        assert_eq!(hi_band.exposed.top, 900 - 42 - 3);
+        assert_eq!(hi_band.exposed.bottom, 900);
+        assert!(hi_band.exposed.top >= hi.header_h);
+        let ScrollPaint::Blit(hi_up) = scroll_paint(-hi.row_h, hi, None) else { panic!("144 dpi up") };
+        assert_eq!(hi_up.exposed.top, 42);
+        assert_eq!(hi_up.exposed.bottom, 42 + 42 + 3);
+        assert!(hi_up.exposed.bottom <= 900);
+    }
+
+    #[test]
+    fn autofit_measures_only_a_window_around_the_visible_rows() {
+        let count = 100_000usize;
+        let top = 40_000usize;
+        let page = 25usize;
+        let span = autofit_span(top, page, count);
+        assert!(span.start <= top);
+        assert!(span.end >= top + page);
+        assert_eq!(span.start, top - page * AUTOFIT_PAGES);
+        assert_eq!(span.end, top + page + page * AUTOFIT_PAGES);
+        assert!(span.len() < 500, "not the whole folder: {}", span.len());
+        assert!(!span.contains(&0));
+        assert!(!span.contains(&(count - 1)));
+        let tail = autofit_span(99_990, page, count);
+        assert_eq!(tail.end, count);
+        assert!(tail.start <= 99_990);
+        assert!(!tail.contains(&0));
+        assert_eq!(autofit_span(3, 10, 0), 0..0);
+        let src = include_str!("win.rs");
+        assert!(src.contains("autofit_span"), "divider fit must measure the visible window");
+        assert!(!src.contains("for &row in &st.rows"), "auto-fit must not walk every row");
+    }
+}

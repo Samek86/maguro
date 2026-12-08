@@ -1,0 +1,719 @@
+//! Keyboard movement and type-to-find for the drawn list.
+//!
+//! A step is arithmetic on the current view: flat rows, an icon grid, or a
+//! grouped flow. Collapsed groups are not stops. A header is not a stop either;
+//! moving past the last item of a group lands on the first item of the next
+//! open group. The window applies one selection change and one scroll for a
+//! whole burst of repeats, then paints once.
+//!
+//! Type-to-find matches the start of a name. The prefix lasts about a second.
+//! The same single character, typed again inside that window, moves to the next
+//! name that starts with it.
+
+use super::group::{Flow, Place};
+use super::select::Selection;
+
+/// How far one key moves. `times` is the burst: the key that is being handled
+/// plus repeats already waiting on this window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// What the key does to the selection. Ctrl leaves the set alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mods {
+    Plain,
+    Shift,
+    Ctrl,
+    CtrlShift,
+}
+
+impl Mods {
+    pub(crate) fn from_keys(ctrl: bool, shift: bool) -> Self {
+        match (ctrl, shift) {
+            (true, true) => Mods::CtrlShift,
+            (true, false) => Mods::Ctrl,
+            (false, true) => Mods::Shift,
+            (false, false) => Mods::Plain,
+        }
+    }
+}
+
+/// Geometry the step needs. `page_items` is a flat page (grid rows times columns).
+/// `page_rows` is a grouped page: visual rows in details, grid rows in icons.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Geom {
+    pub count: usize,
+    pub columns: usize,
+    pub page_items: usize,
+    pub page_rows: usize,
+    pub icon: bool,
+    pub grouped: bool,
+}
+
+/// `true` when this keydown belongs to the list. Anything else is left for the
+/// app shortcut table, including F2, Del, and the clipboard chords.
+pub(crate) fn eat_keydown(vk: u16, ctrl: bool, alt: bool, shift: bool, icon: bool, banding: bool) -> bool {
+    if alt {
+        return false;
+    }
+    if !ctrl && !shift && vk == VK_BACK {
+        return true;
+    }
+    if !ctrl && !shift && vk == VK_ESCAPE {
+        return banding;
+    }
+    if ctrl && !shift && vk == VK_SPACE {
+        return true;
+    }
+    if ctrl && !shift && vk == VK_A {
+        return true;
+    }
+    if !ctrl && vk == VK_RETURN {
+        return true;
+    }
+    // Apps and Shift+F10 open this list's menu. Plain F10 stays with the window.
+    if !ctrl && vk == VK_APPS {
+        return true;
+    }
+    if !ctrl && shift && vk == VK_F10 {
+        return true;
+    }
+    match vk {
+        VK_UP | VK_DOWN | VK_HOME | VK_END => true,
+        VK_PRIOR | VK_NEXT => !ctrl,
+        VK_LEFT | VK_RIGHT => !(ctrl && !icon),
+        _ => false,
+    }
+}
+
+const VK_BACK: u16 = 0x08;
+const VK_RETURN: u16 = 0x0D;
+const VK_ESCAPE: u16 = 0x1B;
+const VK_SPACE: u16 = 0x20;
+const VK_PRIOR: u16 = 0x21;
+const VK_NEXT: u16 = 0x22;
+const VK_END: u16 = 0x23;
+const VK_HOME: u16 = 0x24;
+const VK_LEFT: u16 = 0x25;
+const VK_UP: u16 = 0x26;
+const VK_RIGHT: u16 = 0x27;
+const VK_DOWN: u16 = 0x28;
+const VK_A: u16 = 0x41;
+const VK_F10: u16 = 0x79;
+const VK_APPS: u16 = 0x5D;
+
+/// Next focus. `flow` is required when `geom.grouped` is set.
+pub(crate) fn step_to(flow: Option<&Flow>, focus: usize, geom: Geom, step: Step, times: u32) -> usize {
+    let count = geom.count;
+    if count == 0 {
+        return 0;
+    }
+    let focus = focus.min(count - 1);
+    let times = times.max(1);
+    if geom.grouped {
+        let Some(flow) = flow else { return focus };
+        return grouped_step(flow, focus, geom, step, times);
+    }
+    flat_step(focus, count, geom, step, times)
+}
+
+fn flat_step(focus: usize, count: usize, geom: Geom, step: Step, times: u32) -> usize {
+    let times = times.max(1);
+    if !geom.icon {
+        let mv = match step {
+            Step::Left | Step::Right => return focus,
+            Step::Up => super::layout::Move::Up,
+            Step::Down => super::layout::Move::Down,
+            Step::PageUp => super::layout::Move::PageUp,
+            Step::PageDown => super::layout::Move::PageDown,
+            Step::Home => super::layout::Move::Home,
+            Step::End => super::layout::Move::End,
+        };
+        let mut cur = super::layout::Cursor { focus, top: 0 };
+        for _ in 0..times {
+            cur = super::layout::move_cursor(cur, count, geom.page_items.max(1), mv);
+        }
+        return cur.focus;
+    }
+    let gstep = match step {
+        Step::Left => super::grid::Step::Left,
+        Step::Right => super::grid::Step::Right,
+        Step::Up => super::grid::Step::Up,
+        Step::Down => super::grid::Step::Down,
+        Step::PageUp => super::grid::Step::PageUp,
+        Step::PageDown => super::grid::Step::PageDown,
+        Step::Home => super::grid::Step::Home,
+        Step::End => super::grid::Step::End,
+    };
+    let mut focus = focus;
+    for _ in 0..times {
+        focus = super::grid::move_item(focus, count, geom.columns.max(1), geom.page_rows.max(1), gstep);
+    }
+    focus
+}
+
+fn grouped_step(flow: &Flow, focus: usize, geom: Geom, step: Step, times: u32) -> usize {
+    if flow.bands.is_empty() {
+        return flat_step(focus, geom.count, geom, step, times);
+    }
+    match step {
+        Step::Home => first_item(flow).unwrap_or(focus),
+        Step::End => last_item(flow).unwrap_or(focus),
+        Step::Left => {
+            if geom.icon {
+                backward_items(flow, focus, times)
+            } else {
+                focus
+            }
+        }
+        Step::Right => {
+            if geom.icon {
+                forward_items(flow, focus, times)
+            } else {
+                focus
+            }
+        }
+        Step::Up => {
+            if geom.icon {
+                icon_rows(flow, focus, -i64::from(times))
+            } else {
+                backward_items(flow, focus, times)
+            }
+        }
+        Step::Down => {
+            if geom.icon {
+                icon_rows(flow, focus, i64::from(times))
+            } else {
+                forward_items(flow, focus, times)
+            }
+        }
+        Step::PageUp | Step::PageDown => {
+            let page = geom.page_rows.max(1) as i64 * i64::from(times);
+            if geom.icon {
+                let delta = if step == Step::PageUp { -page } else { page };
+                icon_rows(flow, focus, delta)
+            } else {
+                page_visual(flow, focus, if step == Step::PageUp { -page } else { page })
+            }
+        }
+    }
+}
+
+fn locate(flow: &Flow, item: usize) -> Option<usize> {
+    flow.bands.iter().position(|band| {
+        let start = band.item_start as usize;
+        let end = start + band.item_len as usize;
+        item >= start && item < end
+    })
+}
+
+fn next_open(flow: &Flow, band: usize, dir: i32) -> Option<usize> {
+    let mut index = band as i32;
+    loop {
+        index += dir;
+        if index < 0 || index as usize >= flow.bands.len() {
+            return None;
+        }
+        let band = &flow.bands[index as usize];
+        if !band.collapsed && band.item_len > 0 {
+            return Some(index as usize);
+        }
+    }
+}
+
+fn first_item(flow: &Flow) -> Option<usize> {
+    flow.bands.iter().find(|band| !band.collapsed && band.item_len > 0).map(|band| band.item_start as usize)
+}
+
+fn last_item(flow: &Flow) -> Option<usize> {
+    flow.bands.iter().rev().find(|band| !band.collapsed && band.item_len > 0).map(|band| band.item_start as usize + band.item_len as usize - 1)
+}
+
+/// Snap a focus that sits in a collapsed band onto the nearest open item.
+fn snap_open(flow: &Flow, focus: usize) -> usize {
+    let Some(band) = locate(flow, focus) else { return focus };
+    if !flow.bands[band].collapsed && flow.bands[band].item_len > 0 {
+        return focus;
+    }
+    if let Some(next) = next_open(flow, band, 1) {
+        return flow.bands[next].item_start as usize;
+    }
+    if let Some(prev) = next_open(flow, band, -1) {
+        let band = &flow.bands[prev];
+        return band.item_start as usize + band.item_len as usize - 1;
+    }
+    focus
+}
+
+fn forward_items(flow: &Flow, focus: usize, mut steps: u32) -> usize {
+    let mut index = snap_open(flow, focus);
+    let Some(mut band_i) = locate(flow, index) else { return index };
+    while steps > 0 {
+        let band = &flow.bands[band_i];
+        let start = band.item_start as usize;
+        let len = band.item_len as usize;
+        if len == 0 {
+            return index;
+        }
+        let off = index.saturating_sub(start).min(len - 1);
+        let after = len - off - 1;
+        if (steps as usize) <= after {
+            return index + steps as usize;
+        }
+        steps -= after as u32 + 1;
+        match next_open(flow, band_i, 1) {
+            Some(next) => {
+                band_i = next;
+                index = flow.bands[next].item_start as usize;
+                if steps == 0 {
+                    return index;
+                }
+            }
+            None => return start + len - 1,
+        }
+    }
+    index
+}
+
+fn backward_items(flow: &Flow, focus: usize, mut steps: u32) -> usize {
+    let mut index = snap_open(flow, focus);
+    let Some(mut band_i) = locate(flow, index) else { return index };
+    while steps > 0 {
+        let band = &flow.bands[band_i];
+        let start = band.item_start as usize;
+        let len = band.item_len as usize;
+        if len == 0 {
+            return index;
+        }
+        let off = index.saturating_sub(start).min(len - 1);
+        if (steps as usize) <= off {
+            return index - steps as usize;
+        }
+        steps -= off as u32 + 1;
+        match next_open(flow, band_i, -1) {
+            Some(prev) => {
+                band_i = prev;
+                let prev = &flow.bands[prev];
+                index = prev.item_start as usize + prev.item_len as usize - 1;
+                if steps == 0 {
+                    return index;
+                }
+            }
+            None => return start,
+        }
+    }
+    index
+}
+
+fn icon_rows(flow: &Flow, focus: usize, mut delta: i64) -> usize {
+    let mut index = snap_open(flow, focus);
+    let Some(mut band_i) = locate(flow, index) else { return index };
+    let cols = flow.columns.max(1);
+    while delta != 0 {
+        let band = &flow.bands[band_i];
+        let start = band.item_start as usize;
+        let len = band.item_len as usize;
+        if len == 0 {
+            return index;
+        }
+        let off = index.saturating_sub(start).min(len - 1);
+        let col = off % cols;
+        let row = off / cols;
+        let rows = len.div_ceil(cols);
+        if delta > 0 {
+            let room = rows - row - 1;
+            if delta as usize <= room {
+                return place_cell(start, len, cols, row + delta as usize, col);
+            }
+            delta -= room as i64 + 1;
+            match next_open(flow, band_i, 1) {
+                Some(next) => {
+                    band_i = next;
+                    let next_band = &flow.bands[next];
+                    index = place_cell(next_band.item_start as usize, next_band.item_len as usize, cols, 0, col);
+                    if delta == 0 {
+                        return index;
+                    }
+                }
+                None => return place_cell(start, len, cols, rows - 1, col),
+            }
+        } else {
+            let room = row;
+            let up = (-delta) as usize;
+            if up <= room {
+                return place_cell(start, len, cols, row - up, col);
+            }
+            delta += room as i64 + 1;
+            match next_open(flow, band_i, -1) {
+                Some(prev) => {
+                    band_i = prev;
+                    let prev_band = &flow.bands[prev];
+                    let prev_len = prev_band.item_len as usize;
+                    let prev_rows = prev_len.div_ceil(cols).max(1);
+                    index = place_cell(prev_band.item_start as usize, prev_len, cols, prev_rows - 1, col);
+                    if delta == 0 {
+                        return index;
+                    }
+                }
+                None => return place_cell(start, len, cols, 0, col),
+            }
+        }
+    }
+    index
+}
+
+fn place_cell(start: usize, len: usize, cols: usize, row: usize, col: usize) -> usize {
+    if len == 0 {
+        return start;
+    }
+    let cols = cols.max(1);
+    let rows = len.div_ceil(cols);
+    let row = row.min(rows - 1);
+    let row_start = row * cols;
+    let row_len = (len - row_start).min(cols).max(1);
+    start + row_start + col.min(row_len - 1)
+}
+
+fn page_visual(flow: &Flow, focus: usize, delta: i64) -> usize {
+    let index = snap_open(flow, focus);
+    let visual = flow.detail_row_of_item(index).unwrap_or(0) as i64;
+    let len = flow.detail_len();
+    if len == 0 {
+        return index;
+    }
+    let target = (visual + delta).clamp(0, len as i64 - 1) as usize;
+    item_from_visual(flow, target, delta >= 0).unwrap_or(index)
+}
+
+fn item_from_visual(flow: &Flow, mut visual: usize, forward: bool) -> Option<usize> {
+    let len = flow.detail_len();
+    if len == 0 || flow.bands.is_empty() {
+        return None;
+    }
+    visual = visual.min(len - 1);
+    for _ in 0..=flow.bands.len() {
+        match flow.place_details(visual) {
+            Place::Item(index) => return Some(index),
+            Place::Header(band) => {
+                if forward {
+                    let group = flow.bands.get(band)?;
+                    if !group.collapsed && group.item_len > 0 {
+                        return Some(group.item_start as usize);
+                    }
+                    visual = flow.detail_header(band + 1)?;
+                } else if band == 0 {
+                    return first_item(flow);
+                } else {
+                    let prev = flow.bands.get(band - 1)?;
+                    if !prev.collapsed && prev.item_len > 0 {
+                        return Some(prev.item_start as usize + prev.item_len as usize - 1);
+                    }
+                    visual = flow.detail_header(band - 1)?;
+                }
+            }
+            Place::Miss => return None,
+        }
+    }
+    None
+}
+
+/// Plain replaces the set and moves the anchor. Shift extends from the anchor.
+/// Ctrl does not touch the set.
+pub(crate) fn apply_selection(sel: &mut Selection, len: usize, order: &[u32], id: u32, mods: Mods) {
+    match mods {
+        Mods::Plain => sel.click_one(len, id),
+        Mods::Ctrl => {}
+        Mods::Shift => sel.shift_range(len, order, id, false),
+        Mods::CtrlShift => sel.shift_range(len, order, id, true),
+    }
+}
+
+/// Prefix search. `now_ms` is supplied by the caller so a test can move the clock.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Finder {
+    prefix: String,
+    last_ms: u64,
+}
+
+pub(crate) const RESET_MS: u64 = 1000;
+
+pub(crate) fn seek<'a>(finder: &mut Finder, count: usize, focus: usize, typed: &str, now_ms: u64, mut name_at: impl FnMut(usize) -> Option<&'a [u16]>) -> Option<usize> {
+    if typed.is_empty() || count == 0 || typed.chars().all(|ch| ch.is_control()) {
+        return None;
+    }
+    if finder.last_ms != 0 && now_ms.saturating_sub(finder.last_ms) > RESET_MS {
+        finder.prefix.clear();
+    }
+    finder.last_ms = now_ms;
+    let cycle = one_char_eq(&finder.prefix, typed);
+    if !cycle {
+        finder.prefix.push_str(typed);
+    }
+    let units: Vec<u16> = finder.prefix.encode_utf16().collect();
+    if units.is_empty() {
+        return None;
+    }
+    let inclusive = !cycle && finder.prefix.chars().count() != typed.chars().count();
+    let focus = focus.min(count - 1);
+    find_prefix(count, focus, &units, inclusive, &mut name_at)
+}
+
+fn one_char_eq(prefix: &str, typed: &str) -> bool {
+    let mut prefix = prefix.chars();
+    let mut typed = typed.chars();
+    match (prefix.next(), typed.next()) {
+        (Some(a), Some(b)) if prefix.next().is_none() && typed.next().is_none() => fold_char(a) == fold_char(b),
+        _ => false,
+    }
+}
+
+fn fold_char(ch: char) -> char {
+    if ch.is_ascii_uppercase() { (ch as u8 + 0x20) as char } else { ch }
+}
+
+fn find_prefix<'a>(count: usize, focus: usize, prefix: &[u16], inclusive: bool, name_at: &mut impl FnMut(usize) -> Option<&'a [u16]>) -> Option<usize> {
+    let begin = if inclusive { 0 } else { 1 };
+    for step in begin..count {
+        let index = (focus + step) % count;
+        if name_at(index).is_some_and(|name| starts_with_ci(name, prefix)) {
+            return Some(index);
+        }
+    }
+    if !inclusive && name_at(focus).is_some_and(|name| starts_with_ci(name, prefix)) {
+        return Some(focus);
+    }
+    None
+}
+
+fn starts_with_ci(name: &[u16], prefix: &[u16]) -> bool {
+    if name.len() < prefix.len() {
+        return false;
+    }
+    name.iter().zip(prefix.iter()).all(|(name, prefix)| fold_unit(*name) == fold_unit(*prefix))
+}
+
+fn fold_unit(unit: u16) -> u16 {
+    match unit {
+        0x41..=0x5A => unit + 0x20,
+        0xC0..=0xD6 | 0xD8..=0xDE => unit + 0x20,
+        _ => unit,
+    }
+}
+
+/// Milliseconds since the first call in this process. Tests do not use this;
+/// they pass a clock into [`seek`].
+pub(crate) fn monotonic_ms() -> u64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::group::{collapse_token, layout, Band, GroupDir, GroupKey, GroupSpec};
+    use std::collections::HashSet;
+    use std::time::Instant;
+
+    fn flat(count: usize, columns: usize, page_rows: usize) -> Geom {
+        Geom { count, columns, page_items: page_rows.max(1) * columns.max(1), page_rows, icon: columns > 1, grouped: false }
+    }
+
+    fn names_of(names: &[&str]) -> Vec<Vec<u16>> {
+        names.iter().map(|name| name.encode_utf16().collect()).collect()
+    }
+
+    fn sample(collapse_b: bool, columns: usize) -> Flow {
+        let bands = vec![
+            Band { id: "a".into(), name: "A".into(), count: 3, item_start: 0, item_len: 3, collapsed: false, rank: 0 },
+            Band { id: "b".into(), name: "B".into(), count: 2, item_start: 3, item_len: 2, collapsed: false, rank: 1 },
+            Band { id: "c".into(), name: "C".into(), count: 4, item_start: 5, item_len: 4, collapsed: false, rank: 2 },
+        ];
+        let spec = GroupSpec { key: GroupKey::Name, dir: GroupDir::Asc };
+        let mut collapsed = HashSet::new();
+        if collapse_b {
+            collapsed.insert(collapse_token(GroupKey::Name, "b"));
+        }
+        layout(spec, bands, &collapsed, columns, 100, 40, 28)
+    }
+
+    #[test]
+    fn details_moves_by_row_page_and_ends() {
+        let geom = flat(10, 1, 4);
+        assert_eq!(step_to(None, 0, geom, Step::Down, 1), 1);
+        assert_eq!(step_to(None, 9, geom, Step::Down, 1), 9);
+        assert_eq!(step_to(None, 3, geom, Step::Up, 1), 2);
+        assert_eq!(step_to(None, 0, geom, Step::Up, 1), 0);
+        assert_eq!(step_to(None, 1, geom, Step::PageDown, 1), 5);
+        assert_eq!(step_to(None, 5, geom, Step::PageUp, 1), 1);
+        assert_eq!(step_to(None, 4, geom, Step::Home, 1), 0);
+        assert_eq!(step_to(None, 4, geom, Step::End, 1), 9);
+        assert_eq!(step_to(None, 0, geom, Step::Down, 7), 7);
+    }
+
+    #[test]
+    fn icon_grid_wraps_columns_and_lands_on_the_partial_row() {
+        let geom = flat(10, 4, 2);
+        assert_eq!(step_to(None, 3, geom, Step::Right, 1), 4, "end of a row");
+        assert_eq!(step_to(None, 9, geom, Step::Right, 1), 9);
+        assert_eq!(step_to(None, 4, geom, Step::Left, 1), 3);
+        assert_eq!(step_to(None, 0, geom, Step::Left, 1), 0);
+        assert_eq!(step_to(None, 2, geom, Step::Down, 1), 6);
+        assert_eq!(step_to(None, 6, geom, Step::Down, 1), 9, "column past the partial row");
+        assert_eq!(step_to(None, 7, geom, Step::Down, 1), 9);
+        assert_eq!(step_to(None, 9, geom, Step::Up, 1), 5);
+        assert_eq!(step_to(None, 8, geom, Step::Up, 1), 4);
+        assert_eq!(step_to(None, 0, geom, Step::PageDown, 1), 8);
+        assert_eq!(step_to(None, 8, geom, Step::Home, 3), 0);
+        assert_eq!(step_to(None, 1, geom, Step::End, 3), 9);
+    }
+
+    #[test]
+    fn groups_cross_headers_and_skip_a_collapsed_band() {
+        let open = sample(false, 1);
+        let geom = Geom { count: 9, columns: 1, page_items: 4, page_rows: 4, icon: false, grouped: true };
+        assert_eq!(step_to(Some(&open), 2, geom, Step::Down, 1), 3, "across the next header");
+        assert_eq!(step_to(Some(&open), 3, geom, Step::Up, 1), 2);
+        assert_eq!(step_to(Some(&open), 4, geom, Step::Down, 1), 5);
+        assert_eq!(step_to(Some(&open), 0, geom, Step::Home, 1), 0);
+        assert_eq!(step_to(Some(&open), 0, geom, Step::End, 1), 8);
+        let closed = sample(true, 1);
+        assert_eq!(step_to(Some(&closed), 2, geom, Step::Down, 1), 5, "collapsed B is skipped");
+        assert_eq!(step_to(Some(&closed), 5, geom, Step::Up, 1), 2);
+        assert_eq!(step_to(Some(&closed), 0, geom, Step::End, 1), 8);
+    }
+
+    #[test]
+    fn grouped_icons_keep_the_column_across_a_header() {
+        let open = sample(false, 4);
+        let geom = Geom { count: 9, columns: 4, page_items: 8, page_rows: 2, icon: true, grouped: true };
+        assert_eq!(step_to(Some(&open), 2, geom, Step::Right, 1), 3);
+        assert_eq!(step_to(Some(&open), 0, geom, Step::Down, 1), 3, "same column in the next group");
+        assert_eq!(step_to(Some(&open), 2, geom, Step::Down, 1), 4, "partial row clamps the column");
+        assert_eq!(step_to(Some(&open), 3, geom, Step::Up, 1), 0);
+        let closed = sample(true, 4);
+        assert_eq!(step_to(Some(&closed), 2, geom, Step::Right, 1), 5);
+        assert_eq!(step_to(Some(&closed), 0, geom, Step::Down, 1), 5);
+    }
+
+    #[test]
+    fn shift_extends_and_ctrl_moves_focus_only() {
+        let order = [0, 1, 2, 3, 4];
+        let mut sel = Selection::new();
+        apply_selection(&mut sel, 5, &order, 1, Mods::Plain);
+        assert_eq!(sel.anchor(), Some(1));
+        assert_eq!(sel.count_listing(), 1);
+        apply_selection(&mut sel, 5, &order, 3, Mods::Shift);
+        assert!(sel.contains(1) && sel.contains(2) && sel.contains(3));
+        assert!(!sel.contains(0) && !sel.contains(4));
+        assert_eq!(sel.anchor(), Some(1));
+        apply_selection(&mut sel, 5, &order, 4, Mods::Ctrl);
+        assert!(!sel.contains(4));
+        assert_eq!(sel.anchor(), Some(1));
+        apply_selection(&mut sel, 5, &order, 4, Mods::CtrlShift);
+        assert!(sel.contains(4) && sel.contains(1));
+        assert_eq!(sel.anchor(), Some(1));
+    }
+
+    #[test]
+    fn type_to_find_prefix_cycles_and_resets() {
+        let names = names_of(&["apple.txt", "apricot.txt", "banana.txt"]);
+        let mut finder = Finder::default();
+        let hit = |finder: &mut Finder, focus, typed, now| seek(finder, names.len(), focus, typed, now, |index| Some(names[index].as_slice()));
+        assert_eq!(hit(&mut finder, 2, "a", 0), Some(0));
+        assert_eq!(hit(&mut finder, 0, "p", 200), Some(0), "apple still matches ap");
+        assert_eq!(hit(&mut finder, 0, "a", 2_000), Some(1), "the prefix reset, so a cycles forward");
+        assert_eq!(hit(&mut finder, 1, "a", 2_100), Some(0));
+        assert_eq!(hit(&mut finder, 0, "b", 4_000), Some(2));
+    }
+
+    #[test]
+    fn type_to_find_reads_korean_and_japanese_names() {
+        let korean = names_of(&["사과.txt", "바나나.txt", "사과주스.txt"]);
+        let mut finder = Finder::default();
+        let hit = |finder: &mut Finder, names: &Vec<Vec<u16>>, focus, typed, now| {
+            seek(finder, names.len(), focus, typed, now, |index| Some(names[index].as_slice()))
+        };
+        assert_eq!(hit(&mut finder, &korean, 1, "사", 0), Some(2));
+        assert_eq!(hit(&mut finder, &korean, 2, "사", 100), Some(0));
+        assert_eq!(hit(&mut finder, &korean, 1, "과", 200), Some(2), "사과주스 matches 사과");
+        let japanese = names_of(&["あい.txt", "かき.txt", "あお.txt"]);
+        let mut finder = Finder::default();
+        assert_eq!(hit(&mut finder, &japanese, 1, "あ", 0), Some(2));
+        assert_eq!(hit(&mut finder, &japanese, 2, "あ", 50), Some(0));
+        assert_eq!(hit(&mut finder, &japanese, 1, "あい", 5_000), Some(0));
+    }
+
+    #[test]
+    fn app_shortcuts_are_not_eaten_by_the_list() {
+        let app = [
+            (0x71u16, false, false, false), // F2
+            (0x2E, false, false, false),    // Del
+            (0x2E, false, true, false),     // Shift+Del
+            (0x43, true, false, false),     // Ctrl+C
+            (0x58, true, false, false),     // Ctrl+X
+            (0x56, true, false, false),     // Ctrl+V
+            (0x4E, true, true, false),      // Ctrl+Shift+N
+            (0x74, false, false, false),    // F5
+            (0x09, true, false, false),     // Ctrl+Tab
+            (0x09, true, true, false),      // Ctrl+Shift+Tab
+            (0x26, false, false, true),     // Alt+Up
+            (0x25, false, false, true),     // Alt+Left
+            (0x46, true, false, false),     // Ctrl+F
+            (0x41, true, true, false),      // Ctrl+Shift+A
+            (0x75, false, false, false),    // F6
+            (0x21, true, false, false),     // Ctrl+PageUp
+        ];
+        for (vk, ctrl, shift, alt) in app {
+            assert!(!eat_keydown(vk, ctrl, alt, shift, false, false), "details {vk:#x}");
+            assert!(!eat_keydown(vk, ctrl, alt, shift, true, false), "icons {vk:#x}");
+        }
+        assert!(eat_keydown(0x28, false, false, false, false, false), "down");
+        assert!(eat_keydown(0x28, true, false, false, false, false), "ctrl+down");
+        assert!(eat_keydown(0x28, false, false, true, false, false), "shift+down");
+        assert!(!eat_keydown(0x28, false, true, false, false, false), "alt+down");
+        assert!(eat_keydown(0x20, true, false, false, false, false), "ctrl+space");
+        assert!(!eat_keydown(0x20, false, false, false, false, false), "space");
+        assert!(eat_keydown(0x0D, false, false, false, false, false), "enter");
+        assert!(eat_keydown(0x08, false, false, false, false, false), "backspace");
+        assert!(eat_keydown(0x21, false, false, false, true, false), "page up");
+        assert!(eat_keydown(0x25, false, false, false, false, false), "left scrolls details");
+        assert!(!eat_keydown(0x25, true, false, false, false, false), "ctrl+left is not a details move");
+        assert!(eat_keydown(0x25, true, false, false, true, false), "ctrl+left moves an icon");
+        assert!(eat_keydown(0x1B, false, false, false, false, true), "esc cancels a band");
+        assert!(!eat_keydown(0x1B, false, false, false, false, false));
+        assert!(eat_keydown(0x5D, false, false, false, false, false), "apps key");
+        assert!(eat_keydown(0x79, false, false, true, false, false), "shift+f10");
+        assert!(!eat_keydown(0x79, false, false, false, false, false), "plain f10");
+        assert!(!eat_keydown(0x79, true, false, true, false, false), "ctrl+shift+f10");
+    }
+
+    #[test]
+    fn a_thousand_downs_on_a_hundred_thousand_rows_stay_under_a_millisecond_each() {
+        let order: Vec<u32> = (0..100_000).map(|index| index).collect();
+        let mut sel = Selection::new();
+        let geom = flat(100_000, 1, 40);
+        let mut focus = 0usize;
+        let start = Instant::now();
+        for _ in 0..1000 {
+            focus = step_to(None, focus, geom, Step::Down, 1);
+            apply_selection(&mut sel, 100_000, &order, focus as u32, Mods::Plain);
+        }
+        let per_us = start.elapsed().as_micros() / 1000;
+        assert!(per_us < 1000, "per step {per_us} us");
+        assert_eq!(focus, 1000);
+        assert!(sel.contains(1000));
+        assert_eq!(sel.count_listing(), 1);
+        assert_eq!(step_to(None, 0, geom, Step::Down, 50_000), 50_000);
+    }
+}

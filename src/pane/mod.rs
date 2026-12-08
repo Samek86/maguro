@@ -1,4 +1,6 @@
 mod docparse;
+pub(crate) mod filelist;
+pub(crate) mod native;
 mod formats;
 pub(crate) mod recent;
 mod imgjob;
@@ -24,6 +26,7 @@ mod drag;
 pub(crate) mod marks_overlay;
 pub(crate) mod dark_sel;
 
+pub(crate) use filelist::{rows_at, run_default, shell_at, FileList, FolderRows};
 pub(crate) use find::*;
 pub(crate) use imgjob::image_main;
 pub(crate) use fsize::*;

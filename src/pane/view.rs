@@ -77,7 +77,8 @@ pub(crate) unsafe fn create_pane(i: usize) -> Result<Pane> {
     let pending = Some(app(|a| a.s.cols[i].clone())); // the session's, for the first folder
     // Born under the theme that is current now, so a later switch is the only reason to rebuild.
     let themed = THEME_EPOCH.load(Ordering::Relaxed);
-    Ok(Pane { hwnd: h, eb, cookie, disp: String::new(), pending, settle: None, view_writes: 0, user_width: false, view_watch: None, recover: None, icon: -1, ticket: 0, net: None, slot, themed, theme_keep: None, theme_scroll: None, nav_busy: false, nav_pending: None, tab_left: None, spin: None, list_hwnd: HWND::default() })
+    let list = FileList::shell(eb);
+    Ok(Pane { hwnd: h, list, cookie, disp: String::new(), pending, settle: None, view_writes: 0, user_width: false, view_watch: None, recover: None, icon: -1, ticket: 0, net: None, slot, themed, theme_keep: None, theme_scroll: None, nav_busy: false, nav_pending: None, tab_left: None, spin: None, list_hwnd: HWND::default(), native_hwnd: HWND::default() })
 }
 
 const EM_GETMARGINS: u32 = 0xD4;
@@ -208,9 +209,9 @@ pub(crate) unsafe fn destroy_pane(i: usize) {
             }
         }
         _ = RevokeDragDrop(p.hwnd);
-        _ = p.eb.Unadvise(p.cookie);
-        _ = IUnknown_SetSite(&p.eb, None);
-        _ = p.eb.Destroy();
+        _ = p.list.browser().Unadvise(p.cookie);
+        _ = IUnknown_SetSite(p.list.browser(), None);
+        _ = p.list.browser().Destroy();
         _ = DestroyWindow(p.hwnd);
     }
     drop(queued);
@@ -220,10 +221,13 @@ pub(crate) unsafe fn destroy_pane(i: usize) {
 }
 
 // Only the panes visible in the current grid exist; hidden slots keep just their path.
-pub(crate) unsafe fn sync_panes() {
+// New panes are created here and opened after `relayout` has given them a rectangle,
+// so the first paint is not stuck behind the rest of startup.
+pub(crate) unsafe fn sync_panes() -> Vec<(usize, String)> {
+    let mut born = Vec::new();
     let (main, n) = app(|a| (a.main, a.s.panes()));
     if main.0.is_null() {
-        return;
+        return born;
     }
     for i in 0..MAXP {
         let has = app(|a| a.panes[i].is_some());
@@ -231,19 +235,24 @@ pub(crate) unsafe fn sync_panes() {
             let Ok(p) = create_pane(i) else { continue };
             app(|a| a.panes[i] = Some(p));
             let path = app(|a| a.s.paths[i].clone());
-            if path.is_empty() || !navigate(i, &path) {
-                let start = app(|a| {
-                    if a.s.views[i].0 == 0 {
-                        a.s.views[i] = a.s.default_view();
-                    }
-                    start_folder(&a.s)
-                });
-                navigate(i, &start);
-            }
+            born.push((i, path));
         } else if i >= n && has {
             destroy_pane(i);
         }
     }
+    born
+}
+
+unsafe fn folder_for_new_pane(i: usize, path: String) -> String {
+    if !path.is_empty() {
+        return path;
+    }
+    app(|a| {
+        if a.s.views[i].0 == 0 {
+            a.s.views[i] = a.s.default_view();
+        }
+        start_folder(&a.s)
+    })
 }
 
 // Moves a batch of windows at once (one repaint, no copied bits).
@@ -262,7 +271,9 @@ pub(crate) unsafe fn move_all(moves: &[(HWND, RECT)], eb: Option<(&IExplorerBrow
 }
 
 pub(crate) unsafe fn layout_pane(h: HWND) {
-    let Some((eb, dpi)) = app(|a| a.panes.iter().flatten().find(|p| p.hwnd == h).map(|p| (p.eb.clone(), a.dpi))) else {
+    let Some((eb, dpi, native)) = app(|a| {
+        a.panes.iter().flatten().find(|p| p.hwnd == h).map(|p| (p.list.browser().clone(), a.dpi, p.list.is_native().then_some(p.native_hwnd).filter(|n| !n.0.is_null())))
+    }) else {
         return;
     };
     let mut rc = RECT::default();
@@ -284,7 +295,33 @@ pub(crate) unsafe fn layout_pane(h: HWND) {
     moves.push(in_pill(ctl(ID_FILTER), pg.filt, s(24), s(6)));
     moves.push((ctl(ID_FAV), pg.fav));
     place_find(h);
-    move_all(&moves, Some((&eb, pg.view)));
+    if let Some(list) = native {
+        moves.push((list, pg.view));
+        // Do not ask the shell view where it is. That call waits while the
+        // browser is busy, and an ordinary folder never needs the answer.
+        // Until the first rows are applied, skip SetRect as well.
+        if crate::pane::native::shell_deferred() {
+            move_all(&moves, None);
+        } else {
+            crate::pane::native::timing::mark("setrect_begin");
+            move_all(&moves, Some((&eb, RECT::default())));
+            crate::pane::native::timing::mark("setrect_end");
+        }
+        let _ = ShowWindow(list, SW_SHOWNA);
+        let _ = SetWindowPos(list, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        crate::pane::native::paint_if_pending(list);
+    } else {
+        move_all(&moves, Some((&eb, pg.view)));
+        if let Ok(sv) = eb.GetCurrentView::<IShellView>() {
+            if let Ok(hw) = sv.GetWindow() {
+                let _ = ShowWindow(hw, SW_SHOWNA);
+            }
+        }
+        let hidden = app(|a| a.panes.iter().flatten().find(|p| p.hwnd == h).map(|p| p.native_hwnd).unwrap_or_default());
+        if !hidden.0.is_null() {
+            let _ = ShowWindow(hidden, SW_HIDE);
+        }
+    }
     // A zero rect is not enough: a button window still takes the click. Hide it.
     // SW_SHOWNA so a resize does not move focus onto a button that is coming back.
     let show = |id: i32, r: RECT| unsafe {
@@ -302,7 +339,13 @@ pub(crate) unsafe fn layout_pane(h: HWND) {
 }
 
 pub(crate) unsafe fn relayout() {
-    sync_panes();
+    let born = sync_panes();
+    let born: Vec<(usize, String)> = born.into_iter().map(|(i, path)| (i, folder_for_new_pane(i, path))).collect();
+    for (i, path) in &born {
+        if crate::pane::native::wants_native(path) {
+            crate::pane::native::prime_native(*i);
+        }
+    }
     let Some((main, mut moves, label, shown, drive_vis, show_bar, show_side, tree_h, side_h, show_preview, preview_h, cmd_bar)) = app(|a| {
         a.gap_hot = None; // the splitter may be gone; the window is repainted below
         if a.main.0.is_null() {
@@ -444,6 +487,16 @@ pub(crate) unsafe fn relayout() {
     }
     hide_parked_panes();
     conceal_held_shells();
+    // The pane is on screen. Open now so the first paint is not deferred until
+    // the later redraw, which only runs once this function returns to the pump.
+    for (i, path) in born {
+        if path.is_empty() || !navigate(i, &path) {
+            let start = folder_for_new_pane(i, String::new());
+            if !start.is_empty() {
+                let _ = navigate(i, &start);
+            }
+        }
+    }
     if !preview_h.0.is_null() && show_preview {
         _ = ShowWindow(preview_h, SW_SHOW);
         // Above the file panes, so a zoomed pane stops at the splitter instead of covering the preview.
@@ -1007,6 +1060,7 @@ pub(crate) unsafe fn set_active(i: usize) {
         for h in hs.into_iter().flatten() {
             repaint_header(h);
         }
+        super::dark_sel::on_active(old, i);
         if let Some(item) = view_of::<IFolderView2>(i).and_then(|fv| fv.GetFolder::<IShellItem>().ok()) {
             sync_tree(&item);
         }
@@ -1560,6 +1614,7 @@ pub(crate) unsafe fn apply_theme_desk() {
     for p in panes {
         paint_list_theme(p);
     }
+    super::native::restyle_all();
     let fresh = app(|a| {
         let epoch = THEME_EPOCH.load(Ordering::Relaxed);
         let fresh = a.theme_seen != epoch;
@@ -2835,6 +2890,7 @@ pub(crate) unsafe fn toggle_hidden() {
             _ = sv.Refresh();
         }
     }
+    super::native::on_hidden_changed();
     settings::redraw();
     // Menu, shortcut, and the toolbar button all land here. Repaint the toggle.
     crate::toolbar::invalidate_commands();

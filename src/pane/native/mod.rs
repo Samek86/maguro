@@ -1,0 +1,41 @@
+//! Drawn file list for ordinary folders.
+//!
+//! When `native_list` is on, a plain drive or UNC folder is painted here.
+//! Special folders stay on the Explorer list. The UI thread does not read the
+//! directory: [`enumerate`] posts snapshots and [`model`] sorts them.
+
+mod counters;
+mod delta;
+mod keys;
+mod select;
+#[cfg(test)]
+pub(crate) use select::{F_FOCUS, F_OTHERS, F_SELECT, F_VISIBLE};
+mod textcache;
+pub(crate) mod enumerate;
+pub(crate) mod icons;
+pub(crate) mod thumbs;
+pub(crate) mod format;
+pub(crate) mod kind;
+pub(crate) mod grid;
+pub(crate) mod group;
+pub(crate) mod layout;
+pub(crate) mod model;
+mod open;
+mod paint;
+mod route;
+pub(crate) mod timing;
+mod watch;
+mod win;
+
+pub(crate) use counters::{arm as arm_counters, armed, reset as reset_counters, snapshot as counter_snapshot};
+pub(crate) use enumerate::mark_ui_thread;
+pub(crate) use win::{
+    begin_rename, captures, channel_focus, channel_menu_point, channel_mode, channel_open, channel_point, channel_scroll, channel_up, channel_view, fallback, flush_list, go_back, go_forward, go_parent, list_hwnd, list_proc, mode_pair, note_shell_arrival, on_hidden_changed, on_key, open_folder, paint_if_pending, prime_native, rename_capture, rename_hwnd,
+    channel_group, channel_state, channel_toggle_group, pane_group, reload, restyle_all, row_count, select_view_flags, selected_child, selected_count, selected_focus, selected_folder, selected_neighbour, selected_paths, selected_total, name_selected, set_filter, set_pane_group, set_pane_mode, shell_deferred, showing, take_pending_top, wants_native, ChannelPick, ChannelScroll, ChannelView,
+};
+
+/// Direct2D and DirectWrite, once, on the UI thread, before the first folder.
+pub(crate) fn warm_paint() {
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() }.max(96) as i32;
+    paint::warm(dpi);
+}

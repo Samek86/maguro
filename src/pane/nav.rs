@@ -1243,6 +1243,7 @@ pub(crate) unsafe fn net_done(h: HWND, id: usize) {
 }
 
 pub(crate) unsafe fn navigate(i: usize, path: &str) -> bool {
+    crate::pane::native::timing::enter(path);
     go_near(i, path)
 }
 
@@ -1331,12 +1332,22 @@ pub(crate) unsafe fn try_nav(i: usize, path: &str) -> Result<()> {
     // extracted cache, or start the extract and leave this pane where it is.
     match crate::archive::plan(path) {
         crate::archive::Plan::Normal => {}
-        crate::archive::Plan::Browse(dest) => return try_nav(i, &dest),
+        crate::archive::Plan::Browse(dest) => {
+            crate::pane::native::timing::mark("plan_done");
+            return try_nav(i, &dest);
+        }
         crate::archive::Plan::Extract { .. } => {
             crate::archive::begin_open(i, path);
             return Ok(());
         }
-        crate::archive::Plan::Missing(parent) => return try_nav(i, &parent),
+        crate::archive::Plan::Missing(parent) => {
+            crate::pane::native::timing::mark("plan_done");
+            return try_nav(i, &parent);
+        }
+    }
+    crate::pane::native::timing::mark("plan_done");
+    if super::native::wants_native(path) {
+        return super::native::open_folder(i, path);
     }
     if share_path(path) {
         // Accepted: BrowseToIDList runs on WM_NET, after the worker has a PIDL or the wait ends.
@@ -1554,6 +1565,15 @@ pub(crate) unsafe fn browse(i: usize, flags: u32) {
             }
             return;
         }
+        if super::native::go_parent(i) {
+            return;
+        }
+    }
+    if flags == SBSP_NAVIGATEBACK && super::native::go_back(i) {
+        return;
+    }
+    if flags == SBSP_NAVIGATEFORWARD && super::native::go_forward(i) {
+        return;
     }
     let history = flags == SBSP_NAVIGATEBACK || flags == SBSP_NAVIGATEFORWARD;
     if folder_step(net_failed(i), history) == FolderStep::Stay {
@@ -1578,6 +1598,10 @@ pub(crate) unsafe fn browse_item(i: usize, si: &IShellItem) {
     // A deleted folder still sitting in the tree must not be handed to the shell view.
     if local_path_gone(&path) {
         _ = go_near(i, &path);
+        return;
+    }
+    if super::native::wants_native(&path) {
+        let _ = navigate(i, &path);
         return;
     }
     if let Some(h) = pane_hwnd(i) {
@@ -1645,6 +1669,13 @@ pub(crate) unsafe fn local_directory(path: &str) -> bool {
 }
 
 pub(crate) unsafe fn focus_view(i: usize) {
+    if super::native::showing(i) {
+        let hwnd = app(|a| a.panes.get(i).and_then(|p| p.as_ref()).map(|p| p.native_hwnd).unwrap_or_default());
+        if !hwnd.0.is_null() {
+            let _ = SetFocus(Some(hwnd));
+            return;
+        }
+    }
     if let Some(sv) = view_of::<IShellView>(i) {
         _ = sv.UIActivate(SVUIA_ACTIVATE_FOCUS.0 as u32);
         if let Ok(h) = sv.GetWindow() {
@@ -1826,6 +1857,12 @@ pub(crate) unsafe fn modal_focus(pane: usize) -> ModalFocus {
             return ModalFocus::List;
         }
     }
+    if super::native::showing(pane) {
+        let list = super::native::list_hwnd(pane);
+        if !list.0.is_null() && (focus == list || IsChild(list, focus).as_bool()) {
+            return ModalFocus::List;
+        }
+    }
     ModalFocus::Elsewhere
 }
 
@@ -1921,6 +1958,8 @@ pub(crate) unsafe fn go_edit(i: usize) {
     crate::shell::openlog::trace("input", || "source=address".into());
     let Some(e) = pane_ctl(i, ID_EDIT) else { return };
     let raw = text_of(e);
+    crate::pane::native::timing::arm(raw.trim());
+    let _hold = crate::pane::native::timing::HoldRelease;
     if let Some(parsed) = crate::remote::parse_remote_url(raw.trim()) {
         open_typed_remote(parsed);
         return;
@@ -1934,6 +1973,7 @@ pub(crate) unsafe fn go_edit(i: usize) {
     let cur_raw = app(|a| a.s.paths[i].clone());
     let cur_share = share_path(&cur_raw);
     let is_dir = (is_fs(&cur_raw) && !cur_share).then(|| std::fs::metadata(&cur_raw).is_ok_and(|m| m.is_dir()));
+    crate::pane::native::timing::mark("addr_meta");
     let cur = edit_cur_ok(is_fs(&cur_raw), cur_share, is_dir).then_some(cur_raw);
     // ShellExecute's working directory. A share is left out here: a dead one would freeze the window.
     // The share is passed only after an off-thread resolve has already returned.
@@ -2010,13 +2050,21 @@ pub(crate) unsafe fn go_edit(i: usize) {
             }
             let (mut pidl, mut sfgao) = (std::ptr::null_mut(), 0u32);
             crate::shell::openlog::trace("resolve-start", || format!("source=address target={target}"));
+            crate::pane::native::timing::mark("addr_parse_begin");
             let parsed = SHParseDisplayName(&HSTRING::from(&target), None, &mut pidl, SFGAO_FOLDER.0, Some(&mut sfgao)).is_ok() && !pidl.is_null();
+            crate::pane::native::timing::mark("addr_parse_end");
             if parsed {
                 // SFGAO_FOLDER can still be 0 while the path is a local directory, junction, or symlink.
                 let folder = sfgao & SFGAO_FOLDER.0 != 0 || local_directory(&target) || local_symlink_dir(&target);
                 crate::shell::openlog::trace("resolve-end", || format!("source=address ok=1 folder={}", folder as u8));
                 let r = if folder {
-                    eb_of(i).is_some_and(|eb| browse_id(&eb, pidl, SBSP_ABSOLUTE).is_ok()).then_some(true)
+                    // The drawn list is showing. Browsing the hidden Explorer view would
+                    // change the address and leave the drawn rows on the previous folder.
+                    if super::native::wants_native(&target) {
+                        navigate(i, &target).then_some(true)
+                    } else {
+                        eb_of(i).is_some_and(|eb| browse_id(&eb, pidl, SBSP_ABSOLUTE).is_ok()).then_some(true)
+                    }
                 } else {
                     // A share, or a folder the shell did not describe, still launches. Record this pane
                     // so the handoff browses here instead of opening a tab.
@@ -2144,6 +2192,13 @@ pub(crate) unsafe fn popup_pane_tint(owner: HWND, pane: usize, at: POINT) {
 /// Right-click on a pane header: view, colour, then split / tab / path / close.
 const VIEW_CMD: usize = 210;
 const SAVE_VIEW_CMD: usize = 218;
+const GROUP_NONE: usize = 250;
+const GROUP_NAME: usize = 251;
+const GROUP_DATE: usize = 252;
+const GROUP_TYPE: usize = 253;
+const GROUP_SIZE: usize = 254;
+const GROUP_ASC: usize = 255;
+const GROUP_DESC: usize = 256;
 const SPLIT_RIGHT_CMD: usize = 230;
 const SPLIT_BELOW_CMD: usize = 231;
 const NEW_TAB_CMD: usize = 232;
@@ -2183,6 +2238,7 @@ pub(crate) unsafe fn tint_menu(h: HWND, i: usize, at: POINT) {
         _ = CheckMenuRadioItem(view, VIEW_CMD as u32, (VIEW_CMD + EXPLORER_VIEWS.len() - 1) as u32, (VIEW_CMD + k) as u32, MF_BYCOMMAND.0);
     }
     _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
+    append_native_group(view, i);
     let save_flags = if checked.is_some() { MF_STRING } else { MF_STRING | MF_GRAYED };
     _ = AppendMenuW(view, save_flags, SAVE_VIEW_CMD, &HSTRING::from(tr(crate::Key::SaveAsDefaultView)));
     _ = AppendMenuW(menu, MF_POPUP, view.0 as usize, &HSTRING::from(tr(crate::Key::View)));
@@ -2228,6 +2284,9 @@ pub(crate) unsafe fn tint_menu(h: HWND, i: usize, at: POINT) {
         save_pane_default_view(i);
         return;
     }
+    if apply_native_group(i, pick) {
+        return;
+    }
     if let Some(tint) = tint_pick(pick) {
         if i < MAXP {
             apply_pane_tint(i, tint);
@@ -2264,12 +2323,67 @@ pub(crate) unsafe fn popup_view_modes(owner: HWND, pane: usize, at: POINT) {
     if let Some(k) = checked {
         _ = CheckMenuRadioItem(view, VIEW_CMD as u32, (VIEW_CMD + EXPLORER_VIEWS.len() - 1) as u32, (VIEW_CMD + k) as u32, MF_BYCOMMAND.0);
     }
+    if super::native::showing(pane) {
+        _ = AppendMenuW(view, MF_SEPARATOR, 0, PCWSTR::null());
+        append_native_group(view, pane);
+    }
     let pick = TrackPopupMenu(view, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, None, owner, None).0 as usize;
     _ = DestroyMenu(view);
     if (VIEW_CMD..VIEW_CMD + EXPLORER_VIEWS.len()).contains(&pick) {
         let (mode, icon, ..) = EXPLORER_VIEWS[pick - VIEW_CMD];
         commit_pane_view(pane, mode, icon);
+        return;
     }
+    let _ = apply_native_group(pane, pick);
+}
+
+/// Group by, on the view menu, only while this pane is drawing the list itself.
+unsafe fn append_native_group(view: HMENU, pane: usize) {
+    if !super::native::showing(pane) {
+        return;
+    }
+    let spec = super::native::pane_group(pane);
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let add = |id: usize, label: crate::Key| {
+        _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(tr(label)));
+    };
+    add(GROUP_NONE, crate::Key::None);
+    add(GROUP_NAME, crate::Key::Name);
+    add(GROUP_DATE, crate::Key::DateModified);
+    add(GROUP_TYPE, crate::Key::ListColType);
+    add(GROUP_SIZE, crate::Key::Size);
+    let checked = match spec.key {
+        super::native::group::GroupKey::None => GROUP_NONE,
+        super::native::group::GroupKey::Name => GROUP_NAME,
+        super::native::group::GroupKey::Date => GROUP_DATE,
+        super::native::group::GroupKey::Type => GROUP_TYPE,
+        super::native::group::GroupKey::Size => GROUP_SIZE,
+    };
+    _ = CheckMenuRadioItem(menu, GROUP_NONE as u32, GROUP_SIZE as u32, checked as u32, MF_BYCOMMAND.0);
+    _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    add(GROUP_ASC, crate::Key::GroupAsc);
+    add(GROUP_DESC, crate::Key::GroupDesc);
+    let order = if spec.dir == super::native::group::GroupDir::Asc { GROUP_ASC } else { GROUP_DESC };
+    _ = CheckMenuRadioItem(menu, GROUP_ASC as u32, GROUP_DESC as u32, order as u32, MF_BYCOMMAND.0);
+    _ = AppendMenuW(view, MF_POPUP, menu.0 as usize, &HSTRING::from(tr(crate::Key::GroupBy)));
+}
+
+fn apply_native_group(pane: usize, pick: usize) -> bool {
+    if !super::native::showing(pane) {
+        return false;
+    }
+    let spec = super::native::pane_group(pane);
+    let next = match pick {
+        GROUP_NONE => super::native::group::GroupSpec { key: super::native::group::GroupKey::None, dir: spec.dir },
+        GROUP_NAME => super::native::group::GroupSpec { key: super::native::group::GroupKey::Name, dir: spec.dir },
+        GROUP_DATE => super::native::group::GroupSpec { key: super::native::group::GroupKey::Date, dir: spec.dir },
+        GROUP_TYPE => super::native::group::GroupSpec { key: super::native::group::GroupKey::Type, dir: spec.dir },
+        GROUP_SIZE => super::native::group::GroupSpec { key: super::native::group::GroupKey::Size, dir: spec.dir },
+        GROUP_ASC => super::native::group::GroupSpec { key: spec.key, dir: super::native::group::GroupDir::Asc },
+        GROUP_DESC => super::native::group::GroupSpec { key: spec.key, dir: super::native::group::GroupDir::Desc },
+        _ => return false,
+    };
+    super::native::set_pane_group(pane, next)
 }
 
 /// Shell parsing name of the folder on display. A filesystem folder's name is its path.
@@ -2352,6 +2466,9 @@ pub(crate) unsafe fn header_close(i: usize) {
 }
 
 unsafe fn pane_mode_icon(i: usize) -> Option<(i32, i32)> {
+    if super::native::showing(i) {
+        return super::native::mode_pair(i);
+    }
     let fv = view_of::<IFolderView2>(i)?;
     let (mut m, mut z) = (FOLDERVIEWMODE(0), 0);
     fv.GetViewModeAndIconSize(&mut m, &mut z).ok()?;
@@ -2361,6 +2478,20 @@ unsafe fn pane_mode_icon(i: usize) -> Option<(i32, i32)> {
 /// The menu's view. With per-folder memory on, the folder keeps this mode and size
 /// (columns and grouping already stored for it stay). With memory off, the pane keeps it.
 pub(crate) unsafe fn commit_pane_view(i: usize, mode: i32, icon: i32) {
+    if super::native::showing(i) {
+        if let Some(native) = super::native::grid::from_shell(mode, icon) {
+            let _ = super::native::set_pane_mode(i, native);
+            return;
+        }
+        // List, tiles, and content are not drawn here. Hand the folder back to Explorer.
+        app(|a| {
+            if i < a.s.views.len() {
+                a.s.views[i] = (mode, icon);
+            }
+        });
+        super::native::fallback(i);
+        return;
+    }
     let Some(fv) = view_of::<IFolderView2>(i) else {
         _ = MessageBeep(MB_ICONWARNING);
         return;
@@ -2584,7 +2715,9 @@ pub(crate) unsafe fn apply_filter(i: usize) {
             note_filter_view(h, &spec);
         }
     }
-    if let (true, Some(sv)) = (changed, view_of::<IShellView>(i)) {
+    if changed && super::native::showing(i) {
+        super::native::set_filter(i, &spec);
+    } else if let (true, Some(sv)) = (changed, view_of::<IShellView>(i)) {
         _ = sv.Refresh(); // re-enumerates, asking IncludeObject again
     }
     if let (true, Some(pane)) = (changed, app(|a| a.panes[i].as_ref().map(|p| p.hwnd))) {
@@ -3405,6 +3538,29 @@ unsafe fn finish_theme_refresh(i: usize, h: HWND, shown: &str) {
     _ = PostMessageW(Some(h), WM_THEME_SCROLL, WPARAM(0), LPARAM(0));
 }
 
+/// Put `name` on screen when the shell list is a real list-view of a modest size.
+unsafe fn scroll_shell_to_name(i: usize, want: &str) {
+    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let Ok(count) = fv.ItemCount(SVGIO_ALLVIEW) else { return };
+    let hwnd = view_list(&fv);
+    let mut class = [0u16; 32];
+    let n = GetClassNameW(hwnd, &mut class) as usize;
+    let list = n > 0 && String::from_utf16_lossy(&class[..n]) == "SysListView32";
+    if !super::native::layout::shell_scroll_is_cheap(list, count) {
+        return;
+    }
+    for idx in 0..count {
+        let Ok(pidl) = fv.Item(idx) else { continue };
+        let got = name(pidl, SIGDN_PARENTRELATIVE);
+        CoTaskMemFree(Some(pidl as _));
+        if got.eq_ignore_ascii_case(want) {
+            // LVM_ENSUREVISIBLE. Partial is false: the row only has to be on screen.
+            let _ = SendMessageW(hwnd, 0x1013, Some(WPARAM(idx as usize)), Some(LPARAM(0)));
+            break;
+        }
+    }
+}
+
 pub(crate) unsafe fn on_nav(i: usize, pidl: *const ITEMIDLIST) {
     let ran = crate::crash::guard(std::panic::AssertUnwindSafe(|| unsafe { on_nav_impl(i, pidl) }));
     if ran.is_err() {
@@ -3522,7 +3678,7 @@ unsafe fn on_nav_impl(i: usize, pidl: *const ITEMIDLIST) {
             } else if !refreshing {
                 p.view_watch = None;
             }
-            (p.hwnd, p.eb.clone(), view, cols, group, p.ticket)
+            (p.hwnd, p.list.browser().clone(), view, cols, group, p.ticket)
         })
     });
     if forked {
@@ -3601,6 +3757,10 @@ unsafe fn on_nav_impl(i: usize, pidl: *const ITEMIDLIST) {
     note_save();
     if crate::folderview::is_dirty() {
         note_folder_views();
+    }
+    super::native::note_shell_arrival(i, &parse);
+    if let Some(name) = super::native::take_pending_top(i) {
+        scroll_shell_to_name(i, &name);
     }
     super::recent::on_arrived(i, &parse);
     crate::shell::listsync::retarget(app(|a| a.main));

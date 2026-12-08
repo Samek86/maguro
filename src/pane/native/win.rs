@@ -1,0 +1,5697 @@
+//! One `MaguroNativeList` child per pane. Created the first time that pane
+//! shows an ordinary folder with the native list switched on.
+//!
+//! The UI thread never calls `FindFirstFile` or builds sort keys. A posted
+//! message only means "drain the slot". A stale generation is ignored.
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::Win32::UI::Controls::SetScrollInfo;
+
+use crate::imports::*;
+use windows::Win32::Storage::FileSystem::{GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES};
+use windows::Win32::UI::Input::Ime::{ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_RESULTSTR};
+use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, QS_PAINT, QS_POSTMESSAGE};
+use crate::pane::native::enumerate::{EnumError, EnumSlot, Generation, Kind, ListingRequest, Phase, ReadLimits, StreamTiming};
+use crate::pane::native::icons::{self, IconState, RowAsk, WM_NATIVE_ICON};
+use crate::pane::native::thumbs::{self, ThumbAsk, ThumbState, WM_NATIVE_THUMB};
+use crate::pane::native::format::{format_filetime, format_size};
+use crate::pane::native::kind::{self, list_kind, ListKind};
+use crate::pane::native::grid::{self, Mode};
+use crate::pane::native::group::{self, Flow, GroupKey, GroupSpec, Place, SlotKey};
+use crate::pane::native::layout::{
+    self, anchor_row, autofit_span, clamp_hscroll, clamp_top, content_width, hit_test, hover_rows, invalidate_rects, list_colors, metrics, next_sort, page_rows, row_invalidate_rect, row_look,
+    row_style, rows_touching, scroll_paint, update_covers_most, visible_band, wheel_rows, BlitBand, FullReason, Hit, PxRect, ScrollBox, ScrollPaint,
+};
+use crate::pane::native::model::{request_model, Column, ListModel, ModelRequest, ModelSlot, SortSpec};
+use crate::pane::native::paint::{Frame, GroupHeaderPaint, Renderer, RowPaint};
+use crate::pane::native::open;
+use crate::pane::native::route::{self, shown_rows, Gesture, Route};
+use crate::pane::native::select::{self, Effect, Mods};
+use crate::pane::native::counters;
+use crate::pane::native::delta;
+use crate::pane::native::timing;
+use crate::pane::native::watch;
+
+const WM_NATIVE_ENUM: u32 = WM_APP + 140;
+const WM_NATIVE_MODEL: u32 = WM_APP + 141;
+const CLASS: &str = "MaguroNativeList";
+
+struct Inflight {
+    ptr: usize,
+    sort: SortSpec,
+    filter: String,
+}
+
+struct ColDrag {
+    index: usize,
+    origin_x: i32,
+    origin_w: i32,
+}
+
+/// Rubber-band autoscroll. One-shot: killed in the timer, armed again only
+/// while the button is still down.
+const BAND_TIMER: usize = 0x5E1;
+
+struct State {
+    pane: usize,
+    path: String,
+    generation: Generation,
+    enum_slot: Arc<EnumSlot>,
+    model_slot: Arc<ModelSlot>,
+    sort: SortSpec,
+    filter: String,
+    show_hidden: bool,
+    model: Option<ListModel>,
+    rows: Vec<u32>,
+    anchor: Option<u32>,
+    focus: usize,
+    hover: Option<usize>,
+    top: usize,
+    scroll_x: i32,
+    widths: [i32; 4],
+    drag: Option<ColDrag>,
+    wheel: i32,
+    /// Selected listing indexes. Focus stays in `focus` (a view index).
+    sel: select::Selection,
+    /// Type-to-find prefix. Reset about a second after the last character.
+    finder: super::keys::Finder,
+    pointer: select::Pointer,
+    /// Selection at mouse-down, so a Ctrl marquee can toggle back.
+    band_base: select::Selection,
+    band_at: Option<std::time::Instant>,
+    /// Last marquee rectangle, so the next move can invalidate the union.
+    band_drawn: Option<select::Rect>,
+    failed: bool,
+    complete: bool,
+    /// A complete snapshot has arrived. `complete` waits until that snapshot is applied.
+    listing_done: bool,
+    /// A model or a failure has been applied for this navigation. The first sort
+    /// may skip type names. The next one fills them. This is not a timing-file flag.
+    saw_first: bool,
+    timed_complete: bool,
+    timed_draw: bool,
+    painted_rows: bool,
+    t0: u64,
+    inflight: Option<Inflight>,
+    pending: bool,
+    /// Newest directory snapshot waiting for a sort. The model keeps the previous one.
+    queued: Option<std::sync::Arc<crate::pane::native::enumerate::Listing>>,
+    renderer: Option<Renderer>,
+    dpi: i32,
+    /// Why the next paint was asked for. Empty means the system uncovered the window.
+    paint_why: &'static str,
+    /// Scroll, resize, theme, data, or a large region. The next paint draws every visible row.
+    paint_all: bool,
+    /// Pixel shift of the body for the next paint. Positive moves existing pixels up.
+    blit_dy: Option<i32>,
+    /// Bumped on each navigation so a stale icon result is ignored.
+    icon_gen: u64,
+    /// `top / page`. Moving a viewport starts a new bitmap generation.
+    icon_epoch: u64,
+    icons_timed: bool,
+    thumbs_timed: bool,
+    icon_force: bool,
+    /// Last scheduled prefetch window: start, end, generation, pixel size.
+    icon_span: (u32, u32, u64, u32),
+    /// Details, or one of the four icon sizes. Kept for this pane until the session ends.
+    view: Mode,
+    /// Leftover Ctrl+wheel delta, in the same units as a notch of 120.
+    mode_carry: i32,
+    /// Group by. None keeps the flat list. The choice stays for this pane.
+    group: GroupSpec,
+    /// Collapsed bands, keyed by group kind and band id. Survives sort and view changes.
+    collapsed: HashSet<String>,
+    flow: Flow,
+    /// Icon-view scroll in pixels when grouped. Details uses `top` as a visual row.
+    scroll_y: i32,
+    hot_group: Option<usize>,
+    /// Last group-index build, microseconds.
+    group_us: u64,
+    /// Strips a grouped icon blit did not fully contain.
+    pending_partials: Vec<PxRect>,
+    /// Focus and scroll for the folder that is about to appear.
+    recall: Option<open::Recall>,
+    /// What the last button-down hit, so a header double-click cannot open a row.
+    down: Option<open::Press>,
+    /// Right button is down. Mouse up opens the shell menu unless the pointer dragged.
+    right: Option<RightPress>,
+    /// This listing is the undo of a failed open. A second failure stays put.
+    no_revert: bool,
+    /// Directory watch for the folder this pane is showing.
+    watch: watch::PaneWatch,
+}
+
+impl State {
+    fn new(pane: usize, dpi: i32) -> Self {
+        Self {
+            pane,
+            path: String::new(),
+            generation: Generation::new(),
+            enum_slot: Arc::new(EnumSlot::new()),
+            model_slot: Arc::new(ModelSlot::new()),
+            sort: SortSpec::default(),
+            filter: String::new(),
+            show_hidden: false,
+            model: None,
+            rows: Vec::new(),
+            anchor: None,
+            focus: 0,
+            hover: None,
+            top: 0,
+            scroll_x: 0,
+            widths: layout::default_widths(dpi),
+            drag: None,
+            wheel: 0,
+            sel: select::Selection::new(),
+            finder: super::keys::Finder::default(),
+            pointer: select::Pointer::new(),
+            band_base: select::Selection::new(),
+            band_at: None,
+            band_drawn: None,
+            failed: false,
+            complete: false,
+            listing_done: false,
+            saw_first: false,
+            timed_complete: false,
+            timed_draw: false,
+            painted_rows: false,
+            t0: 0,
+            inflight: None,
+            pending: false,
+            queued: None,
+            renderer: None,
+            dpi,
+            paint_why: "full",
+            paint_all: true,
+            blit_dy: None,
+            icon_gen: 1,
+            icon_epoch: 0,
+            icons_timed: false,
+            thumbs_timed: false,
+            icon_force: true,
+            icon_span: (0, 0, 0, 0),
+            view: saved_mode(pane),
+            mode_carry: 0,
+            group: GroupSpec::default(),
+            collapsed: HashSet::new(),
+            flow: Flow::clear(),
+            scroll_y: 0,
+            hot_group: None,
+            group_us: 0,
+            pending_partials: Vec::new(),
+            recall: None,
+            down: None,
+            right: None,
+            no_revert: false,
+            watch: watch::PaneWatch::new(),
+        }
+    }
+
+    fn grouped(&self) -> bool {
+        self.group.grouped() && !self.flow.bands.is_empty()
+    }
+
+    fn icon(&self) -> bool {
+        self.view.is_icon()
+    }
+}
+
+fn saved_mode(pane: usize) -> Mode {
+    crate::app(|a| {
+        let (mode, icon) = a.s.views.get(pane).copied().unwrap_or((4, 16));
+        grid::from_shell(mode, icon).unwrap_or(Mode::Details)
+    })
+}
+
+fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut State;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(f(unsafe { &mut *ptr }))
+    }
+}
+
+fn travels() -> &'static Mutex<Vec<open::Trail>> {
+    static LOG: OnceLock<Mutex<Vec<open::Trail>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let mut rows = Vec::with_capacity(crate::MAXP);
+        for _ in 0..crate::MAXP {
+            rows.push(open::Trail::default());
+        }
+        Mutex::new(rows)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    New,
+    Back,
+    Forward,
+}
+
+thread_local! {
+    static HOW: Cell<u8> = const { Cell::new(0) };
+    static FORCE_SHELL: Cell<bool> = const { Cell::new(false) };
+    static RECALL: RefCell<Option<open::Recall>> = const { RefCell::new(None) };
+    static QUIET: Cell<bool> = const { Cell::new(false) };
+    static NO_REVERT: Cell<bool> = const { Cell::new(false) };
+}
+
+fn set_how(how: How) {
+    HOW.with(|cell| cell.set(how as u8));
+}
+
+fn take_how() -> How {
+    match HOW.with(|cell| cell.replace(0)) {
+        1 => How::Back,
+        2 => How::Forward,
+        _ => How::New,
+    }
+}
+
+fn clear_how() {
+    HOW.with(|cell| cell.set(0));
+}
+
+fn set_recall(recall: open::Recall) {
+    RECALL.with(|cell| *cell.borrow_mut() = Some(recall));
+}
+
+fn take_recall() -> Option<open::Recall> {
+    RECALL.with(|cell| cell.borrow_mut().take())
+}
+
+fn clear_recall() {
+    RECALL.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn snapshot_place(pane: usize) -> open::Place {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| open::Place {
+        path: st.path.clone(),
+        focus: focus_name_of(st),
+        top: st.top,
+        scroll_x: st.scroll_x,
+        scroll_y: st.scroll_y,
+    })
+    .unwrap_or_default()
+}
+
+fn focus_name_of(st: &State) -> String {
+    if st.rows.is_empty() {
+        return String::new();
+    }
+    st.model.as_ref().and_then(|model| st.rows.get(st.focus).and_then(|&index| model.listing().name(index as usize))).unwrap_or_default()
+}
+
+pub(crate) fn wants_native(path: &str) -> bool {
+    if FORCE_SHELL.with(|cell| cell.get()) {
+        return false;
+    }
+    list_kind(crate::settings::native_list(), path) == ListKind::Native
+}
+
+pub(crate) fn showing(pane: usize) -> bool {
+    crate::app(|a| a.panes.get(pane).and_then(|p| p.as_ref()).is_some_and(|p| p.list.is_native()))
+}
+
+pub(crate) fn row_count(pane: usize) -> i32 {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| st.rows.len() as i32).unwrap_or(0)
+}
+
+/// Selected rows in the current view. `None` when this pane has no drawn list.
+pub(crate) fn selected_count(pane: usize) -> Option<i32> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| st.sel.count_order(&st.rows) as i32)
+}
+
+pub(crate) fn selected_focus(pane: usize) -> Option<i32> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| if st.rows.is_empty() { -1 } else { st.focus as i32 })
+}
+
+pub(crate) fn selected_total(pane: usize) -> Option<i32> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| st.rows.len() as i32)
+}
+
+pub(crate) fn selected_folder(pane: usize) -> Option<String> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| st.path.clone())
+}
+
+/// `(path, is_dir)` for the selected rows, in display order, up to `limit`.
+pub(crate) fn selected_paths(pane: usize, limit: usize) -> Option<Vec<(String, bool)>> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| {
+        let mut out = Vec::new();
+        for (view, id) in st.rows.iter().copied().enumerate() {
+            if out.len() >= limit {
+                break;
+            }
+            if st.sel.contains(id) {
+                if let Some(item) = child_path(st, view) {
+                    out.push(item);
+                }
+            }
+        }
+        out
+    })
+}
+
+pub(crate) fn selected_child(pane: usize, index: i32) -> Option<(String, bool)> {
+    if index < 0 {
+        return None;
+    }
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| child_path(st, index as usize))?
+}
+
+pub(crate) fn selected_neighbour(pane: usize, cur: i32, prev: bool) -> Option<i32> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| {
+        let count = st.rows.len() as i32;
+        if count == 0 {
+            return -1;
+        }
+        let cur = if cur < 0 { if prev { count } else { -1 } } else { cur };
+        if prev { (cur - 1).max(0) } else { (cur + 1).min(count - 1) }
+    })
+}
+
+/// `SelectItem` flags. See [`select::F_SELECT`].
+pub(crate) fn select_view_flags(pane: usize, index: i32, flags: u32) -> bool {
+    let hwnd = native_hwnd(pane);
+    let rows = with_state(hwnd, |st| {
+        if index < 0 || index as usize >= st.rows.len() {
+            return None;
+        }
+        let view = index as usize;
+        let id = st.rows[view];
+        let before = st.sel.clone();
+        let len = listing_len(st);
+        if flags & select::F_OTHERS != 0 {
+            st.sel.clear();
+        }
+        if flags & select::F_SELECT != 0 {
+            st.sel.set_on(len, id);
+        } else if flags == 0 {
+            st.sel.set_off(id);
+        }
+        if flags & select::F_FOCUS != 0 {
+            st.focus = view;
+        }
+        if flags & select::F_VISIBLE != 0 {
+            reveal_view(hwnd, st, view);
+        }
+        Some(diff_tokens(hwnd, st, &before))
+    });
+    let Some(Some(rows)) = rows else { return false };
+    invalidate_rows(hwnd, &rows, "select");
+    true
+}
+
+fn reveal_view(hwnd: HWND, st: &mut State, view: usize) {
+    let page = body_page(hwnd, st.dpi);
+    if st.grouped() {
+        ensure_flow(hwnd, st);
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            st.scroll_y = st.flow.reveal_scroll(view, st.scroll_y, g.body_h);
+        } else {
+            let visual = st.flow.detail_row_of_item(view).unwrap_or(0);
+            st.top = layout::reveal(visual, st.top, page, st.flow.detail_len());
+        }
+    } else if st.icon() {
+        let g = icon_geom(hwnd, st);
+        st.top = grid::reveal_top(view, st.top, st.rows.len(), g.grid.columns, g.page_rows);
+    } else {
+        st.top = layout::reveal(view, st.top, page, st.rows.len());
+    }
+}
+
+fn selected_names(st: &State, limit: usize) -> Vec<String> {
+    let Some(model) = st.model.as_ref() else { return Vec::new() };
+    let listing = model.listing();
+    let mut out = Vec::new();
+    for id in &st.rows {
+        if out.len() >= limit {
+            break;
+        }
+        if st.sel.contains(*id) {
+            if let Some(name) = listing.name(*id as usize) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+fn anchor_view(st: &State) -> Option<usize> {
+    let id = st.sel.anchor()?;
+    st.rows.iter().position(|row| *row == id)
+}
+
+fn anchor_name(st: &State) -> Option<String> {
+    let id = st.sel.anchor()?;
+    st.model.as_ref()?.listing().name(id as usize)
+}
+
+fn native_hwnd(pane: usize) -> HWND {
+    crate::app(|a| a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.native_hwnd).unwrap_or_default())
+}
+
+pub(crate) fn captures(hwnd: HWND) -> bool {
+    class_is_list(hwnd)
+}
+
+fn class_is_list(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    n > 0 && String::from_utf16_lossy(&buf[..n]) == CLASS
+}
+
+/// Back through the shared travel log. `false` leaves the Explorer log in charge.
+pub(crate) unsafe fn go_back(pane: usize) -> bool {
+    travel(pane, true)
+}
+
+pub(crate) unsafe fn go_forward(pane: usize) -> bool {
+    travel(pane, false)
+}
+
+fn travel(pane: usize, back: bool) -> bool {
+    if !crate::settings::native_list() || pane >= crate::MAXP {
+        return false;
+    }
+    let dest = {
+        let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
+        if back { open::pop_back(&mut logs[pane]) } else { open::pop_forward(&mut logs[pane]) }
+    };
+    let Some(dest) = dest else { return false };
+    set_how(if back { How::Back } else { How::Forward });
+    set_recall(open::Recall::restore(&dest));
+    let ok = unsafe { crate::navigate(pane, &dest.path) };
+    clear_how();
+    if !ok {
+        clear_recall();
+        let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
+        if back { logs[pane].back.push(dest); } else { logs[pane].fwd.push(dest); }
+    }
+    ok
+}
+
+pub(crate) unsafe fn go_parent(pane: usize) -> bool {
+    if !showing(pane) {
+        return false;
+    }
+    let cur = crate::app(|a| a.s.paths.get(pane).cloned().unwrap_or_default());
+    let plan = open::up_plan(&cur);
+    let Some(parent) = plan.parent else { return true };
+    if open::folder_stays(probe_folder(&parent)) {
+        show_open_error();
+        return true;
+    }
+    if let Some(name) = plan.focus {
+        set_recall(open::Recall::reveal(name));
+    }
+    if !crate::navigate(pane, &parent) {
+        clear_recall();
+    }
+    true
+}
+
+pub(crate) fn note_shell_arrival(pane: usize, path: &str) {
+    if crate::settings::native_list() {
+        note_arrival(pane, path);
+    } else {
+        let _ = take_how();
+    }
+}
+
+fn note_arrival(pane: usize, path: &str) {
+    if pane >= crate::MAXP {
+        let _ = take_how();
+        return;
+    }
+    let left = snapshot_place(pane);
+    let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
+    let row = &mut logs[pane];
+    if QUIET.with(|cell| cell.replace(false)) {
+        let _ = take_how();
+        row.cur = path.to_string();
+        return;
+    }
+    let how = take_how();
+    match how {
+        How::Back => open::arrive_back(row, path, left),
+        How::Forward => open::arrive_forward(row, path, left),
+        How::New => open::arrive_new(row, path, left),
+    }
+}
+
+pub(crate) unsafe fn open_folder(pane: usize, path: &str) -> windows::core::Result<()> {
+    if timing::origin() == 0 {
+        timing::begin(path);
+    }
+    let parent = crate::app(|a| a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.hwnd).unwrap_or_default());
+    if parent.0.is_null() {
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+    }
+    let hwnd = ensure_window(parent, pane);
+    if hwnd.0.is_null() {
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+    }
+    // The window still shows the folder we are leaving, so the history entry
+    // can keep that focus and scroll. A failed window does not record a visit.
+    note_arrival(pane, path);
+    timing::mark("arrival_done");
+    timing::mark("window_ready");
+    publish_folder(pane, path, hwnd);
+    timing::mark("publish_done");
+    // The worker starts before focus and before the shell browser is touched.
+    // A cold SetFocus was about 50 ms, and the browser query is not on this path.
+    defer_shell(true);
+    let _release_shell = ShellDefer;
+    crate::layout_pane(parent);
+    timing::mark("layout_done");
+    start_listing(hwnd, path);
+    ensure_renderer(hwnd);
+    pump_first_paint(hwnd);
+    defer_shell(false);
+    if client_box(hwnd).is_some() {
+        crate::layout_pane(parent);
+        let _ = SetFocus(Some(hwnd));
+        timing::mark("focus_done");
+    }
+    unsafe { crate::marks_overlay::on_leaving(pane) };
+    unsafe { crate::dark_sel::on_leaving(pane) };
+    timing::mark("nav_return");
+    Ok(())
+}
+
+thread_local! {
+    static DEFER_SHELL: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn defer_shell(on: bool) {
+    DEFER_SHELL.with(|cell| cell.set(on));
+}
+
+pub(crate) fn shell_deferred() -> bool {
+    DEFER_SHELL.with(|cell| cell.get())
+}
+
+/// Create the drawn-list child and mark the pane native before the pane is sized.
+/// The listing itself starts in [`open_folder`], once the rectangle exists.
+pub(crate) unsafe fn prime_native(pane: usize) {
+    let parent = crate::app(|a| a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.hwnd).unwrap_or_default());
+    if parent.0.is_null() {
+        return;
+    }
+    let hwnd = ensure_window(parent, pane);
+    if hwnd.0.is_null() {
+        return;
+    }
+    crate::app(|a| {
+        if let Some(p) = a.panes.get_mut(pane).and_then(|p| p.as_mut()) {
+            p.native_hwnd = hwnd;
+            p.list.set_native(true);
+        }
+    });
+}
+
+struct ShellDefer;
+
+impl Drop for ShellDefer {
+    fn drop(&mut self) {
+        defer_shell(false);
+    }
+}
+
+/// The pane is often given its real size after `open_folder` returns. Paint then,
+/// so the first sized layout does not wait for the rest of startup.
+pub(crate) fn paint_if_pending(hwnd: HWND) {
+    let ready = with_state(hwnd, |st| st.saw_first && !st.painted_rows).unwrap_or(false);
+    if ready {
+        unsafe { let _ = UpdateWindow(hwnd); }
+    }
+}
+
+unsafe fn ensure_window(parent: HWND, pane: usize) -> HWND {
+    let existing = native_hwnd(pane);
+    if !existing.0.is_null() && IsWindow(Some(existing)).as_bool() {
+        return existing;
+    }
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        windows::core::w!("MaguroNativeList"),
+        windows::core::w!(""),
+        WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VSCROLL | WS_HSCROLL,
+        0,
+        0,
+        0,
+        0,
+        Some(parent),
+        None,
+        None,
+        Some(pane as *const usize as _),
+    )
+    .unwrap_or_default();
+    if !hwnd.0.is_null() {
+        crate::theme_hwnd(hwnd, crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed));
+        crate::app(|a| {
+            if let Some(p) = a.panes.get_mut(pane).and_then(|p| p.as_mut()) {
+                p.native_hwnd = hwnd;
+            }
+        });
+    }
+    hwnd
+}
+
+fn publish_folder(pane: usize, path: &str, list: HWND) {
+    let disp = crate::archive::display_path(path);
+    let mut forked = false;
+    let (host, ticket) = crate::app(|a| {
+        if pane >= a.s.paths.len() {
+            return (HWND::default(), None);
+        }
+        let old = std::mem::replace(&mut a.s.paths[pane], path.to_string());
+        let old_hist = crate::archive::history_path(&old);
+        let new_hist = crate::archive::history_path(path);
+        if !new_hist.is_empty() && !old_hist.eq_ignore_ascii_case(&new_hist) {
+            if old_hist.is_empty() {
+                a.s.recent.retain(|item| !item.eq_ignore_ascii_case(&new_hist));
+                a.s.recent.insert(0, new_hist);
+                a.s.recent.truncate(crate::RECENT);
+            } else {
+                crate::visit(&mut a.s.recent, &old_hist, &new_hist);
+            }
+        }
+        if !crate::pane::recent::same_dir(&old, path) {
+            forked = a.s.fork_locked_nav(pane, &old, path);
+        }
+        let host = a.panes.get(pane).and_then(|p| p.as_ref()).map(|p| p.hwnd).unwrap_or_default();
+        let mut ticket = None;
+        if let Some(p) = a.panes.get_mut(pane).and_then(|p| p.as_mut()) {
+            p.disp = disp.clone();
+            p.native_hwnd = list;
+            p.list.set_native(true);
+            // Explorer navigation asked for this icon in `on_nav_impl`. A native folder
+            // never browses, so the address pill stayed empty unless we ask here.
+            // The same folder keeps an icon that already arrived.
+            if !(crate::pane::recent::same_dir(&old, path) && p.icon >= 0) {
+                p.icon = -1;
+                p.ticket = crate::next_ticket(&crate::ICON_TICKET);
+                ticket = Some(p.ticket);
+            }
+            p.nav_busy = false;
+        }
+        (host, ticket)
+    });
+    if host.0.is_null() {
+        return;
+    }
+    if let Some(ticket) = ticket {
+        unsafe { crate::request_icon_path(host, ticket, path) };
+    }
+    unsafe {
+        if let Ok(edit) = GetDlgItem(Some(host), crate::ID_EDIT) {
+            let _ = SetWindowTextW(edit, &HSTRING::from(&disp));
+        }
+        crate::sync_addr(host);
+        if let Ok(fav) = GetDlgItem(Some(host), crate::ID_FAV) {
+            let _ = InvalidateRect(Some(fav), None, false);
+        }
+    }
+    if forked || crate::app(|a| a.s.pane_strip_on(pane)) {
+        unsafe { crate::repaint_pane_tabs(pane) };
+    }
+    crate::tabs_invalidate();
+    unsafe { crate::note_save() };
+    let place = crate::classify_ui(path);
+    crate::pane_here(pane, path, place);
+    unsafe { crate::find_retarget(pane) };
+}
+
+fn start_listing(hwnd: HWND, path: &str) {
+    timing::mark("listing_start");
+    let recall = take_recall();
+    let no_revert = NO_REVERT.with(|cell| cell.replace(false));
+    let mut job = None;
+    with_state(hwnd, |st| {
+        let same = st.path.eq_ignore_ascii_case(path);
+        st.recall = recall;
+        st.no_revert = no_revert;
+        if !same {
+            st.anchor = None;
+            st.top = 0;
+            st.focus = 0;
+            st.scroll_x = 0;
+            st.hover = None;
+            st.rows.clear();
+            st.flow = Flow::clear();
+            st.scroll_y = 0;
+            st.hot_group = None;
+            st.model = None;
+            st.sel = select::Selection::new();
+            st.pointer = select::Pointer::new();
+            st.band_base = select::Selection::new();
+            st.band_at = None;
+            st.band_drawn = None;
+            kill_band_timer(hwnd);
+        }
+        st.path = path.to_string();
+        st.failed = false;
+        st.complete = false;
+        st.listing_done = false;
+        st.saw_first = false;
+        st.timed_complete = false;
+        st.timed_draw = false;
+        st.painted_rows = false;
+        st.icons_timed = false;
+        st.thumbs_timed = false;
+        st.icon_epoch = 0;
+        st.icon_force = true;
+        st.icon_span = (0, 0, 0, 0);
+        st.icon_gen = st.icon_gen.wrapping_add(1).max(1);
+        icons::retire(st.icon_gen);
+        thumbs::retire(st.icon_gen);
+        icons::bump_pixel_generation();
+        thumbs::bump_generation();
+        st.show_hidden = unsafe { crate::hidden() };
+        st.filter = crate::filter_of(st.pane);
+        st.inflight = None;
+        st.pending = false;
+        let generation = st.generation.bump();
+        st.t0 = timing::origin();
+        st.watch.restart(hwnd, path);
+        job = Some(ListingRequest {
+            dir: PathBuf::from(path),
+            generation,
+            token: st.generation.token(),
+            hwnd: hwnd.0 as isize,
+            msg: WM_NATIVE_ENUM,
+            slot: Arc::clone(&st.enum_slot),
+            timing: StreamTiming::standard(),
+            limits: ReadLimits::standard(),
+            t0: st.t0,
+            #[cfg(test)]
+            on_item: None,
+        });
+    });
+    if let Some(job) = job {
+        let _ = crate::pane::native::enumerate::request_listing(job);
+        timing::mark("worker_spawned");
+    }
+    invalidate_full(hwnd, "data");
+}
+
+fn ensure_renderer(hwnd: HWND) {
+    let Some(rc) = client_box(hwnd) else { return };
+    with_state(hwnd, |st| {
+        if st.renderer.is_some() {
+            return;
+        }
+        let colors = list_colors(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed));
+        timing::mark("render_target_begin");
+        st.renderer = Renderer::new(hwnd, st.dpi, &colors, rc.right as u32, rc.bottom as u32).ok();
+        timing::mark("render_target_end");
+    });
+}
+
+/// Dispatch only this list's enum, model, and paint messages until the first
+/// sorted batch is applied, or until 200 ms. Other window messages stay queued.
+unsafe fn pump_first_paint(hwnd: HWND) {
+    let start = timing::now();
+    loop {
+        if with_state(hwnd, |st| st.saw_first).unwrap_or(true) {
+            // UpdateWindow skips a window that was shown with SWP_NOREDRAW.
+            // Invalidate and paint here, while this navigate is still on the clock.
+            counters::note_invalidate();
+            let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                windows::Win32::Graphics::Gdi::RDW_INVALIDATE | windows::Win32::Graphics::Gdi::RDW_UPDATENOW,
+            );
+            timing::mark("first_pump_done");
+            return;
+        }
+        if timing::elapsed_us(start, timing::now()) >= 200_000 {
+            timing::mark("first_pump_timeout");
+            return;
+        }
+        let mut msg = MSG::default();
+        let got = PeekMessageW(&mut msg, Some(hwnd), WM_NATIVE_ENUM, WM_NATIVE_MODEL, PM_REMOVE).as_bool()
+            || PeekMessageW(&mut msg, Some(hwnd), WM_PAINT, WM_PAINT, PM_REMOVE).as_bool();
+        if got {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            continue;
+        }
+        let _ = MsgWaitForMultipleObjects(None, false, 10, QS_POSTMESSAGE | QS_PAINT);
+    }
+}
+
+pub(crate) fn set_filter(pane: usize, spec: &str) {
+    let hwnd = native_hwnd(pane);
+    if hwnd.0.is_null() || !showing(pane) {
+        return;
+    }
+    let mut kick = false;
+    with_state(hwnd, |st| {
+        if st.filter != spec {
+            st.filter = spec.to_string();
+            kick = true;
+        }
+    });
+    if kick {
+        kick_model(hwnd);
+        invalidate_full(hwnd, "data");
+    }
+}
+
+pub(crate) unsafe fn reload(pane: usize) {
+    if !showing(pane) {
+        return;
+    }
+    let (hwnd, path) = crate::app(|a| {
+        let p = a.panes.get(pane).and_then(|p| p.as_ref());
+        (p.map(|p| p.native_hwnd).unwrap_or_default(), a.s.paths.get(pane).cloned().unwrap_or_default())
+    });
+    if hwnd.0.is_null() || path.is_empty() {
+        return;
+    }
+    timing::begin(&path);
+    start_listing(hwnd, &path);
+    ensure_renderer(hwnd);
+    pump_first_paint(hwnd);
+}
+
+pub(crate) unsafe fn on_hidden_changed() {
+    let show = crate::hidden();
+    let hwnds = crate::app(|a| a.panes.iter().flatten().filter(|p| p.list.is_native()).map(|p| p.native_hwnd).collect::<Vec<_>>());
+    for hwnd in hwnds {
+        with_state(hwnd, |st| {
+            st.show_hidden = show;
+            rebuild_rows(st);
+            st.icons_timed = false;
+            st.thumbs_timed = false;
+            st.icon_force = true;
+        });
+        schedule_icons(hwnd);
+        sync_bars(hwnd);
+        invalidate_full(hwnd, "data");
+    }
+}
+
+pub(crate) unsafe fn restyle_all() {
+    let dark = crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed);
+    let hwnds = crate::app(|a| a.panes.iter().flatten().map(|p| p.native_hwnd).filter(|h| !h.0.is_null()).collect::<Vec<_>>());
+    for hwnd in hwnds {
+        crate::theme_hwnd(hwnd, dark);
+        with_state(hwnd, |st| st.renderer = None);
+        invalidate_full(hwnd, "theme");
+    }
+}
+
+thread_local! {
+    /// Posted harness keys do not update `GetKeyState`. The key messages themselves do.
+    static KEY_CTRL: Cell<bool> = const { Cell::new(false) };
+    static KEY_SHIFT: Cell<bool> = const { Cell::new(false) };
+}
+
+fn note_mod(vk: u16, down: bool) {
+    if matches!(vk, x if x == VK_CONTROL.0 || x == VK_LCONTROL.0 || x == VK_RCONTROL.0) {
+        KEY_CTRL.with(|cell| cell.set(down));
+    }
+    if matches!(vk, x if x == VK_SHIFT.0 || x == VK_LSHIFT.0 || x == VK_RSHIFT.0) {
+        KEY_SHIFT.with(|cell| cell.set(down));
+    }
+}
+
+pub(crate) unsafe fn on_key(msg: &crate::imports::MSG) -> bool {
+    if !captures(msg.hwnd) {
+        return false;
+    }
+    let vk = msg.wParam.0 as u16;
+    note_mod(vk, true);
+    let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
+    let ctrl = down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get());
+    let alt = down(VK_MENU.0);
+    let shift = down(VK_SHIFT.0) || KEY_SHIFT.with(|cell| cell.get());
+    let repeat = msg.lParam.0 & (1 << 30) != 0;
+    dispatch_key(msg.hwnd, vk, ctrl, alt, shift, repeat)
+}
+
+fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat: bool) -> bool {
+    let icon = with_state(hwnd, |st| st.icon()).unwrap_or(false);
+    let banding = with_state(hwnd, |st| st.pointer.banding()).unwrap_or(false);
+    // Letters, F2, Del, and the clipboard chords return false so the app
+    // shortcut table sees them. A plain letter then arrives as WM_CHAR.
+    if crate::menu_is_open() {
+        return true;
+    }
+    if !super::keys::eat_keydown(vk, ctrl, alt, shift, icon, banding) {
+        if let Some(gesture) = app_gesture(vk, ctrl, alt, shift) {
+            let _ = route::leaves_to_app(gesture);
+        }
+        return false;
+    }
+    let key = VIRTUAL_KEY(vk);
+    // Backspace is parent on this list. Alt+Left stays history, through the same
+    // chord the Explorer list uses. A drive root and a UNC root stay put.
+    if !ctrl && !alt && !shift && key == VK_BACK {
+        if let Some(pane) = with_state(hwnd, |st| st.pane) {
+            unsafe { go_parent(pane) };
+        }
+        return true;
+    }
+    if !ctrl && !alt && !shift && key == VK_ESCAPE {
+        let _ = cancel_band(hwnd);
+        return true;
+    }
+    if ctrl && !alt && !shift && key == VK_SPACE {
+        if !repeat {
+            toggle_focus(hwnd);
+        }
+        return true;
+    }
+    if ctrl && !alt && !shift && key == VK_A {
+        if route::route(Gesture::SelectAll) == Route::Handle && !repeat {
+            select_all(hwnd);
+        }
+        return true;
+    }
+    if !ctrl && !alt && key == VK_RETURN {
+        if !repeat {
+            activate_focused(hwnd, false);
+        }
+        return true;
+    }
+    if context_chord(vk, ctrl, alt, shift) {
+        if !repeat {
+            let _ = cancel_band(hwnd);
+            open_key_menu(hwnd, shift, false);
+        }
+        return true;
+    }
+    if !icon && (key == VK_LEFT || key == VK_RIGHT) {
+        let times = queued_repeats(hwnd, vk).max(1);
+        let step = 48 * times as i32;
+        hscroll_key(hwnd, if key == VK_LEFT { -step } else { step });
+        return true;
+    }
+    let step = match key {
+        VK_LEFT => super::keys::Step::Left,
+        VK_RIGHT => super::keys::Step::Right,
+        VK_UP => super::keys::Step::Up,
+        VK_DOWN => super::keys::Step::Down,
+        VK_PRIOR => super::keys::Step::PageUp,
+        VK_NEXT => super::keys::Step::PageDown,
+        VK_HOME => super::keys::Step::Home,
+        VK_END => super::keys::Step::End,
+        _ => return true,
+    };
+    let times = queued_repeats(hwnd, vk);
+    if route::route(Gesture::Scroll) == Route::Handle {
+        nudge(hwnd, step, super::keys::Mods::from_keys(ctrl, shift), times);
+    }
+    true
+}
+
+fn app_gesture(vk: u16, ctrl: bool, alt: bool, shift: bool) -> Option<Gesture> {
+    let key = VIRTUAL_KEY(vk);
+    if !ctrl && !alt && !shift && key == VK_F2 {
+        return Some(Gesture::Rename);
+    }
+    if !ctrl && !alt && key == VK_DELETE {
+        return Some(Gesture::Delete);
+    }
+    if ctrl && !alt && !shift {
+        return match key {
+            VK_C => Some(Gesture::Copy),
+            VK_X => Some(Gesture::Cut),
+            VK_V => Some(Gesture::Paste),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// This keydown plus any repeats of it already queued for this window.
+/// One move and one paint cover the burst, so a held arrow does not lag.
+fn queued_repeats(hwnd: HWND, vk: u16) -> u32 {
+    let mut count = 1u32;
+    loop {
+        let mut msg = MSG::default();
+        if !unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_NOREMOVE) }.as_bool() {
+            break;
+        }
+        if msg.message != WM_KEYDOWN || msg.wParam.0 as u16 != vk {
+            break;
+        }
+        if !unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool() {
+            break;
+        }
+        count = count.saturating_add(1);
+        if count >= 100_000 {
+            break;
+        }
+    }
+    count
+}
+
+fn nudge(hwnd: HWND, step: super::keys::Step, mods: super::keys::Mods, times: u32) {
+    let moved = with_state(hwnd, |st| {
+        if st.rows.is_empty() {
+            return None;
+        }
+        let old = (st.top, st.focus, st.scroll_y);
+        let before = st.sel.clone();
+        ensure_flow(hwnd, st);
+        let page = body_page(hwnd, st.dpi);
+        let (columns, page_rows) = if st.icon() {
+            let g = icon_geom(hwnd, st);
+            (g.grid.columns.max(1), g.page_rows.max(1))
+        } else {
+            (1, page.max(1))
+        };
+        let grouped = st.grouped();
+        let geom = super::keys::Geom {
+            count: st.rows.len(),
+            columns,
+            page_items: page_rows.saturating_mul(columns).max(1),
+            page_rows,
+            icon: st.icon(),
+            grouped,
+        };
+        let focus = st.focus;
+        let next = if grouped { super::keys::step_to(Some(&st.flow), focus, geom, step, times) } else { super::keys::step_to(None, focus, geom, step, times) };
+        st.focus = next;
+        reveal_view(hwnd, st, next);
+        pin_scroll_anchor(st);
+        if let Some(&id) = st.rows.get(next) {
+            select_focus(st, id, mods);
+        }
+        let mut dirty = diff_tokens(hwnd, st, &before);
+        dirty.push(Some(paint_token(st, old.1)));
+        dirty.push(Some(paint_token(st, next)));
+        Some((old, dirty))
+    });
+    let Some((old, dirty)) = moved.flatten() else { return };
+    finish_scroll(hwnd, old.0, old.1, old.2);
+    invalidate_rows(hwnd, &dirty, "focus");
+    let _ = unsafe { UpdateWindow(hwnd) };
+    if let Some(path) = with_state(hwnd, |st| st.path.clone()) {
+        crate::shell::warmup::note_list_folder(&path);
+    }
+}
+
+fn select_focus(st: &mut State, id: u32, mods: super::keys::Mods) {
+    let len = listing_len(st);
+    match mods {
+        super::keys::Mods::Plain | super::keys::Mods::Ctrl => super::keys::apply_selection(&mut st.sel, len, &[], id, mods),
+        super::keys::Mods::Shift | super::keys::Mods::CtrlShift => {
+            let order = st.rows.clone();
+            super::keys::apply_selection(&mut st.sel, len, &order, id, mods);
+        }
+    }
+}
+
+fn pin_scroll_anchor(st: &mut State) {
+    if st.grouped() && !st.icon() {
+        st.anchor = st.flow.anchor_item(st.top).and_then(|item| st.rows.get(item).copied());
+    } else {
+        st.anchor = st.rows.get(st.top).copied();
+    }
+}
+
+thread_local! {
+    static CHAR_HIGH: Cell<u16> = const { Cell::new(0) };
+    /// WM_CHARs generated from a result string already applied.
+    static IME_SKIP: Cell<usize> = const { Cell::new(0) };
+}
+
+fn mods_down() -> (bool, bool) {
+    let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
+    let ctrl = down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get());
+    let alt = down(VK_MENU.0);
+    (ctrl, alt)
+}
+
+fn on_char_unit(hwnd: HWND, unit: u16) {
+    crate::harness::note_char();
+    let skip = IME_SKIP.with(|cell| cell.get());
+    if skip > 0 {
+        IME_SKIP.with(|cell| cell.set(skip - 1));
+        return;
+    }
+    if (0xD800..=0xDBFF).contains(&unit) {
+        CHAR_HIGH.with(|cell| cell.set(unit));
+        return;
+    }
+    let text = if (0xDC00..=0xDFFF).contains(&unit) {
+        let high = CHAR_HIGH.with(|cell| cell.replace(0));
+        if high == 0 {
+            return;
+        }
+        String::from_utf16_lossy(&[high, unit])
+    } else {
+        CHAR_HIGH.with(|cell| cell.set(0));
+        String::from_utf16_lossy(&[unit])
+    };
+    type_text(hwnd, &text);
+}
+
+fn on_ime_result(hwnd: HWND) {
+    let Some(text) = ime_result(hwnd) else { return };
+    if text.is_empty() {
+        return;
+    }
+    IME_SKIP.with(|cell| cell.set(text.encode_utf16().count()));
+    type_text(hwnd, &text);
+    crate::harness::note_char();
+}
+
+fn ime_result(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.0.is_null() {
+            return None;
+        }
+        let bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0);
+        if bytes <= 0 {
+            let _ = ImmReleaseContext(hwnd, himc);
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize) / 2 + 1];
+        let wrote = ImmGetCompositionStringW(himc, GCS_RESULTSTR, Some(buf.as_mut_ptr() as *mut _), bytes as u32);
+        let _ = ImmReleaseContext(hwnd, himc);
+        if wrote <= 0 {
+            return None;
+        }
+        let n = (wrote as usize) / 2;
+        Some(String::from_utf16_lossy(&buf[..n.min(buf.len())]))
+    }
+}
+
+fn type_text(hwnd: HWND, typed: &str) {
+    let (ctrl, alt) = mods_down();
+    if ctrl || alt || typed.is_empty() || route::route(Gesture::TypeToFind) != Route::Handle {
+        return;
+    }
+    let now = super::keys::monotonic_ms();
+    let moved = with_state(hwnd, |st| {
+        let count = st.rows.len();
+        if count == 0 {
+            return None;
+        }
+        let focus = st.focus.min(count - 1);
+        let mut finder = std::mem::take(&mut st.finder);
+        let next = super::keys::seek(&mut finder, count, focus, typed, now, |index| {
+            let id = *st.rows.get(index)?;
+            st.model.as_ref()?.listing().name_units(id as usize)
+        });
+        st.finder = finder;
+        let Some(next) = next else { return None };
+        let old = (st.top, st.focus, st.scroll_y);
+        let before = st.sel.clone();
+        ensure_flow(hwnd, st);
+        st.focus = next;
+        reveal_view(hwnd, st, next);
+        pin_scroll_anchor(st);
+        if let Some(&id) = st.rows.get(next) {
+            select_focus(st, id, super::keys::Mods::Plain);
+        }
+        let mut dirty = diff_tokens(hwnd, st, &before);
+        dirty.push(Some(paint_token(st, old.1)));
+        dirty.push(Some(paint_token(st, next)));
+        Some((old, dirty))
+    });
+    let Some((old, dirty)) = moved.flatten() else { return };
+    finish_scroll(hwnd, old.0, old.1, old.2);
+    invalidate_rows(hwnd, &dirty, "focus");
+    let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+fn hscroll_key(hwnd: HWND, delta: i32) {
+    with_state(hwnd, |st| {
+        let mut rc = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+        st.scroll_x = clamp_hscroll(st.scroll_x + delta, content_width(&st.widths), rc.right);
+    });
+    sync_bars(hwnd);
+    invalidate_full(hwnd, "scroll");
+    let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+struct IconGeom {
+    grid: grid::Grid,
+    page_rows: usize,
+    body_h: i32,
+}
+
+fn icon_geom(hwnd: HWND, st: &State) -> IconGeom {
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let grid = grid::layout(st.view, st.dpi, rc.right, st.rows.len());
+    let body_h = rc.bottom.max(0);
+    IconGeom { page_rows: grid::page_step(body_h, grid.cell_h), body_h, grid }
+}
+
+fn reflow_icon(hwnd: HWND, st: &mut State) {
+    if st.grouped() {
+        relayout_group(hwnd, st);
+        let g = icon_geom(hwnd, st);
+        st.scroll_x = 0;
+        st.scroll_y = st.flow.reveal_scroll(st.focus, st.scroll_y, g.body_h);
+        st.icon_force = true;
+        return;
+    }
+    let g = icon_geom(hwnd, st);
+    st.scroll_x = 0;
+    st.top = grid::reflow_top(st.top, st.focus, st.rows.len(), g.grid.columns, g.page_rows);
+    st.anchor = st.rows.get(st.top).copied();
+    st.icon_force = true;
+}
+
+fn on_mode_wheel(hwnd: HWND, delta: i32) {
+    if route::route(Gesture::Wheel) != Route::Handle {
+        return;
+    }
+    let next = with_state(hwnd, |st| {
+        let notches = grid::take_notches(&mut st.mode_carry, delta);
+        if notches == 0 {
+            return None;
+        }
+        let mode = grid::step(st.view, notches);
+        (mode != st.view).then_some(mode)
+    })
+    .flatten();
+    if let Some(mode) = next {
+        apply_mode(hwnd, mode);
+    }
+}
+
+fn apply_mode(hwnd: HWND, mode: Mode) {
+    let pane = with_state(hwnd, |st| {
+        if st.view == mode {
+            return None;
+        }
+        st.view = mode;
+        st.scroll_x = 0;
+        st.icon_force = true;
+        st.icon_span = (0, 0, 0, 0);
+        st.icons_timed = false;
+        st.thumbs_timed = false;
+        if st.grouped() {
+            ensure_flow(hwnd, st);
+            if mode.is_icon() {
+                let g = icon_geom(hwnd, st);
+                st.scroll_y = st.flow.reveal_scroll(st.focus, 0, g.body_h);
+            } else {
+                let page = body_page(hwnd, st.dpi);
+                let visual = st.flow.detail_row_of_item(st.focus).unwrap_or(0);
+                st.top = layout::reveal(visual, visual, page, st.flow.detail_len());
+            }
+        } else if mode.is_icon() {
+            let g = icon_geom(hwnd, st);
+            st.top = grid::top_for_focus(st.focus, st.rows.len(), g.grid.columns, g.page_rows);
+        } else {
+            let page = body_page(hwnd, st.dpi);
+            st.top = layout::reveal(st.focus, st.focus, page, st.rows.len());
+        }
+        st.anchor = st.rows.get(st.top).copied();
+        if let Some(renderer) = st.renderer.as_mut() {
+            renderer.drop_shell();
+        }
+        icons::bump_pixel_generation();
+        thumbs::bump_generation();
+        Some(st.pane)
+    })
+    .flatten();
+    if let Some(pane) = pane {
+        let (shell_mode, icon) = mode.shell();
+        crate::app(|app| {
+            if pane < app.s.views.len() {
+                app.s.views[pane] = (shell_mode, icon);
+            }
+        });
+    }
+    invalidate_full(hwnd, "view");
+    sync_bars(hwnd);
+    let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+/// The pane's drawn mode, as the shell `(mode, icon size)` pair. `None` when this hwnd is not showing.
+pub(crate) fn mode_pair(pane: usize) -> Option<(i32, i32)> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| st.view.shell())
+}
+
+/// View menu and the harness. Session memory only: folder-view persistence is a later change.
+pub(crate) fn set_pane_mode(pane: usize, mode: Mode) -> bool {
+    if !showing(pane) {
+        return false;
+    }
+    let hwnd = native_hwnd(pane);
+    if hwnd.0.is_null() {
+        return false;
+    }
+    apply_mode(hwnd, mode);
+    true
+}
+
+static PENDING_TOP: Mutex<Option<(usize, String)>> = Mutex::new(None);
+
+pub(crate) fn take_pending_top(pane: usize) -> Option<String> {
+    let mut guard = PENDING_TOP.lock().unwrap_or_else(|err| err.into_inner());
+    match guard.as_ref() {
+        Some((slot, _)) if *slot == pane => guard.take().map(|(_, name)| name),
+        _ => None,
+    }
+}
+
+pub(crate) unsafe fn fallback(pane: usize) {
+    let name = top_name(pane);
+    if let Some(name) = name {
+        *PENDING_TOP.lock().unwrap_or_else(|err| err.into_inner()) = Some((pane, name));
+    }
+    let path = crate::app(|a| a.s.paths.get(pane).cloned().unwrap_or_default());
+    let host = crate::app(|a| {
+        if let Some(p) = a.panes.get_mut(pane).and_then(|p| p.as_mut()) {
+            p.list.set_native(false);
+            p.hwnd
+        } else {
+            HWND::default()
+        }
+    });
+    with_state(native_hwnd(pane), |st| {
+        st.generation.bump();
+        st.inflight = None;
+        st.queued = None;
+        st.watch.stop();
+    });
+    let list = native_hwnd(pane);
+    if !list.0.is_null() {
+        let _ = ShowWindow(list, SW_HIDE);
+    }
+    if !host.0.is_null() {
+        crate::layout_pane(host);
+    }
+    if path.is_empty() {
+        return;
+    }
+    FORCE_SHELL.with(|cell| cell.set(true));
+    let _ = crate::try_nav(pane, &path);
+    FORCE_SHELL.with(|cell| cell.set(false));
+}
+
+fn top_name(pane: usize) -> Option<String> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| {
+        let index = *st.rows.get(st.top)? as usize;
+        st.model.as_ref()?.listing().name(index)
+    })?
+}
+
+pub(crate) unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::crash::catch_wnd(std::panic::AssertUnwindSafe(|| unsafe { list_proc_inner(hwnd, msg, wp, lp) }))
+}
+
+unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let cs = &*(lp.0 as *const CREATESTRUCTW);
+            let pane = cs.lpCreateParams as usize;
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let state = Box::new(State::new(pane, dpi));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            dismiss_rename(false);
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut State;
+            if !ptr.is_null() {
+                (*ptr).generation.bump();
+                drop(Box::from_raw(ptr));
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            paint(hwnd);
+            LRESULT(0)
+        }
+        WM_NATIVE_ICON => {
+            apply_icons(hwnd);
+            LRESULT(0)
+        }
+        WM_NATIVE_THUMB => {
+            apply_thumbs(hwnd);
+            LRESULT(0)
+        }
+        WM_SIZE | WM_DPICHANGED => {
+            let dpi = if msg == WM_DPICHANGED { ((wp.0 >> 16) & 0xffff) as i32 } else { GetDpiForWindow(hwnd) as i32 }.max(96);
+            with_state(hwnd, |st| {
+                if dpi != st.dpi {
+                    st.widths = scale_widths(&st.widths, st.dpi, dpi);
+                    st.dpi = dpi;
+                    st.renderer = None;
+                    st.icon_force = true;
+                    icons::bump_pixel_generation();
+                    thumbs::bump_generation();
+                }
+                if st.icon() {
+                    reflow_icon(hwnd, st);
+                }
+            });
+            sync_bars(hwnd);
+            invalidate_full(hwnd, if msg == WM_DPICHANGED { "dpi" } else { "size" });
+            LRESULT(0)
+        }
+        WM_NATIVE_ENUM => {
+            on_enum(hwnd);
+            LRESULT(0)
+        }
+        WM_NATIVE_MODEL => {
+            on_model(hwnd);
+            LRESULT(0)
+        }
+        watch::WM_NATIVE_WATCH => {
+            on_watch(hwnd);
+            LRESULT(0)
+        }
+        watch::WM_NATIVE_SHELL => {
+            on_watch_shell(hwnd, wp, lp);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            on_move(hwnd, xy(lp), (wp.0 as u32) & MK_LBUTTON.0 != 0);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let (old, group) = with_state(hwnd, |st| (st.hover.take(), st.hot_group.take())).unwrap_or((None, None));
+            if let Some(row) = old {
+                invalidate_rows(hwnd, &[Some(row)], "hover");
+            }
+            if let Some(band) = group {
+                invalidate_group(hwnd, band);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let _ = SetFocus(Some(hwnd));
+            on_down(hwnd, xy(lp), mods_of(wp.0 as u32));
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let _ = SetFocus(Some(hwnd));
+            on_right_down(hwnd, xy(lp), wp.0 as u32);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            on_up(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == BAND_TIMER => {
+            // One-shot. Armed again only when the band is still active.
+            kill_band_timer(hwnd);
+            on_band_tick(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            on_double(hwnd, xy(lp));
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            if route::route(Gesture::RightClick) == Route::Handle {
+                on_right_up(hwnd, xy(lp));
+            } else if let Some(pane) = with_state(hwnd, |st| st.pane) {
+                fallback(pane);
+            }
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU => {
+            if route::route(Gesture::RightClick) == Route::Handle && lp.0 == -1 {
+                let force_background = wp.0 == 1;
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 || KEY_SHIFT.with(|cell| cell.get());
+                open_key_menu(hwnd, shift, force_background);
+                return LRESULT(0);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as i32;
+            let keys = (wp.0 & 0xffff) as u32;
+            if keys & MK_CONTROL.0 != 0 {
+                on_mode_wheel(hwnd, delta);
+            } else {
+                on_wheel(hwnd, delta);
+            }
+            LRESULT(0)
+        }
+        WM_VSCROLL => {
+            on_vscroll(hwnd, (wp.0 & 0xffff) as u32);
+            LRESULT(0)
+        }
+        WM_HSCROLL => {
+            on_hscroll(hwnd, (wp.0 & 0xffff) as u32);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            IME_SKIP.with(|cell| cell.set(0));
+            let vk = wp.0 as u16;
+            note_mod(vk, true);
+            // TrackPopupMenu has its own loop. Keys that land here are not menu keys.
+            if crate::menu_is_open() {
+                return LRESULT(0);
+            }
+            let down = |key: u16| GetKeyState(key as i32) < 0;
+            let repeat = lp.0 & (1 << 30) != 0;
+            let ctrl = down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get());
+            let shift = down(VK_SHIFT.0) || KEY_SHIFT.with(|cell| cell.get());
+            if !dispatch_key(hwnd, vk, ctrl, down(VK_MENU.0), shift, repeat) {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            LRESULT(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            note_mod(wp.0 as u16, false);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_CHAR | WM_IME_CHAR => {
+            on_char_unit(hwnd, wp.0 as u16);
+            LRESULT(0)
+        }
+        WM_IME_COMPOSITION => {
+            if (lp.0 as u32) & GCS_RESULTSTR.0 != 0 {
+                on_ime_result(hwnd);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            invalidate_chrome(hwnd);
+            LRESULT(0)
+        }
+        WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
+            if cursor_on_divider(hwnd) {
+                if let Ok(cursor) = LoadCursorW(None, IDC_SIZEWE) {
+                    SetCursor(Some(cursor));
+                    return LRESULT(1);
+                }
+            }
+            if let Ok(cursor) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(Some(cursor));
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_CAPTURECHANGED => {
+            on_capture_lost(hwnd);
+            LRESULT(0)
+        }
+        WM_INITMENUPOPUP | WM_UNINITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
+            if let Some(lr) = unsafe { crate::on_menu_message(msg, wp, lp) } {
+                return lr;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn xy(lp: LPARAM) -> (i32, i32) {
+    (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32)
+}
+
+fn scale_widths(widths: &[i32; 4], from: i32, to: i32) -> [i32; 4] {
+    let from = from.max(1);
+    widths.map(|width| (width * to / from).max(1))
+}
+
+/// Which snapshot to sort for the screen that is up, and which to sort after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchPlan {
+    now: Option<usize>,
+    follow: Option<usize>,
+}
+
+/// Before the first paint, sort the earliest partial and keep a later snapshot
+/// for the pass after that. Once a screen is up, the newest snapshot wins.
+fn batch_plan(saw_first: bool, phases: &[Phase]) -> BatchPlan {
+    let mut first_partial = None;
+    let mut last = None;
+    for (i, phase) in phases.iter().enumerate() {
+        match phase {
+            Phase::Partial => {
+                if first_partial.is_none() {
+                    first_partial = Some(i);
+                }
+                last = Some(i);
+            }
+            Phase::Complete => last = Some(i),
+            Phase::Failed => {}
+        }
+    }
+    if !saw_first {
+        if let Some(partial) = first_partial {
+            if last != Some(partial) {
+                return BatchPlan { now: Some(partial), follow: last };
+            }
+        }
+    }
+    BatchPlan { now: last, follow: None }
+}
+
+fn on_enum(hwnd: HWND) {
+    timing::mark("ui_enum");
+    let notes = with_state(hwnd, |st| st.enum_slot.drain()).unwrap_or_default();
+    let mut kick = false;
+    let mut follow = None;
+    let mut up: Option<(usize, String)> = None;
+    let mut revert = false;
+    with_state(hwnd, |st| {
+        let mut matched = Vec::new();
+        for note in notes {
+            if note.generation != st.generation.current() {
+                continue;
+            }
+            if st.watch.relisting() && matches!(note.phase, Phase::Partial) {
+                continue;
+            }
+            match note.phase {
+                Phase::Partial | Phase::Complete => {
+                    if note.phase == Phase::Complete {
+                        st.listing_done = true;
+                    }
+                    if note.listing.is_some() {
+                        st.failed = false;
+                        matched.push(note);
+                    }
+                }
+                Phase::Failed => {
+                    st.failed = true;
+                    st.complete = true;
+                    st.listing_done = true;
+                    if st.watch.relisting() {
+                        st.watch.finish_relist();
+                    }
+                    st.rows.clear();
+                    st.model = None;
+                    if note_not_found(note.error) {
+                        if let Some(parent) = kind::parent_path(&st.path) {
+                            up = Some((st.pane, parent));
+                        }
+                    } else if !st.no_revert && note.error.is_some_and(open_failed_reverts) {
+                        // Access denied, offline, or a bad path. Go back to the
+                        // folder that was on screen and show the same note.
+                        revert = true;
+                    }
+                    note_timing(st);
+                }
+            }
+        }
+        let phases: Vec<Phase> = matched.iter().map(|note| note.phase).collect();
+        let plan = batch_plan(st.saw_first, &phases);
+        if let Some(listing) = plan.now.and_then(|index| matched[index].listing.clone()) {
+            st.queued = Some(listing);
+            kick = true;
+        }
+        follow = plan.follow.and_then(|index| matched[index].listing.clone());
+    });
+    if kick {
+        kick_model(hwnd);
+    }
+    if let Some(follow) = follow {
+        with_state(hwnd, |st| {
+            st.queued = Some(follow);
+            st.pending = true;
+        });
+    }
+    let hold = with_state(hwnd, |st| st.watch.relisting() && !st.failed).unwrap_or(false);
+    sync_bars(hwnd);
+    if !hold {
+        invalidate_full(hwnd, "data");
+    }
+    if let Some((pane, parent)) = up {
+        unsafe { let _ = crate::navigate(pane, &parent); }
+    } else if revert {
+        let pane = with_state(hwnd, |st| st.pane);
+        if let Some(pane) = pane {
+            revert_open(pane);
+        }
+    }
+}
+
+fn open_failed_reverts(error: EnumError) -> bool {
+    match error {
+        EnumError::Win32(code) => open::listing_failure_reverts(code),
+        EnumError::BadPath => true,
+        EnumError::Stale | EnumError::Capped => false,
+    }
+}
+
+fn note_not_found(error: Option<EnumError>) -> bool {
+    matches!(error, Some(EnumError::Win32(code)) if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0)
+}
+
+/// The folder we just opened cannot be listed. Drop that history entry and
+/// return to the previous one. The status line carries the same sentence the
+/// list paints when a folder will not open.
+fn revert_open(pane: usize) {
+    let prev = {
+        let mut logs = travels().lock().unwrap_or_else(|err| err.into_inner());
+        open::undo_arrival(&mut logs[pane])
+    };
+    let Some(prev) = prev else { return };
+    set_recall(open::Recall::restore(&prev));
+    NO_REVERT.with(|cell| cell.set(true));
+    QUIET.with(|cell| cell.set(true));
+    if unsafe { !crate::navigate(pane, &prev.path) } {
+        clear_recall();
+        QUIET.with(|cell| cell.set(false));
+        NO_REVERT.with(|cell| cell.set(false));
+        return;
+    }
+    unsafe { show_open_error() };
+}
+
+fn probe_folder(path: &str) -> open::Probe {
+    let path = path.trim();
+    if path.is_empty() || !crate::is_fs(path) || unsafe { crate::share_path(path) } {
+        return open::Probe::Skip;
+    }
+    let attr = unsafe { GetFileAttributesW(&HSTRING::from(path)) };
+    if attr == INVALID_FILE_ATTRIBUTES {
+        return open::Probe::Error;
+    }
+    if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 { open::Probe::Directory } else { open::Probe::NotDirectory }
+}
+
+unsafe fn show_open_error() {
+    let _ = MessageBeep(MB_ICONWARNING);
+    crate::app(|a| {
+        a.note = Some((crate::tr(crate::Key::CanTOpenThisFolder).to_string(), std::time::Instant::now() + std::time::Duration::from_secs(8)));
+    });
+    crate::update_status();
+}
+
+fn activate_focused(hwnd: HWND, immediate: bool) {
+    let index = with_state(hwnd, |st| (!st.rows.is_empty()).then(|| st.focus.min(st.rows.len() - 1))).flatten();
+    if let Some(index) = index {
+        activate_row(hwnd, index, immediate);
+    }
+}
+
+fn activate_row(hwnd: HWND, index: usize, immediate: bool) {
+    if route::route(Gesture::Activate) != Route::Handle {
+        return;
+    }
+    let picked = with_state(hwnd, |st| {
+        if index >= st.rows.len() {
+            return None;
+        }
+        let old = st.focus;
+        st.focus = index;
+        let listed = *st.rows.get(index)? as usize;
+        let model = st.model.as_ref()?;
+        let name = model.listing().name(listed)?;
+        let is_dir = model.listing().items().get(listed).is_some_and(|item| item.is_dir != 0);
+        Some((st.pane, st.path.clone(), name, is_dir, old != index, old))
+    })
+    .flatten();
+    let Some((pane, folder, name, is_dir, moved, old)) = picked else { return };
+    if moved {
+        invalidate_rows(hwnd, &[Some(old), Some(index)], "focus");
+    }
+    unsafe { run_open(pane, &folder, &name, is_dir, immediate) };
+}
+
+unsafe fn run_open(pane: usize, folder: &str, name: &str, is_dir: bool, immediate: bool) {
+    let Some(path) = crate::join_child(folder, name) else {
+        show_open_error();
+        return;
+    };
+    if !crate::folderapp::link_file(&path) && crate::archive::wants_folder(&path) {
+        crate::archive::begin_open(pane, &path);
+        return;
+    }
+    let link_target = if crate::folderapp::link_file(&path) { crate::folder_link_target(&path) } else { None };
+    let folder_row = is_dir || link_target.is_some() || crate::local_directory(&path);
+    let probe_at = link_target.as_deref().unwrap_or(path.as_str());
+    let blocked = folder_row && open::folder_stays(probe_folder(probe_at));
+    let row = open::RowInput { path: path.as_str(), folder: folder_row && link_target.is_none(), link_target: link_target.as_deref(), blocked };
+    match open::decide_row(&row) {
+        open::Decision::Browse(target) => {
+            let _ = crate::navigate(pane, &target);
+        }
+        open::Decision::Launch(target) => launch_path(&target, immediate),
+        open::Decision::Stay => {
+            show_open_error();
+            if crate::folderapp::link_file(&path) {
+                launch_path(&path, immediate);
+            }
+        }
+    }
+}
+
+fn launch_path(path: &str, immediate: bool) {
+    let Some(file) = crate::shell::fileopen::prepare(path) else {
+        unsafe { show_open_error() };
+        return;
+    };
+    let file = if immediate { crate::shell::fileopen::for_double_click(file) } else { file };
+    let owner = crate::app(|a| a.main.0 as isize);
+    let source = if immediate { "dblclick" } else { "enter" };
+    let started = if immediate {
+        crate::shell::fileopen::launch_soon(source, owner, vec![file])
+    } else {
+        crate::shell::fileopen::launch(source, owner, vec![file])
+    };
+    if !started {
+        unsafe {
+            let _ = ShellExecuteW(None, windows::core::w!("open"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        }
+    }
+}
+
+fn land_recall(hwnd: HWND, st: &mut State, recall: &open::Recall) -> bool {
+    if !recall.focus.is_empty() {
+        if let Some(index) = find_name(st, &recall.focus) {
+            st.focus = index;
+        } else if !st.complete {
+            return false;
+        }
+    }
+    if let Some(top) = recall.top {
+        restore_scroll(hwnd, st, top, recall.scroll_x, recall.scroll_y);
+    } else if !recall.focus.is_empty() && find_name(st, &recall.focus).is_some() {
+        reveal_focus(hwnd, st);
+    }
+    true
+}
+
+fn restore_scroll(hwnd: HWND, st: &mut State, top: usize, scroll_x: i32, scroll_y: Option<i32>) {
+    st.scroll_x = scroll_x;
+    if st.icon() {
+        if st.grouped() {
+            ensure_flow(hwnd, st);
+            if let Some(y) = scroll_y {
+                let g = icon_geom(hwnd, st);
+                st.scroll_y = group::clamp_scroll(y, st.flow.content_h(), g.body_h);
+            }
+            st.top = top.min(st.rows.len().saturating_sub(1));
+        } else {
+            let g = icon_geom(hwnd, st);
+            st.top = grid::clamp_top(top, st.rows.len(), g.grid.columns.max(1), g.page_rows);
+        }
+    } else if st.grouped() {
+        ensure_flow(hwnd, st);
+        let page = body_page(hwnd, st.dpi);
+        st.top = layout::clamp_top(top, st.flow.detail_len(), page);
+    } else {
+        let page = body_page(hwnd, st.dpi);
+        st.top = layout::clamp_top(top, st.rows.len(), page);
+    }
+    pin_anchor(st);
+}
+
+fn reveal_focus(hwnd: HWND, st: &mut State) {
+    if st.rows.is_empty() {
+        return;
+    }
+    st.focus = st.focus.min(st.rows.len() - 1);
+    if st.grouped() {
+        ensure_flow(hwnd, st);
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            st.scroll_y = st.flow.reveal_scroll(st.focus, st.scroll_y, g.body_h);
+            st.top = st.focus;
+        } else {
+            let page = body_page(hwnd, st.dpi);
+            let visual = st.flow.detail_row_of_item(st.focus).unwrap_or(0);
+            st.top = layout::reveal(visual, st.top, page, st.flow.detail_len());
+        }
+    } else if st.icon() {
+        let g = icon_geom(hwnd, st);
+        st.top = grid::reveal_top(st.focus, st.top, st.rows.len(), g.grid.columns, g.page_rows);
+    } else {
+        let page = body_page(hwnd, st.dpi);
+        st.top = layout::reveal(st.focus, st.top, page, st.rows.len());
+    }
+    pin_anchor(st);
+}
+
+fn pin_anchor(st: &mut State) {
+    let index = if st.grouped() && !st.icon() {
+        match st.flow.place_details(st.top) {
+            Place::Item(index) => Some(index),
+            _ => Some(st.focus),
+        }
+    } else if st.rows.is_empty() {
+        None
+    } else {
+        Some(st.top.min(st.rows.len() - 1))
+    };
+    st.anchor = index.and_then(|index| st.rows.get(index).copied());
+}
+
+fn on_model(hwnd: HWND) {
+    timing::mark("ui_model");
+    let notes = with_state(hwnd, |st| st.model_slot.drain()).unwrap_or_default();
+    with_state(hwnd, |st| {
+        let mut skipped = Vec::new();
+        for note in notes {
+            if note.generation != st.generation.current() {
+                continue;
+            }
+            let ptr = std::sync::Arc::as_ptr(note.model.listing()) as usize;
+            let fresh = st.inflight.as_ref().is_some_and(|job| job.ptr == ptr && job.sort == note.model.spec() && job.filter == note.model.filter_spec());
+            if !fresh {
+                // Applying the deferred pass clears `inflight` before a type pass
+                // in the same drain is considered. Keep that pass for the pick below.
+                skipped.push(note.model);
+                continue;
+            }
+            apply_model(hwnd, st, note.model);
+            st.inflight = None;
+        }
+        if st.inflight.is_none() && st.model.as_ref().is_none_or(|model| !model.types_ready()) {
+            if let Some(model) = pick_type_pass(st, skipped) {
+                apply_model(hwnd, st, model);
+            }
+        }
+    });
+    let again = with_state(hwnd, |st| st.pending || (st.queued.is_some() && st.inflight.is_none())).unwrap_or(false);
+    if again {
+        with_state(hwnd, |st| st.pending = false);
+        kick_model(hwnd);
+    } else {
+        let fill = with_state(hwnd, |st| {
+            st.saw_first && st.model.as_ref().is_some_and(|model| !model.types_ready() && model.spec().column != Column::Type)
+        })
+        .unwrap_or(false);
+        if fill {
+            kick_model(hwnd);
+        }
+    }
+    let (paint, skip_full) = with_state(hwnd, |st| {
+        let paint = st.watch.take_paint();
+        let skip_full = paint.is_none() && st.watch.relisting();
+        (paint, skip_full)
+    })
+    .unwrap_or((None, false));
+    if let Some(paint) = paint {
+        present_delta(hwnd, paint);
+    } else if !skip_full {
+        sync_bars(hwnd);
+        invalidate_full(hwnd, "data");
+        unsafe { crate::update_status() };
+    }
+    pump_watch(hwnd);
+}
+
+fn apply_model(hwnd: HWND, st: &mut State, model: ListModel) {
+    if st.watch.relisting() {
+        let paint = install_kept(hwnd, st, model, None);
+        st.complete = true;
+        st.listing_done = true;
+        st.failed = false;
+        st.queued = None;
+        st.inflight = None;
+        st.watch.store_paint(paint);
+        st.watch.finish_relist();
+        return;
+    }
+    let applied = std::sync::Arc::as_ptr(model.listing()) as usize;
+    if st.queued.as_ref().is_some_and(|queued| std::sync::Arc::as_ptr(queued) as usize == applied) {
+        st.queued = None;
+    } else if st.queued.is_some() {
+        st.pending = true;
+    }
+    if st.listing_done && st.queued.is_none() {
+        st.complete = true;
+    }
+    let old_names = listing_names(st);
+    let old_ptr = st.model.as_ref().map(|model| std::sync::Arc::as_ptr(model.listing()) as usize);
+    st.model = Some(model);
+    let new_ptr = st.model.as_ref().map(|model| std::sync::Arc::as_ptr(model.listing()) as usize);
+    if old_ptr != new_ptr {
+        let new_names = listing_names(st);
+        st.sel = st.sel.remap(&old_names, &new_names, &[]);
+    }
+    rebuild_rows(st);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let m = metrics(st.dpi);
+    if st.grouped() {
+        ensure_flow(hwnd, st);
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            let item = anchor_row(&st.rows, st.anchor, 1);
+            st.focus = st.focus.min(st.rows.len().saturating_sub(1));
+            st.scroll_y = st.flow.reveal_scroll(st.focus, st.flow.reveal_scroll(item, 0, g.body_h), g.body_h);
+            st.top = item;
+        } else {
+            let page = page_rows((rc.bottom - m.header_h).max(0), m.row_h);
+            let item = anchor_row(&st.rows, st.anchor, page);
+            let visual = st.flow.detail_row_of_item(item).unwrap_or(0);
+            st.top = layout::reveal(visual, visual, page, st.flow.detail_len());
+        }
+    } else if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let page_items = g.page_rows.saturating_mul(g.grid.columns.max(1)).max(1);
+        let raw = anchor_row(&st.rows, st.anchor, page_items);
+        st.top = grid::reflow_top(raw, st.focus, st.rows.len(), g.grid.columns, g.page_rows);
+    } else {
+        let page = page_rows((rc.bottom - m.header_h).max(0), m.row_h);
+        st.top = anchor_row(&st.rows, st.anchor, page);
+    }
+    if st.rows.is_empty() {
+        st.focus = 0;
+    } else if st.focus >= st.rows.len() {
+        st.focus = st.rows.len() - 1;
+    }
+    if let Some(recall) = st.recall.clone() {
+        if land_recall(hwnd, st, &recall) {
+            st.recall = None;
+        }
+    }
+    note_timing(st);
+    st.icon_force = true;
+    schedule_from(hwnd, st);
+}
+
+fn rebuild_rows(st: &mut State) {
+    let focus_id = st.rows.get(st.focus).copied();
+    let Some(model) = st.model.as_ref() else {
+        st.rows.clear();
+        st.flow = Flow::clear();
+        return;
+    };
+    let listing = model.listing();
+    let order = model.view();
+    let show = st.show_hidden;
+    st.rows = shown_rows(|index| listing.items().get(index as usize).map(|item| item.attrs), order, show);
+    apply_group(st, focus_id);
+}
+
+/// Group the flat filtered order. A second call starts from that order again, not from the grouped rows.
+fn apply_group(st: &mut State, focus_id: Option<u32>) {
+    if !st.group.grouped() {
+        st.flow = Flow::clear();
+        st.scroll_y = 0;
+        restore_focus(st, focus_id);
+        return;
+    }
+    let flat = {
+        let Some(model) = st.model.as_ref() else {
+            st.flow = Flow::clear();
+            return;
+        };
+        let listing = model.listing();
+        shown_rows(|index| listing.items().get(index as usize).map(|item| item.attrs), model.view(), st.show_hidden)
+    };
+    st.rows = flat;
+    let spec = st.group;
+    let now = group::local_now();
+    let week = group::locale_week_start();
+    let started = std::time::Instant::now();
+    let (items, bands) = {
+        let model = st.model.as_ref().unwrap();
+        let listing = model.listing();
+        group::partition(
+            &st.rows,
+            spec,
+            |index| {
+                let index = index as usize;
+                match spec.key {
+                    GroupKey::Name => {
+                        let ch = listing.name_units(index).and_then(group::first_char).unwrap_or('\0');
+                        SlotKey::Name(group::name_bucket(ch))
+                    }
+                    GroupKey::Date => {
+                        let written = listing.items().get(index).map(|item| item.written).unwrap_or(0);
+                        let civil = group::civil_from_filetime(written).unwrap_or(group::Civil::ymd(1601, 1, 1));
+                        SlotKey::Date(group::date_bucket(civil, now, week))
+                    }
+                    GroupKey::Size => {
+                        let item = listing.items().get(index);
+                        let folder = item.is_some_and(|item| item.is_dir != 0);
+                        SlotKey::Size(group::size_bucket(item.map(|item| item.size).unwrap_or(0), folder))
+                    }
+                    GroupKey::Type => SlotKey::Type(model.type_token(index)),
+                    GroupKey::None => SlotKey::Type(0),
+                }
+            },
+            |token| model.token_label(token).to_string(),
+        )
+    };
+    st.group_us = started.elapsed().as_micros() as u64;
+    if st.t0 != 0 {
+        timing::mark_extra("group", &format!("us={}", st.group_us));
+    }
+    st.rows = items;
+    let group_h = crate::px(st.dpi, group::HEADER_DIP).max(1);
+    st.flow = group::layout(spec, bands, &st.collapsed, 1, 1, group_h, group_h);
+    restore_focus(st, focus_id);
+}
+
+fn restore_focus(st: &mut State, focus_id: Option<u32>) {
+    if st.rows.is_empty() {
+        st.focus = 0;
+        return;
+    }
+    if let Some(id) = focus_id {
+        if let Some(index) = st.rows.iter().position(|&row| row == id) {
+            st.focus = index;
+            return;
+        }
+    }
+    if st.focus >= st.rows.len() {
+        st.focus = st.rows.len() - 1;
+    }
+}
+
+fn ensure_flow(hwnd: HWND, st: &mut State) {
+    if !st.group.grouped() || st.flow.bands.is_empty() {
+        return;
+    }
+    let m = metrics(st.dpi);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let (columns, cell_w, cell_h) = if st.icon() {
+        let grid = grid::layout(st.view, st.dpi, rc.right, st.rows.len().max(1));
+        (grid.columns, grid.cell_w, grid.cell_h)
+    } else {
+        (1, rc.right.max(1), m.row_h)
+    };
+    let group_h = crate::px(st.dpi, group::HEADER_DIP).max(1);
+    if st.flow.columns == columns && st.flow.cell_w == cell_w && st.flow.cell_h == cell_h && st.flow.group_h == group_h {
+        return;
+    }
+    let bands = std::mem::take(&mut st.flow.bands);
+    st.flow = group::layout(st.group, bands, &st.collapsed, columns, cell_w, cell_h, group_h);
+}
+
+fn relayout_group(hwnd: HWND, st: &mut State) {
+    if st.flow.bands.is_empty() {
+        return;
+    }
+    st.flow.cell_w = 0;
+    ensure_flow(hwnd, st);
+}
+
+fn note_timing(st: &mut State) {
+    // The first-paint pump and the type-name follow-up both read `saw_first`.
+    // The timing file is optional, so the flag has to move before that return.
+    let first = !st.saw_first;
+    st.saw_first = true;
+    if st.t0 == 0 || !timing::enabled() {
+        return;
+    }
+    if first {
+        timing::write_line(st.t0, "first_rows");
+    }
+    if st.complete && !st.timed_complete {
+        st.timed_complete = true;
+        timing::write_line(st.t0, "complete");
+    }
+}
+
+/// A type pass drained with the deferred pass. `inflight` matched only the first,
+/// so the labels would otherwise be thrown away and the column would stay blank.
+fn pick_type_pass(st: &State, skipped: Vec<ListModel>) -> Option<ListModel> {
+    let sort = st.sort;
+    let filter = st.filter.as_str();
+    let want = st.queued.as_ref().map(|listing| std::sync::Arc::as_ptr(listing) as usize).or_else(|| st.model.as_ref().map(|model| std::sync::Arc::as_ptr(model.listing()) as usize))?;
+    skipped.into_iter().rev().find(|model| {
+        model.types_ready() && model.spec() == sort && model.filter_spec() == filter && std::sync::Arc::as_ptr(model.listing()) as usize == want
+    })
+}
+
+fn kick_model(hwnd: HWND) {
+    let mut req = None;
+    with_state(hwnd, |st| {
+        let Some(listing) = st.queued.clone().or_else(|| st.model.as_ref().map(|model| std::sync::Arc::clone(model.listing()))) else {
+            return;
+        };
+        let ptr = std::sync::Arc::as_ptr(&listing) as usize;
+        let sort = st.sort;
+        let filter = st.filter.clone();
+        if st.inflight.as_ref().is_some_and(|job| job.ptr == ptr && job.sort == sort && job.filter == filter) {
+            return;
+        }
+        if st.inflight.is_some() {
+            st.pending = true;
+            st.queued = Some(listing);
+            return;
+        }
+        let base = st.model.as_ref().map(|model| model.keys().clone());
+        st.inflight = Some(Inflight { ptr, sort, filter: filter.clone() });
+        st.queued = Some(std::sync::Arc::clone(&listing));
+        req = Some(ModelRequest {
+            listing,
+            base_keys: base,
+            sort,
+            filter,
+            generation: st.generation.current(),
+            token: st.generation.token(),
+            hwnd: hwnd.0 as isize,
+            msg: WM_NATIVE_MODEL,
+            slot: Arc::clone(&st.model_slot),
+            t0: st.t0,
+            defer_types: !st.saw_first && st.sort.column != Column::Type,
+        });
+    });
+    if let Some(req) = req {
+        let _ = request_model(req);
+    }
+}
+
+fn mods_of(wp: u32) -> Mods {
+    let ctrl = wp & MK_CONTROL.0 != 0 || unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let shift = wp & MK_SHIFT.0 != 0 || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    match (ctrl, shift) {
+        (true, true) => Mods::CtrlShift,
+        (true, false) => Mods::Ctrl,
+        (false, true) => Mods::Shift,
+        (false, false) => Mods::Plain,
+    }
+}
+
+fn listing_len(st: &State) -> usize {
+    st.model.as_ref().map(|model| model.listing().len()).unwrap_or(0)
+}
+
+fn listing_names(st: &State) -> Vec<String> {
+    let Some(model) = st.model.as_ref() else { return Vec::new() };
+    let listing = model.listing();
+    (0..listing.len()).filter_map(|index| listing.name(index)).collect()
+}
+
+fn row_selected(st: &State, view: usize) -> bool {
+    st.rows.get(view).is_some_and(|id| st.sel.contains(*id))
+}
+
+fn paint_token(st: &State, view: usize) -> usize {
+    if st.grouped() && !st.icon() { st.flow.detail_row_of_item(view).unwrap_or(view) } else { view }
+}
+
+fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    (rc.right, rc.bottom)
+}
+
+fn visible_views(hwnd: HWND, st: &State) -> Vec<usize> {
+    if st.rows.is_empty() {
+        return Vec::new();
+    }
+    let (width, height) = client_size(hwnd);
+    if st.grouped() && st.icon() {
+        return st.flow.items_in_y(st.scroll_y, st.scroll_y.saturating_add(height));
+    }
+    if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, st.rows.len());
+        return (range.start..range.end).collect();
+    }
+    let m = metrics(st.dpi);
+    let body = (height - if st.grouped() { m.header_h } else { m.header_h }).max(0);
+    let _ = width;
+    if st.grouped() {
+        let (start, end) = visible_band(st.top, body, m.row_h, st.flow.detail_len());
+        let mut out = Vec::new();
+        for visual in start..end {
+            if let Place::Item(index) = st.flow.place_details(visual) {
+                out.push(index);
+            }
+        }
+        return out;
+    }
+    let (start, end) = visible_band(st.top, body, m.row_h, st.rows.len());
+    (start..end).collect()
+}
+
+fn diff_tokens(hwnd: HWND, st: &State, before: &select::Selection) -> Vec<Option<usize>> {
+    select::changed_views(&st.rows, before, &st.sel, visible_views(hwnd, st)).into_iter().map(|view| Some(paint_token(st, view))).collect()
+}
+
+fn click_row(hwnd: HWND, st: &mut State, view: usize, mods: Mods) -> Vec<Option<usize>> {
+    let Some(id) = st.rows.get(view).copied() else { return Vec::new() };
+    let before = st.sel.clone();
+    let len = listing_len(st);
+    match mods {
+        Mods::Plain => st.sel.click_one(len, id),
+        Mods::Ctrl => st.sel.toggle(len, id),
+        Mods::Shift | Mods::CtrlShift => {
+            let order = st.rows.clone();
+            st.sel.shift_range(len, &order, id, mods == Mods::CtrlShift);
+        }
+    }
+    diff_tokens(hwnd, st, &before)
+}
+
+fn clear_selection(hwnd: HWND, st: &mut State, keep: bool) -> Vec<Option<usize>> {
+    if keep {
+        return Vec::new();
+    }
+    let before = st.sel.clone();
+    st.sel.clear();
+    if let Some(&id) = st.rows.get(st.focus) {
+        st.sel.set_anchor(Some(id));
+    }
+    diff_tokens(hwnd, st, &before)
+}
+
+fn body_edges(hwnd: HWND, st: &State) -> (i32, i32) {
+    let (_w, h) = client_size(hwnd);
+    let top = if st.icon() { 0 } else { metrics(st.dpi).header_h };
+    (top, h)
+}
+
+fn band_outside(hwnd: HWND, st: &State) -> bool {
+    let Some((_, y)) = st.pointer.cursor() else { return false };
+    let (top, bottom) = body_edges(hwnd, st);
+    select::edge_over(y, top, bottom) != 0
+}
+
+fn grouped_icon_hits(hwnd: HWND, st: &State, rect: select::Rect) -> Vec<usize> {
+    let g = icon_geom(hwnd, st);
+    let y0 = st.scroll_y.saturating_add(rect.top);
+    let y1 = st.scroll_y.saturating_add(rect.bottom.max(rect.top.saturating_add(1)));
+    let mut out = Vec::new();
+    for index in st.flow.items_in_y(y0, y1) {
+        let Some((x, y)) = st.flow.item_origin(index) else { continue };
+        let top = y.saturating_sub(st.scroll_y);
+        let cell = select::Rect { left: x, top, right: x.saturating_add(g.grid.cell_w), bottom: top.saturating_add(g.grid.cell_h) };
+        if rect.intersects(cell) {
+            out.push(index);
+        }
+    }
+    out
+}
+
+fn band_ids(hwnd: HWND, st: &State, rect: select::Rect) -> Vec<u32> {
+    let (width, _height) = client_size(hwnd);
+    let views = if st.grouped() && st.icon() {
+        grouped_icon_hits(hwnd, st, rect)
+    } else if st.grouped() {
+        let m = metrics(st.dpi);
+        select::visual_hits(st.top, st.flow.detail_len(), m.header_h, m.row_h, width, rect, |visual| match st.flow.place_details(visual) {
+            Place::Item(index) => Some(index),
+            _ => None,
+        })
+    } else if st.icon() {
+        let g = icon_geom(hwnd, st);
+        select::icon_hits(st.top, g.grid.columns, g.grid.cell_w, g.grid.cell_h, st.rows.len(), rect)
+    } else {
+        let m = metrics(st.dpi);
+        select::details_hits(st.top, st.rows.len(), m.header_h, m.row_h, width, rect)
+    };
+    views.into_iter().filter_map(|view| st.rows.get(view).copied()).collect()
+}
+
+fn refresh_band(hwnd: HWND, st: &mut State) -> (Vec<Option<usize>>, Option<select::Rect>) {
+    let now = st.pointer.band_rect();
+    let dirty_rect = match (st.band_drawn, now) {
+        (Some(old), Some(new)) => Some(old.union(new)),
+        (None, Some(new)) => Some(new),
+        (Some(old), None) => Some(old),
+        (None, None) => None,
+    };
+    st.band_drawn = now;
+    let Some(rect) = now else { return (Vec::new(), dirty_rect) };
+    let before = st.sel.clone();
+    let hits = band_ids(hwnd, st, rect);
+    let base = st.band_base.clone();
+    let ctrl = st.pointer.band_ctrl();
+    st.sel.apply_hits(listing_len(st), &base, &hits, ctrl);
+    (diff_tokens(hwnd, st, &before), dirty_rect)
+}
+
+fn invalidate_band(hwnd: HWND, rect: select::Rect) {
+    with_state(hwnd, |st| mark_paint(st, "band", false));
+    let band = RECT { left: rect.left, top: rect.top, right: rect.right.max(rect.left + 1), bottom: rect.bottom.max(rect.top + 1) };
+    counters::note_invalidate();
+    unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+}
+
+fn invalidate_chrome(hwnd: HWND) {
+    let rows = with_state(hwnd, |st| {
+        let mut views = visible_views(hwnd, st);
+        views.retain(|&view| row_selected(st, view) || view == st.focus);
+        views.into_iter().map(|view| Some(paint_token(st, view))).collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    invalidate_rows(hwnd, &rows, "focus");
+}
+
+fn arm_band_timer(hwnd: HWND) {
+    // BAND_TIMER is the rubber-band autoscroll one-shot. The handler kills it
+    // and calls this again only while the button is still down.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), BAND_TIMER, 30, None) };
+}
+
+fn kill_band_timer(hwnd: HWND) {
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), BAND_TIMER) };
+}
+
+fn on_up(hwnd: HWND) {
+    let acted = with_state(hwnd, |st| {
+        st.drag = None;
+        let effect = st.pointer.up();
+        let rect = st.band_drawn.take();
+        let rows = match effect {
+            Effect::Click { view, mods } => {
+                st.focus = view;
+                click_row(hwnd, st, view, mods)
+            }
+            _ => Vec::new(),
+        };
+        (rows, rect)
+    });
+    kill_band_timer(hwnd);
+    unsafe { let _ = ReleaseCapture(); }
+    let Some((rows, rect)) = acted else { return };
+    if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "select");
+    }
+    if let Some(rect) = rect {
+        invalidate_band(hwnd, rect);
+    }
+}
+
+fn on_capture_lost(hwnd: HWND) {
+    let acted = with_state(hwnd, |st| {
+        st.drag = None;
+        if st.pointer.cancel() != Effect::BandCancel {
+            return None;
+        }
+        let before = st.sel.clone();
+        st.sel = st.band_base.clone();
+        let rows = diff_tokens(hwnd, st, &before);
+        let rect = st.band_drawn.take();
+        Some((rows, rect))
+    });
+    kill_band_timer(hwnd);
+    let Some(Some((rows, rect))) = acted else { return };
+    if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "select");
+    }
+    if let Some(rect) = rect {
+        invalidate_band(hwnd, rect);
+    }
+}
+
+fn on_band_tick(hwnd: HWND) {
+    let acted = with_state(hwnd, |st| {
+        if !st.pointer.banding() {
+            return None;
+        }
+        let Some((_, y)) = st.pointer.cursor() else { return None };
+        let (top, bottom) = body_edges(hwnd, st);
+        let over = select::edge_over(y, top, bottom);
+        let elapsed = st.band_at.map(|start| start.elapsed().as_millis() as u64).unwrap_or(30);
+        st.band_at = Some(std::time::Instant::now());
+        let delta = select::autoscroll_rows(over, elapsed);
+        let mut scrolled = None;
+        if delta != 0 {
+            let prev = (st.top, st.focus, st.scroll_y);
+            if st.icon() {
+                let g = icon_geom(hwnd, st);
+                scroll_icon(st, delta, &g);
+            } else {
+                scroll_rows(st, delta, body_page(hwnd, st.dpi));
+            }
+            scrolled = Some(prev);
+        }
+        let (rows, rect) = refresh_band(hwnd, st);
+        Some((scrolled, rows, rect, over != 0))
+    });
+    let Some(Some((scrolled, rows, rect, outside))) = acted else { return };
+    if let Some((top, focus, y)) = scrolled {
+        finish_scroll(hwnd, top, focus, y);
+    }
+    if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "select");
+    }
+    if let Some(rect) = rect {
+        invalidate_band(hwnd, rect);
+    }
+    if outside {
+        arm_band_timer(hwnd);
+    }
+}
+
+fn cancel_band(hwnd: HWND) -> bool {
+    let active = with_state(hwnd, |st| st.pointer.banding()).unwrap_or(false);
+    if !active {
+        return false;
+    }
+    on_capture_lost(hwnd);
+    unsafe { let _ = ReleaseCapture(); }
+    true
+}
+
+fn toggle_focus(hwnd: HWND) {
+    let rows = with_state(hwnd, |st| {
+        let view = st.focus;
+        let Some(id) = st.rows.get(view).copied() else { return Vec::new() };
+        let before = st.sel.clone();
+        st.sel.toggle(listing_len(st), id);
+        let mut dirty = diff_tokens(hwnd, st, &before);
+        dirty.push(Some(paint_token(st, view)));
+        dirty
+    })
+    .unwrap_or_default();
+    invalidate_rows(hwnd, &rows, "select");
+}
+
+fn select_all(hwnd: HWND) {
+    let rows = with_state(hwnd, |st| {
+        let before = st.sel.clone();
+        let len = listing_len(st);
+        if st.rows.len() == len {
+            st.sel.select_all(len);
+        } else {
+            let ids = st.rows.clone();
+            st.sel.select_ids(len, &ids);
+        }
+        diff_tokens(hwnd, st, &before)
+    })
+    .unwrap_or_default();
+    invalidate_rows(hwnd, &rows, "select");
+}
+
+fn child_path(st: &State, view: usize) -> Option<(String, bool)> {
+    let model = st.model.as_ref()?;
+    let index = *st.rows.get(view)? as usize;
+    let listing = model.listing();
+    let name = listing.name(index)?;
+    let dir = listing.items().get(index).is_some_and(|item| item.is_dir != 0);
+    let path = if st.path.ends_with(['\\', '/']) { format!("{}{name}", st.path) } else { format!("{}\\{name}", st.path) };
+    Some((path, dir))
+}
+
+fn on_move(hwnd: HWND, (x, y): (i32, i32), button: bool) {
+    let mut fallback_pane = None;
+    let mut resize = false;
+    let mut warm_path = None;
+    let mut rows = Vec::new();
+    let mut groups = Vec::new();
+    let mut groups_band: Option<select::Rect> = None;
+    let mut arm_band = false;
+    with_state(hwnd, |st| {
+        if let Some(drag) = st.drag.as_ref() {
+            let m = metrics(st.dpi);
+            let width = layout::resize_width(drag.origin_w + (x - drag.origin_x), m.min_col);
+            if width != st.widths[drag.index] {
+                st.widths[drag.index] = width;
+                resize = true;
+            }
+            return;
+        }
+        if button {
+            let slop = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
+            match st.pointer.move_to(x, y, true, slop) {
+                Effect::DragOut => {
+                    fallback_pane = Some(st.pane);
+                    return;
+                }
+                Effect::BandStart => {
+                    st.band_base = st.sel.clone();
+                    st.band_at = Some(std::time::Instant::now());
+                    let (dirty, rect) = refresh_band(hwnd, st);
+                    rows.extend(dirty);
+                    if let Some(rect) = rect {
+                        groups_band = Some(rect);
+                    }
+                    arm_band = true;
+                }
+                Effect::BandMove => {
+                    let (dirty, rect) = refresh_band(hwnd, st);
+                    rows.extend(dirty);
+                    if let Some(rect) = rect {
+                        groups_band = Some(rect);
+                    }
+                    if band_outside(hwnd, st) {
+                        arm_band = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let hit = hit_of(hwnd, st, x, y);
+        let hover = match hit {
+            Hit::Row(row) => Some(row),
+            _ => None,
+        };
+        let hot = match hit {
+            Hit::Group(band) => Some(band),
+            _ => None,
+        };
+        if st.hot_group != hot {
+            if let Some(old) = st.hot_group {
+                groups.push(old);
+            }
+            if let Some(band) = hot {
+                groups.push(band);
+            }
+            st.hot_group = hot;
+        }
+        if let Some(changed) = hover_rows(st.hover, hover) {
+            st.hover = hover;
+            rows.extend(changed);
+            if hover.is_some() {
+                warm_path = Some(st.path.clone());
+            }
+        }
+    });
+    if let Some(pane) = fallback_pane {
+        if route::route(Gesture::DragStart) == Route::Fallback {
+            unsafe { fallback(pane) };
+        }
+        return;
+    }
+    track_leave(hwnd);
+    if arm_band {
+        arm_band_timer(hwnd);
+    }
+    if resize {
+        invalidate_full(hwnd, "size");
+    } else if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "select");
+    }
+    if let Some(rect) = groups_band {
+        invalidate_band(hwnd, rect);
+    }
+    for band in groups {
+        invalidate_group(hwnd, band);
+    }
+    if let Some(path) = warm_path {
+        // Background warm of this folder. The menu does not wait for it.
+        crate::shell::warmup::note_list_folder(&path);
+    }
+}
+
+struct RightPress {
+    x: i32,
+    y: i32,
+    shift: bool,
+    place: select::ClickPlace,
+}
+
+fn context_chord(vk: u16, ctrl: bool, alt: bool, shift: bool) -> bool {
+    if ctrl || alt {
+        return false;
+    }
+    vk == VK_APPS.0 || (shift && vk == VK_F10.0)
+}
+
+fn shift_click(wp: u32) -> bool {
+    let posted = wp & MK_SHIFT.0 != 0 || KEY_SHIFT.with(|cell| cell.get());
+    let key = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    select::extended_verbs(key, posted)
+}
+
+fn place_of(st: &State, hit: Hit) -> (select::ClickPlace, Option<usize>) {
+    match hit {
+        Hit::Row(view) => (select::ClickPlace::Item { selected: row_selected(st, view) }, Some(view)),
+        Hit::None => (select::ClickPlace::Background, None),
+        _ => (select::ClickPlace::Ignore, None),
+    }
+}
+
+fn apply_menu_select(hwnd: HWND, st: &mut State, effect: select::ClickMenu, view: Option<usize>) -> Vec<Option<usize>> {
+    let select::ClickMenu::SelectOnly = effect else { return Vec::new() };
+    let Some(view) = view else { return Vec::new() };
+    let mut rows = click_row(hwnd, st, view, Mods::Plain);
+    let old = st.focus;
+    st.focus = view;
+    if old != view {
+        rows.push(Some(paint_token(st, old)));
+        rows.push(Some(paint_token(st, view)));
+    }
+    rows
+}
+
+fn screen_of(hwnd: HWND, x: i32, y: i32) -> POINT {
+    let mut pt = POINT { x, y };
+    unsafe { let _ = ClientToScreen(hwnd, &mut pt); }
+    pt
+}
+
+fn on_right_down(hwnd: HWND, (x, y): (i32, i32), wp: u32) {
+    let shift = shift_click(wp);
+    let mut rows = Vec::new();
+    with_state(hwnd, |st| {
+        let hit = hit_of(hwnd, st, x, y);
+        let (place, view) = place_of(st, hit);
+        let effect = select::click_menu(place);
+        rows = apply_menu_select(hwnd, st, effect, view);
+        st.right = Some(RightPress { x, y, shift, place });
+    });
+    if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "select");
+        let _ = unsafe { UpdateWindow(hwnd) };
+    }
+}
+
+fn on_right_up(hwnd: HWND, (x, y): (i32, i32)) {
+    let press = with_state(hwnd, |st| st.right.take()).flatten();
+    let Some(press) = press else { return };
+    let slop = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(4);
+    if (x - press.x).abs() > slop || (y - press.y).abs() > slop {
+        return;
+    }
+    let effect = select::click_menu(press.place);
+    if matches!(effect, select::ClickMenu::None) {
+        return;
+    }
+    let background = matches!(effect, select::ClickMenu::Background);
+    let point = screen_of(hwnd, press.x, press.y);
+    open_shell_menu(hwnd, point, background, press.shift);
+}
+
+fn open_key_menu(hwnd: HWND, shift: bool, force_background: bool) {
+    let _ = unsafe { SetFocus(Some(hwnd)) };
+    let plan = with_state(hwnd, |st| {
+        let effect = select::key_menu(st.rows.len(), st.rows.get(st.focus).is_some_and(|_| row_selected(st, st.focus)), force_background);
+        let view = if st.rows.is_empty() || matches!(effect, select::ClickMenu::Background) { None } else { Some(st.focus.min(st.rows.len() - 1)) };
+        if let Some(view) = view {
+            reveal_view(hwnd, st, view);
+        }
+        let rows = apply_menu_select(hwnd, st, effect, view);
+        let point = if matches!(effect, select::ClickMenu::Background) {
+            background_client(hwnd, st)
+        } else if let Some(view) = view {
+            item_center(hwnd, st, view).unwrap_or_else(|| background_client(hwnd, st))
+        } else {
+            background_client(hwnd, st)
+        };
+        (rows, point, matches!(effect, select::ClickMenu::Background))
+    });
+    let Some((rows, (x, y), background)) = plan else { return };
+    if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "select");
+        let _ = unsafe { UpdateWindow(hwnd) };
+    }
+    open_shell_menu(hwnd, screen_of(hwnd, x, y), background, shift);
+}
+
+fn open_shell_menu(hwnd: HWND, pt: POINT, background: bool, shift: bool) {
+    let Some(pane) = with_state(hwnd, |st| st.pane) else { return };
+    unsafe { crate::show_native_ctx(pane, pt, background, shift) };
+}
+
+fn background_client(hwnd: HWND, st: &State) -> (i32, i32) {
+    let (w, h) = client_size(hwnd);
+    let m = metrics(st.dpi);
+    let below = if st.rows.is_empty() {
+        (8, m.header_h + 8)
+    } else if st.icon() {
+        (8, h.saturating_sub(4))
+    } else {
+        let visual = if st.grouped() { st.flow.detail_len() } else { st.rows.len() };
+        let y = m.header_h + (visual as i32 - st.top as i32) * m.row_h + 4;
+        (8, y)
+    };
+    let miss = |x, y| matches!(hit_of(hwnd, st, x, y), Hit::None);
+    if miss(below.0, below.1) {
+        below
+    } else if miss(w.saturating_sub(4), h.saturating_sub(4)) {
+        (w.saturating_sub(4), h.saturating_sub(4))
+    } else {
+        (4, -1)
+    }
+}
+
+struct RenameEdit {
+    edit: isize,
+    list: isize,
+    path: String,
+    font: isize,
+    closing: bool,
+}
+
+static RENAME: Mutex<Option<RenameEdit>> = Mutex::new(None);
+const RENAME_SUB: usize = 0x4E52;
+
+pub(crate) fn rename_capture(hwnd: HWND) -> bool {
+    RENAME.lock().unwrap_or_else(|err| err.into_inner()).as_ref().is_some_and(|rename| rename.edit == hwnd.0 as isize)
+}
+
+pub(crate) fn rename_hwnd() -> Option<HWND> {
+    let bits = RENAME.lock().unwrap_or_else(|err| err.into_inner()).as_ref().map(|rename| rename.edit)?;
+    Some(HWND(bits as *mut _))
+}
+
+/// The edit, in the list's client coordinates. `None` when it is closed.
+pub(crate) fn rename_state(list: HWND) -> serde_json::Value {
+    let guard = RENAME.lock().unwrap_or_else(|err| err.into_inner());
+    let Some(rename) = guard.as_ref() else {
+        return serde_json::json!({"open": false, "text": "", "rect": serde_json::Value::Null, "sel": [0, 0]});
+    };
+    if !list.0.is_null() && rename.list != list.0 as isize {
+        return serde_json::json!({"open": false, "text": "", "rect": serde_json::Value::Null, "sel": [0, 0]});
+    }
+    let edit = HWND(rename.edit as *mut _);
+    let text = edit_text(edit);
+    let (sel0, sel1) = edit_sel(edit);
+    let rect = edit_client_rect(list, edit);
+    serde_json::json!({
+        "open": true,
+        "text": text,
+        "rect": rect,
+        "sel": [sel0, sel1],
+    })
+}
+
+pub(crate) fn begin_rename(pane: usize) {
+    let hwnd = list_hwnd(pane);
+    if hwnd.0.is_null() {
+        return;
+    }
+    dismiss_rename(false);
+    let prep = with_state(hwnd, |st| {
+        if st.sel.count_order(&st.rows) != 1 {
+            return None;
+        }
+        let view = (0..st.rows.len()).find(|view| row_selected(st, *view))?;
+        reveal_view(hwnd, st, view);
+        let (path, _) = child_path(st, view)?;
+        let name = std::path::Path::new(&path).file_name().and_then(|item| item.to_str()).unwrap_or("").to_string();
+        Some((path, name, st.dpi, view))
+    })
+    .flatten();
+    let Some((path, name, dpi, view)) = prep else {
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    };
+    let font = list_edit_font(dpi);
+    if font.0.is_null() {
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    }
+    let text_w = text_width(font, &name);
+    let Some(rect) = with_state(hwnd, |st| name_edit_rect(hwnd, st, view, text_w)).flatten() else {
+        unsafe { let _ = DeleteObject(font.into()); }
+        unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        return;
+    };
+    let (x, y, w, h) = rect;
+    unsafe {
+        let edit = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            &HSTRING::from(&name),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            x,
+            y,
+            w.max(8),
+            h.max(1),
+            Some(hwnd),
+            None,
+            None,
+            None,
+        );
+        let Ok(edit) = edit else {
+            let _ = DeleteObject(font.into());
+            return;
+        };
+        let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        let _ = SetWindowSubclass(edit, Some(rename_proc), RENAME_SUB, 0);
+        *RENAME.lock().unwrap_or_else(|err| err.into_inner()) = Some(RenameEdit {
+            edit: edit.0 as isize,
+            list: hwnd.0 as isize,
+            path,
+            font: font.0 as isize,
+            closing: false,
+        });
+        let _ = SetFocus(Some(edit));
+        let (start, end) = select::rename_selection(&name);
+        let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(start as usize)), Some(LPARAM(end as isize)));
+    }
+}
+
+fn list_edit_font(dpi: i32) -> HFONT {
+    let px = (crate::LIST_FONT_BODY * dpi.max(96) / 96).max(1);
+    unsafe { CreateFontIndirectW(&crate::ui::logfont(crate::ui_face(), px)) }
+}
+
+fn text_width(font: HFONT, text: &str) -> i32 {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let dc = GetDC(None);
+        let old = SelectObject(dc, font.into());
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
+        let _ = SelectObject(dc, old);
+        ReleaseDC(None, dc);
+        size.cx.max(0)
+    }
+}
+
+fn name_edit_rect(hwnd: HWND, st: &State, view: usize, text_w: i32) -> Option<(i32, i32, i32, i32)> {
+    let m = metrics(st.dpi);
+    let font_px = (crate::LIST_FONT_BODY * st.dpi.max(96) / 96).max(1);
+    if st.icon() {
+        let (client_w, _) = client_size(hwnd);
+        let g = icon_geom(hwnd, st);
+        let (cell_x, cell_y) = if st.grouped() {
+            let (x, y) = st.flow.item_origin(view)?;
+            (x, y.saturating_sub(st.scroll_y))
+        } else {
+            let rect = grid::cell_rect(view, st.top, &g.grid, client_w, client_size(hwnd).1)?;
+            (rect.left, rect.top)
+        };
+        let pad = m.pad_x.min(g.grid.cell_w / 4).max(1);
+        if g.grid.lines <= 1 {
+            let text_x = cell_x + pad + g.grid.icon + m.icon_gap;
+            let text_right = cell_x + g.grid.cell_w - pad;
+            return Some(select::detail_edit_box(cell_y, g.grid.cell_h, text_x, text_right));
+        }
+        let gap = (m.icon_gap / 2).max(1);
+        let label_y = grid::label_top(cell_y, pad, g.grid.icon, gap);
+        let (mut x, y, mut w, h) = select::icon_edit_box(cell_x, g.grid.cell_w, label_y, text_w, font_px, 8);
+        if x < 0 {
+            x = 0;
+        }
+        if client_w > 0 && x + w > client_w {
+            w = (client_w - x).max(8);
+        }
+        return Some((x, y, w, h));
+    }
+    let visual = if st.grouped() { st.flow.detail_row_of_item(view).unwrap_or(view) } else { view };
+    let top = m.header_h + (visual as i32 - st.top as i32) * m.row_h;
+    let text_x = m.pad_x + m.icon + m.icon_gap - st.scroll_x;
+    let text_right = st.widths[0] - m.pad_x - st.scroll_x;
+    Some(select::detail_edit_box(top, m.row_h, text_x.max(0), text_right.max(text_x + 8)))
+}
+
+fn dismiss_rename(commit: bool) {
+    let edit = {
+        let mut guard = RENAME.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(rename) = guard.as_mut() else { return };
+        if rename.closing {
+            return;
+        }
+        rename.closing = true;
+        HWND(rename.edit as *mut _)
+    };
+    let text = if commit { edit_text(edit) } else { String::new() };
+    let owned = RENAME.lock().unwrap_or_else(|err| err.into_inner()).take();
+    unsafe {
+        let _ = RemoveWindowSubclass(edit, Some(rename_proc), RENAME_SUB);
+        let _ = DestroyWindow(edit);
+    }
+    let Some(rename) = owned else { return };
+    if rename.font != 0 {
+        unsafe { let _ = DeleteObject(HFONT(rename.font as *mut _).into()); }
+    }
+    unsafe { let _ = SetFocus(Some(HWND(rename.list as *mut _))); }
+    if !commit {
+        return;
+    }
+    let name = text.trim();
+    let current = std::path::Path::new(&rename.path).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.is_empty() || name == current || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        if !name.is_empty() && name != current {
+            unsafe { let _ = MessageBeep(MB_ICONWARNING); }
+        }
+        return;
+    }
+    unsafe { let _ = crate::run_rename_one(&rename.path, name, HWND(rename.list as *mut _)); }
+}
+
+fn edit_text(edit: HWND) -> String {
+    let mut buf = [0u16; 1024];
+    let n = unsafe { GetWindowTextW(edit, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
+}
+
+fn edit_sel(edit: HWND) -> (i32, i32) {
+    let mut start = 0u32;
+    let mut end = 0u32;
+    unsafe {
+        let _ = SendMessageW(edit, 0x00B0, Some(WPARAM(&mut start as *mut u32 as usize)), Some(LPARAM(&mut end as *mut u32 as isize)));
+    }
+    (start as i32, end as i32)
+}
+
+fn edit_client_rect(list: HWND, edit: HWND) -> serde_json::Value {
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(edit, &mut rc).is_err() } {
+        return serde_json::json!({"x": 0, "y": 0, "w": 0, "h": 0});
+    }
+    let mut origin = POINT { x: rc.left, y: rc.top };
+    let mut far = POINT { x: rc.right, y: rc.bottom };
+    unsafe {
+        let _ = ScreenToClient(list, &mut origin);
+        let _ = ScreenToClient(list, &mut far);
+    }
+    serde_json::json!({"x": origin.x, "y": origin.y, "w": far.x - origin.x, "h": far.y - origin.y})
+}
+
+unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    match msg {
+        WM_KEYDOWN if wp.0 as u16 == VK_RETURN.0 => {
+            dismiss_rename(true);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+            dismiss_rename(false);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            crate::harness::note_char();
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        WM_KILLFOCUS => {
+            dismiss_rename(true);
+            LRESULT(0)
+        }
+        _ => DefSubclassProc(hwnd, msg, wp, lp),
+    }
+}
+
+fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods) {
+    let mut pane_active = None;
+    let mut rows = Vec::new();
+    let mut header = false;
+    let mut resize = false;
+    let mut collapse_from = None;
+    let mut capture = false;
+    with_state(hwnd, |st| {
+        pane_active = Some(st.pane);
+        let hit = hit_of(hwnd, st, x, y);
+        match hit {
+            Hit::Divider(index) => {
+                st.down = Some(open::Press::Divider(index));
+                st.drag = Some(ColDrag { index, origin_x: x, origin_w: st.widths[index] });
+                resize = true;
+            }
+            Hit::Header(column) => {
+                st.down = Some(open::Press::Empty);
+                if route::route(Gesture::Header) == Route::Handle {
+                    st.sort = next_sort(st.sort, column);
+                    st.pending = true;
+                    header = true;
+                }
+            }
+            Hit::Row(row) => {
+                // Focus moves in this message. There is no rename timer.
+                // A plain click on a selected row waits for mouse up, so a later
+                // drag can take the whole set with it.
+                st.down = Some(open::Press::Item(row));
+                if open::press_act(open::Press::Item(row), false) == open::PressAct::Focus(row) {
+                    let selected = row_selected(st, row);
+                    let effect = st.pointer.down_item(row, selected, mods, x, y);
+                    let old = st.focus;
+                    rows.extend(match effect {
+                        Effect::Click { view, mods } => click_row(hwnd, st, view, mods),
+                        _ => Vec::new(),
+                    });
+                    st.focus = row;
+                    capture = true;
+                    if old != row {
+                        rows.push(Some(paint_token(st, old)));
+                        rows.push(Some(paint_token(st, row)));
+                    }
+                }
+            }
+            Hit::Group(band) => {
+                st.down = Some(open::Press::Group);
+                if open::press_act(open::Press::Group, false) == open::PressAct::Toggle {
+                    if let Some(id) = st.flow.bands.get(band).map(|item| item.id.clone()) {
+                        group::toggle_collapsed(&mut st.collapsed, st.group.key, &id);
+                        relayout_group(hwnd, st);
+                        st.icon_gen = st.icon_gen.wrapping_add(1).max(1);
+                        icons::retire(st.icon_gen);
+                        thumbs::retire(st.icon_gen);
+                        st.icon_force = true;
+                        collapse_from = Some(group_client_y(hwnd, st, band));
+                    }
+                }
+            }
+            Hit::None => {
+                st.down = Some(open::Press::Empty);
+                let keep = matches!(mods, Mods::Ctrl | Mods::CtrlShift);
+                let effect = st.pointer.down_empty(keep, x, y);
+                if matches!(effect, Effect::Clear { .. }) {
+                    rows.extend(clear_selection(hwnd, st, keep));
+                    capture = true;
+                }
+            }
+        }
+    });
+    if capture {
+        unsafe { let _ = SetCapture(hwnd); }
+    }
+    if let Some(pane) = pane_active {
+        unsafe { crate::set_active(pane) };
+    }
+    let resort = with_state(hwnd, |st| st.pending && st.drag.is_none()).unwrap_or(false);
+    if resort {
+        with_state(hwnd, |st| st.pending = false);
+        kick_model(hwnd);
+    }
+    if resize {
+        invalidate_full(hwnd, "size");
+    } else if header {
+        invalidate_header(hwnd, "sort");
+    } else if let Some(y) = collapse_from {
+        invalidate_below(hwnd, y);
+        sync_bars(hwnd);
+        schedule_icons(hwnd);
+    } else if !rows.is_empty() {
+        invalidate_rows(hwnd, &rows, "focus");
+    }
+}
+
+fn on_double(hwnd: HWND, (x, y): (i32, i32)) {
+    let mut fit = None;
+    let mut open_at = None;
+    with_state(hwnd, |st| {
+        let down = st.down.unwrap_or(open::Press::Empty);
+        let here = match hit_of(hwnd, st, x, y) {
+            Hit::Divider(index) => open::Press::Divider(index),
+            Hit::Row(row) => open::Press::Item(row),
+            Hit::Group(_) => open::Press::Group,
+            _ => open::Press::Empty,
+        };
+        // A group header toggled on the first click. This click does not toggle
+        // again, and it does not open a row that slid under the cursor.
+        match open::double_act(down, here) {
+            open::PressAct::Open(row) => open_at = Some(row),
+            open::PressAct::Fit(index) => fit = Some(index),
+            _ => {}
+        }
+        st.drag = None;
+        st.down = None;
+    });
+    if let Some(index) = fit {
+        fit_column(hwnd, index);
+        invalidate_full(hwnd, "size");
+        return;
+    }
+    if let Some(row) = open_at {
+        activate_row(hwnd, row, true);
+    }
+}
+
+fn fit_column(hwnd: HWND, index: usize) {
+    with_state(hwnd, |st| {
+        let m = metrics(st.dpi);
+        let mut rc = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+        let page = page_rows((rc.bottom - m.header_h).max(0), m.row_h);
+        let span = autofit_span(st.top, page, st.rows.len());
+        let texts = column_texts(st, index, span);
+        let headers = header_texts();
+        let header = headers[index].clone();
+        let em = (crate::ui::FONT_PX * st.dpi / 96).max(1);
+        let char_w = (em * 3 / 5).max(1);
+        let header_px = text_px(st.renderer.as_mut(), &header, index, true, char_w);
+        let mut cell_px = 0i32;
+        for text in &texts {
+            cell_px = cell_px.max(text_px(st.renderer.as_mut(), text, index, false, char_w));
+        }
+        let pad = m.pad_x * 2 + if index == 0 { m.icon + m.icon_gap } else { 0 };
+        st.widths[index] = layout::fitted_width(header_px, &[cell_px], pad, m.min_col);
+    });
+    sync_bars(hwnd);
+}
+
+/// Strings in the auto-fit window. The listing is already in memory.
+fn column_texts(st: &State, index: usize, span: std::ops::Range<usize>) -> Vec<String> {
+    let Some(model) = st.model.as_ref() else { return Vec::new() };
+    let listing = model.listing();
+    let mut out = Vec::with_capacity(span.len());
+    for slot in span {
+        let Some(&row) = st.rows.get(slot) else { continue };
+        let listed = row as usize;
+        let item = listing.items().get(listed);
+        let dir = item.is_some_and(|item| item.is_dir != 0);
+        let text = match layout::COLUMNS[index] {
+            Column::Name => listing.name(listed).unwrap_or_default(),
+            Column::DateModified => format_filetime(item.map(|item| item.written).unwrap_or(0), None),
+            Column::Type => model.type_label(listed).to_string(),
+            Column::Size => format_size(item.map(|item| item.size).unwrap_or(0), dir, None),
+        };
+        if !text.is_empty() {
+            out.push(text);
+        }
+    }
+    out
+}
+
+fn text_px(renderer: Option<&mut crate::pane::native::paint::Renderer>, text: &str, column: usize, header: bool, char_w: i32) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    if let Some(renderer) = renderer {
+        if let Some(width) = renderer.measure_text(text, column, header) {
+            return width;
+        }
+    }
+    text.chars().count() as i32 * char_w
+}
+
+fn on_wheel(hwnd: HWND, delta: i32) {
+    if route::route(Gesture::Wheel) != Route::Handle {
+        return;
+    }
+    let mut lines = 3u32;
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    let lines = if lines == u32::MAX { -1 } else { lines as i32 };
+    let before = with_state(hwnd, |st| {
+        let old = (st.top, st.focus, st.scroll_y);
+        let steps = wheel_rows(&mut st.wheel, delta, lines);
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            let delta_rows = if lines < 0 { steps * g.page_rows as i32 } else { steps * lines.max(0) };
+            scroll_icon(st, delta_rows, &g);
+        } else {
+            let page = body_page(hwnd, st.dpi);
+            let delta_rows = if lines < 0 { steps * page as i32 } else { steps };
+            scroll_rows(st, delta_rows, page);
+        }
+        old
+    });
+    if let Some((old_top, old_focus, old_y)) = before {
+        finish_scroll(hwnd, old_top, old_focus, old_y);
+    }
+    let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+fn bar_is(code: u32, cmd: SCROLLBAR_COMMAND) -> bool {
+    code as i32 == cmd.0
+}
+
+fn on_vscroll(hwnd: HWND, code: u32) {
+    if bar_is(code, SB_ENDSCROLL) {
+        return;
+    }
+    let before = with_state(hwnd, |st| {
+        let old = (st.top, st.focus, st.scroll_y);
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            ensure_flow(hwnd, st);
+            if st.grouped() && (bar_is(code, SB_THUMBTRACK) || bar_is(code, SB_THUMBPOSITION)) {
+                let mut info = scroll_info(st.scroll_y, st.flow.content_h().max(1), g.body_h.max(1) as u32);
+                info.fMask = SIF_TRACKPOS;
+                unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut info); }
+                st.scroll_y = group::clamp_scroll(info.nTrackPos.max(0), st.flow.content_h(), g.body_h);
+                if let Some(item) = st.flow.items_in_y(st.scroll_y, st.scroll_y.saturating_add(g.body_h)).first().copied() {
+                    st.top = item;
+                    st.anchor = st.rows.get(item).copied();
+                }
+            } else if st.icon() {
+            let columns = g.grid.columns.max(1);
+            let rows = g.grid.rows.max(1);
+            if bar_is(code, SB_THUMBTRACK) || bar_is(code, SB_THUMBPOSITION) {
+                let mut info = scroll_info((st.top / columns) as i32, rows as i32, g.page_rows as u32);
+                info.fMask = SIF_TRACKPOS;
+                unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut info); }
+                st.top = grid::clamp_top((info.nTrackPos.max(0) as usize).saturating_mul(columns), st.rows.len(), columns, g.page_rows);
+                st.anchor = st.rows.get(st.top).copied();
+            } else {
+                let delta: i32 = if bar_is(code, SB_LINEUP) {
+                    -1
+                } else if bar_is(code, SB_LINEDOWN) {
+                    1
+                } else if bar_is(code, SB_PAGEUP) {
+                    -(g.page_rows as i32)
+                } else if bar_is(code, SB_PAGEDOWN) {
+                    g.page_rows as i32
+                } else if bar_is(code, SB_TOP) {
+                    i32::MIN / 4
+                } else if bar_is(code, SB_BOTTOM) {
+                    i32::MAX / 4
+                } else {
+                    0
+                };
+                scroll_icon(st, delta, &g);
+            }
+            }
+        } else {
+            let page = body_page(hwnd, st.dpi);
+            ensure_flow(hwnd, st);
+            let count = if st.grouped() { st.flow.detail_len() } else { st.rows.len() };
+            let mut info = scroll_info(st.top as i32, count as i32, page as u32);
+            if bar_is(code, SB_THUMBTRACK) || bar_is(code, SB_THUMBPOSITION) {
+                info.fMask = SIF_TRACKPOS;
+                unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut info); }
+                st.top = clamp_top(info.nTrackPos.max(0) as usize, count, page);
+            } else {
+                let delta: i32 = if bar_is(code, SB_LINEUP) {
+                    -1
+                } else if bar_is(code, SB_LINEDOWN) {
+                    1
+                } else if bar_is(code, SB_PAGEUP) {
+                    -(page as i32)
+                } else if bar_is(code, SB_PAGEDOWN) {
+                    page as i32
+                } else if bar_is(code, SB_TOP) {
+                    i32::MIN / 4
+                } else if bar_is(code, SB_BOTTOM) {
+                    i32::MAX / 4
+                } else {
+                    0
+                };
+                scroll_rows(st, delta, page);
+            }
+            if !(st.grouped() && !st.icon()) {
+                st.anchor = st.rows.get(st.top).copied();
+            }
+        }
+        old
+    });
+    if let Some((old_top, old_focus, old_y)) = before {
+        finish_scroll(hwnd, old_top, old_focus, old_y);
+    }
+    let _ = unsafe { UpdateWindow(hwnd) };
+}
+
+fn on_hscroll(hwnd: HWND, code: u32) {
+    if bar_is(code, SB_ENDSCROLL) || with_state(hwnd, |st| st.icon()).unwrap_or(false) {
+        return;
+    }
+    with_state(hwnd, |st| {
+        let mut rc = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+        let view = rc.right;
+        let content = content_width(&st.widths);
+        let page = (view / 2).max(16);
+        let delta = if bar_is(code, SB_THUMBTRACK) || bar_is(code, SB_THUMBPOSITION) {
+            let mut info = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_TRACKPOS, ..Default::default() };
+            unsafe { let _ = GetScrollInfo(hwnd, SB_HORZ, &mut info); }
+            info.nTrackPos - st.scroll_x
+        } else if bar_is(code, SB_LINELEFT) {
+            -16
+        } else if bar_is(code, SB_LINERIGHT) {
+            16
+        } else if bar_is(code, SB_PAGELEFT) {
+            -page
+        } else if bar_is(code, SB_PAGERIGHT) {
+            page
+        } else if bar_is(code, SB_LEFT) {
+            -st.scroll_x
+        } else if bar_is(code, SB_RIGHT) {
+            content
+        } else {
+            0
+        };
+        st.scroll_x = clamp_hscroll(st.scroll_x + delta, content, view);
+    });
+    // The header moves with the columns, so this is not a body blit.
+    sync_bars(hwnd);
+    invalidate_full(hwnd, "scroll");
+}
+
+fn scroll_icon(st: &mut State, delta_rows: i32, g: &IconGeom) {
+    if st.grouped() {
+        let step = if delta_rows == i32::MIN / 4 {
+            -st.scroll_y
+        } else if delta_rows == i32::MAX / 4 {
+            st.flow.content_h()
+        } else {
+            delta_rows.saturating_mul(g.grid.cell_h.max(1))
+        };
+        st.scroll_y = group::clamp_scroll(st.scroll_y.saturating_add(step), st.flow.content_h(), g.body_h);
+        if let Some(item) = st.flow.items_in_y(st.scroll_y, st.scroll_y.saturating_add(g.body_h)).first().copied() {
+            st.top = item;
+            st.anchor = st.rows.get(item).copied();
+            let last = st.flow.items_in_y(st.scroll_y, st.scroll_y.saturating_add(g.body_h)).last().copied().unwrap_or(item);
+            if st.focus < item {
+                st.focus = item;
+            } else if st.focus > last {
+                st.focus = last;
+            }
+        }
+        return;
+    }
+    let columns = g.grid.columns.max(1);
+    let row = st.top / columns;
+    let next = if delta_rows < 0 { row.saturating_sub((-delta_rows) as usize) } else { row.saturating_add(delta_rows as usize) };
+    st.top = grid::clamp_top(next.saturating_mul(columns), st.rows.len(), columns, g.page_rows);
+    st.anchor = st.rows.get(st.top).copied();
+    let count = st.rows.len();
+    if count == 0 {
+        st.focus = 0;
+        return;
+    }
+    let page_items = g.page_rows.saturating_mul(columns).max(1);
+    let last = st.top.saturating_add(page_items).saturating_sub(1);
+    if st.focus < st.top {
+        st.focus = st.top;
+    } else if st.focus > last {
+        st.focus = last.min(count - 1);
+    }
+}
+
+fn scroll_rows(st: &mut State, delta: i32, page: usize) {
+    if st.grouped() && !st.icon() {
+        let count = st.flow.detail_len();
+        let next = if delta < 0 { st.top.saturating_sub((-delta) as usize) } else { st.top.saturating_add(delta as usize) };
+        st.top = clamp_top(next, count, page);
+        st.anchor = st.flow.anchor_item(st.top).and_then(|item| st.rows.get(item).copied());
+        if let Some(item) = st.flow.anchor_item(st.top) {
+            let last_visual = st.top.saturating_add(page.saturating_sub(1));
+            let focus_visual = st.flow.detail_row_of_item(st.focus).unwrap_or(item);
+            if focus_visual < st.top || focus_visual > last_visual {
+                if let Place::Item(index) = st.flow.place_details(st.top) {
+                    st.focus = index;
+                } else if let Place::Header(band) = st.flow.place_details(st.top) {
+                    st.focus = st.flow.bands.get(band).map(|band| band.item_start as usize).unwrap_or(st.focus);
+                }
+            }
+        }
+        return;
+    }
+    let count = st.rows.len();
+    let next = if delta < 0 {
+        st.top.saturating_sub((-delta) as usize)
+    } else {
+        st.top.saturating_add(delta as usize)
+    };
+    st.top = clamp_top(next, count, page);
+    st.anchor = st.rows.get(st.top).copied();
+    if count == 0 {
+        st.focus = 0;
+        return;
+    }
+    let last = st.top + page - 1;
+    if st.focus < st.top {
+        st.focus = st.top;
+    } else if st.focus > last {
+        st.focus = last.min(count - 1);
+    }
+}
+
+fn scroll_info(pos: i32, count: i32, page: u32) -> SCROLLINFO {
+    SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_ALL,
+        nMin: 0,
+        nMax: (count - 1).max(0),
+        nPage: page.max(1),
+        nPos: pos.max(0),
+        nTrackPos: 0,
+    }
+}
+
+fn sync_bars(hwnd: HWND) {
+    with_state(hwnd, |st| {
+        let mut rc = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+        let mut info;
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            ensure_flow(hwnd, st);
+            st.scroll_x = 0;
+            if st.grouped() {
+                st.scroll_y = group::clamp_scroll(st.scroll_y, st.flow.content_h(), g.body_h);
+                info = scroll_info(st.scroll_y, st.flow.content_h().max(1), g.body_h.max(1) as u32);
+            } else {
+                let columns = g.grid.columns.max(1);
+                st.top = grid::clamp_top(st.top, st.rows.len(), columns, g.page_rows);
+                let rows = g.grid.rows.max(1);
+                info = scroll_info((st.top / columns) as i32, rows as i32, g.page_rows as u32);
+            }
+            unsafe { SetScrollInfo(hwnd, SB_VERT, &info, true) };
+            info.nMax = 0;
+            info.nPage = 1;
+            info.nPos = 0;
+            unsafe { SetScrollInfo(hwnd, SB_HORZ, &info, true) };
+        } else {
+            let page = body_page(hwnd, st.dpi).max(1);
+            ensure_flow(hwnd, st);
+            let count = if st.grouped() { st.flow.detail_len() } else { st.rows.len() };
+            let (pos, max, page_n) = delta::bar_for(count, st.top, page);
+            st.top = pos as usize;
+            info = scroll_info(pos, count as i32, page_n);
+            info.nMax = max;
+            info.nPos = pos;
+            unsafe { SetScrollInfo(hwnd, SB_VERT, &info, true) };
+            let content = content_width(&st.widths);
+            st.scroll_x = clamp_hscroll(st.scroll_x, content, rc.right);
+            info.nMax = (content - 1).max(0);
+            info.nPage = rc.right.max(1) as u32;
+            info.nPos = st.scroll_x;
+            unsafe { SetScrollInfo(hwnd, SB_HORZ, &info, true) };
+        }
+    });
+}
+
+fn body_page(hwnd: HWND, dpi: i32) -> usize {
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let m = metrics(dpi);
+    page_rows((rc.bottom - m.header_h).max(0), m.row_h)
+}
+
+fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
+    if st.grouped() {
+        if st.icon() {
+            return match st.flow.icon_hit(x, y, st.scroll_y) {
+                Place::Header(band) => Hit::Group(band),
+                Place::Item(index) => Hit::Row(index),
+                Place::Miss => Hit::None,
+            };
+        }
+        let m = metrics(st.dpi);
+        if y < m.header_h {
+            return hit_test(x, y, st.scroll_x, st.top, &m, &st.widths, st.flow.detail_len());
+        }
+        return match st.flow.detail_hit(y, m.header_h, m.row_h, st.top) {
+            Place::Header(band) => Hit::Group(band),
+            Place::Item(index) => Hit::Row(index),
+            Place::Miss => Hit::None,
+        };
+    }
+    if st.icon() {
+        let g = icon_geom(hwnd, st);
+        return match grid::hit_cell(x, y, st.top, &g.grid) {
+            Some(index) => Hit::Row(index),
+            None => Hit::None,
+        };
+    }
+    let _ = hwnd;
+    let m = metrics(st.dpi);
+    hit_test(x, y, st.scroll_x, st.top, &m, &st.widths, st.rows.len())
+}
+
+fn cursor_on_divider(hwnd: HWND) -> bool {
+    if with_state(hwnd, |st| st.icon()).unwrap_or(false) {
+        return false;
+    }
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    with_state(hwnd, |st| matches!(hit_of(hwnd, st, pt.x, pt.y), Hit::Divider(_))).unwrap_or(false)
+}
+
+fn track_leave(hwnd: HWND) {
+    // Arm leave only while the cursor is really inside. A posted WM_MOUSEMOVE from a
+    // test does not move the cursor; tracking it would deliver WM_MOUSELEAVE at once
+    // and wipe the row highlight before it can be seen.
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return;
+    }
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return;
+    }
+    if pt.x < 0 || pt.y < 0 || pt.x >= rc.right || pt.y >= rc.bottom {
+        return;
+    }
+    let mut ev = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+    unsafe { let _ = TrackMouseEvent(&mut ev); }
+}
+
+fn client_box(hwnd: HWND) -> Option<RECT> {
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() || rc.right <= 0 || rc.bottom <= 0 {
+        return None;
+    }
+    Some(rc)
+}
+
+fn px_of(rc: RECT) -> PxRect {
+    PxRect { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom }
+}
+
+fn mark_paint(st: &mut State, why: &'static str, all: bool) {
+    if all {
+        st.paint_all = true;
+        st.paint_why = why;
+    } else if !st.paint_all {
+        st.paint_why = why;
+    }
+}
+
+fn invalidate_full(hwnd: HWND, why: &'static str) {
+    with_state(hwnd, |st| {
+        st.blit_dy = None;
+        mark_paint(st, why, true);
+    });
+    counters::note_invalidate();
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+}
+
+/// After `top` has moved. A near-whole-row shift that keeps a row of pixels
+/// copies them. Resize, DPI, theme, sort, new data, device loss, a page, and
+/// a jump still redraw the body. The header is not part of the copy.
+fn finish_scroll(hwnd: HWND, old_top: usize, old_focus: usize, old_y: i32) {
+    sync_bars(hwnd);
+    let Some(rc) = client_box(hwnd) else {
+        invalidate_full(hwnd, "scroll");
+        return;
+    };
+    let step = with_state(hwnd, |st| {
+        let m = metrics(st.dpi);
+        let focus_changed = st.focus != old_focus;
+        let can = st.renderer.as_ref().is_some_and(|renderer| renderer.can_shift()) && !st.paint_all;
+        let force = if can { None } else { Some(FullReason::Blocked(if st.renderer.is_none() { "device" } else { "data" })) };
+        let paint = if st.icon() && st.grouped() {
+            ensure_flow(hwnd, st);
+            let dy = st.scroll_y.saturating_sub(old_y);
+            if dy == 0 {
+                return ScrollStep::Stay(focus_changed);
+            }
+            let g = icon_geom(hwnd, st);
+            match group::icon_shift(&st.flow, old_y, st.scroll_y, g.body_h, rc.right, m.inflate) {
+                Some(shift) => {
+                    st.pending_partials = shift.partials;
+                    ScrollPaint::Blit(BlitBand { dy: shift.dy, exposed: shift.exposed, partial: None })
+                }
+                None => ScrollPaint::Full(FullReason::Jump),
+            }
+        } else if st.icon() {
+            let g = icon_geom(hwnd, st);
+            if st.top == old_top {
+                return ScrollStep::Stay(focus_changed);
+            }
+            grid::scroll_delta(old_top, st.top, g.grid.columns, g.grid.cell_h, rc.right, rc.bottom, m.inflate, force)
+        } else {
+            let delta_rows = st.top as i32 - old_top as i32;
+            if delta_rows == 0 {
+                return ScrollStep::Stay(focus_changed);
+            }
+            let view = ScrollBox { row_h: m.row_h, header_h: m.header_h, client_w: rc.right, client_h: rc.bottom, inflate: m.inflate };
+            let delta_px = delta_rows.saturating_mul(m.row_h);
+            scroll_paint(delta_px, view, force)
+        };
+        ScrollStep::Move { paint, focus_changed, new_focus: st.focus }
+    });
+    match step {
+        None => invalidate_full(hwnd, "scroll"),
+        Some(ScrollStep::Stay(false)) => {}
+        Some(ScrollStep::Stay(true)) => invalidate_rows(hwnd, &[Some(old_focus), with_state(hwnd, |st| Some(st.focus)).flatten()], "focus"),
+        Some(ScrollStep::Move { paint: ScrollPaint::Full(_), .. }) => invalidate_full(hwnd, "scroll"),
+        Some(ScrollStep::Move { paint: ScrollPaint::Blit(band), focus_changed, new_focus }) => {
+            if focus_changed {
+                invalidate_rows(hwnd, &[Some(old_focus), Some(new_focus)], "scroll");
+            }
+            if with_state(hwnd, |st| st.paint_all).unwrap_or(true) {
+                with_state(hwnd, |st| st.blit_dy = None);
+                return;
+            }
+            arm_blit(hwnd, &band);
+        }
+    }
+}
+
+enum ScrollStep {
+    Stay(bool),
+    Move { paint: ScrollPaint, focus_changed: bool, new_focus: usize },
+}
+
+fn arm_blit(hwnd: HWND, band: &BlitBand) {
+    with_state(hwnd, |st| {
+        st.blit_dy = Some(band.dy);
+        mark_paint(st, "scroll", false);
+    });
+    let extra = with_state(hwnd, |st| std::mem::take(&mut st.pending_partials)).unwrap_or_default();
+    counters::note_invalidate();
+    for rect in [Some(band.exposed), band.partial].into_iter().flatten().chain(extra) {
+        let band = RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+        unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+    }
+}
+
+fn group_client_y(hwnd: HWND, st: &State, band: usize) -> i32 {
+    let _ = hwnd;
+    if st.icon() {
+        return st.flow.header_content_y(band).unwrap_or(0).saturating_sub(st.scroll_y).max(0);
+    }
+    let m = metrics(st.dpi);
+    let visual = st.flow.detail_header(band).unwrap_or(st.top);
+    m.header_h.saturating_add((visual as i32 - st.top as i32).saturating_mul(m.row_h)).max(0)
+}
+
+fn invalidate_group(hwnd: HWND, band: usize) {
+    let Some(rc) = client_box(hwnd) else { return };
+    let (y, h) = with_state(hwnd, |st| {
+        mark_paint(st, "hover", false);
+        let y = group_client_y(hwnd, st, band);
+        let h = if st.icon() { st.flow.group_h } else { metrics(st.dpi).row_h };
+        (y, h)
+    })
+    .unwrap_or((0, 0));
+    if h <= 0 {
+        return;
+    }
+    counters::note_invalidate();
+    let band = RECT { left: 0, top: y, right: rc.right, bottom: y.saturating_add(h).min(rc.bottom) };
+    unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+}
+
+fn invalidate_below(hwnd: HWND, y: i32) {
+    let Some(rc) = client_box(hwnd) else { return };
+    with_state(hwnd, |st| {
+        st.blit_dy = None;
+        mark_paint(st, "group", false);
+    });
+    counters::note_invalidate();
+    let band = RECT { left: 0, top: y.max(0), right: rc.right, bottom: rc.bottom };
+    unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+}
+
+fn invalidate_header(hwnd: HWND, why: &'static str) {
+    let Some(rc) = client_box(hwnd) else { return };
+    let header_h = with_state(hwnd, |st| {
+        mark_paint(st, why, false);
+        metrics(st.dpi).header_h
+    });
+    let Some(header_h) = header_h else { return };
+    if with_state(hwnd, |st| st.paint_all).unwrap_or(false) {
+        counters::note_invalidate();
+        unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        return;
+    }
+    let band = RECT { left: 0, top: 0, right: rc.right, bottom: header_h.max(1) };
+    counters::note_invalidate();
+    unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+}
+
+fn invalidate_rows(hwnd: HWND, rows: &[Option<usize>], why: &'static str) {
+    let Some(rc) = client_box(hwnd) else { return };
+    let rects = with_state(hwnd, |st| {
+        if st.paint_all {
+            return None;
+        }
+        mark_paint(st, why, false);
+        if st.icon() {
+            let g = icon_geom(hwnd, st);
+            let inflate = metrics(st.dpi).inflate;
+            let mut out = Vec::new();
+            for row in rows.iter().copied().flatten() {
+                if st.grouped() {
+                    if let Some((x, y)) = st.flow.item_origin(row) {
+                        let top = y.saturating_sub(st.scroll_y).saturating_sub(inflate).max(0);
+                        let rect = PxRect { left: x.saturating_sub(inflate), top, right: x.saturating_add(g.grid.cell_w).saturating_add(inflate), bottom: y.saturating_sub(st.scroll_y).saturating_add(g.grid.cell_h).saturating_add(inflate) };
+                        if !out.contains(&rect) {
+                            out.push(rect);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rect) = grid::dirty_rect(row, st.top, &g.grid, rc.right, rc.bottom, inflate) {
+                    if !out.contains(&rect) {
+                        out.push(rect);
+                    }
+                }
+            }
+            return Some(out);
+        }
+        let m = metrics(st.dpi);
+        Some(invalidate_rects(rows, st.top, &m, rc.right, rc.bottom))
+    })
+    .flatten();
+    match rects {
+        None => {
+            counters::note_invalidate();
+            unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        }
+        Some(rects) if rects.is_empty() => {}
+        Some(rects) => {
+            counters::note_invalidate();
+            for rect in rects {
+                let band = RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+                unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
+            }
+        }
+    }
+}
+
+fn schedule_icons(hwnd: HWND) {
+    with_state(hwnd, |st| schedule_from(hwnd, st));
+}
+
+fn schedule_from(hwnd: HWND, st: &mut State) {
+    if st.model.is_none() || st.rows.is_empty() {
+        return;
+    }
+    if st.grouped() {
+        schedule_grouped(hwnd, st);
+        return;
+    }
+    let m = metrics(st.dpi);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let count = st.rows.len();
+    let (body, page, v0, v1, px) = if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, count);
+        let page = g.page_rows.saturating_mul(g.grid.columns.max(1)).max(1);
+        (g.body_h, page, range.start, range.end, g.grid.icon.max(1) as u32)
+    } else {
+        let body = (rc.bottom - m.header_h).max(0);
+        let page = page_rows(body, m.row_h).max(1);
+        let (v0, v1) = visible_band(st.top, body, m.row_h, count);
+        (body, page, v0, v1, icons::icon_px(st.dpi))
+    };
+    let _ = body;
+    let p0 = v0.saturating_sub(page);
+    let p1 = v1.saturating_add(page).min(count);
+    let span = (p0 as u32, p1 as u32, st.icon_gen, px);
+    if st.icon_span == span && !st.icon_force {
+        return;
+    }
+    let epoch = (st.top / page) as u64;
+    if epoch != st.icon_epoch {
+        st.icon_epoch = epoch;
+        icons::bump_pixel_generation();
+        thumbs::bump_generation();
+    }
+    st.icon_force = false;
+    st.icon_span = span;
+    let Some(model) = st.model.as_ref() else { return };
+    let listing = model.listing();
+    let want_thumb = thumbs::wanted(st.view);
+    let mut asks = Vec::with_capacity(p1.saturating_sub(p0));
+    let mut thumb_asks = Vec::new();
+    for row in p0..p1 {
+        let Some(index) = st.rows.get(row).copied() else { continue };
+        let index = index as usize;
+        let Some(item) = listing.items().get(index) else { continue };
+        let Some(name) = listing.name(index) else { continue };
+        if want_thumb {
+            thumb_asks.push(ThumbAsk {
+                row: row as u32,
+                name: name.clone(),
+                size: item.size,
+                written: item.written,
+                folder: item.is_dir != 0,
+                attrs: item.attrs,
+            });
+        }
+        asks.push(RowAsk { row: row as u32, name, attrs: item.attrs, link: item.kind == Kind::Link });
+    }
+    let hwnd_bits = hwnd.0 as isize;
+    icons::request(hwnd_bits, st.icon_gen, &st.path, &asks, (v0 as u32, v1 as u32), (p0 as u32, p1 as u32), px);
+    if want_thumb {
+        thumbs::request(hwnd_bits, st.icon_gen, &st.path, &thumb_asks, (v0 as u32, v1 as u32), (p0 as u32, p1 as u32), px);
+    } else {
+        thumbs::retire(st.icon_gen);
+    }
+}
+
+fn schedule_grouped(hwnd: HWND, st: &mut State) {
+    ensure_flow(hwnd, st);
+    let m = metrics(st.dpi);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let (visible, prefetch, px) = if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let (visible, prefetch) = st.flow.prefetch_items(st.scroll_y, g.body_h);
+        (visible, prefetch, g.grid.icon.max(1) as u32)
+    } else {
+        let body = (rc.bottom - m.header_h).max(0);
+        let page = page_rows(body, m.row_h).max(1);
+        let (visible, prefetch) = st.flow.detail_items(st.top, page);
+        (visible, prefetch, icons::icon_px(st.dpi))
+    };
+    if prefetch.is_empty() {
+        return;
+    }
+    let p0 = *prefetch.first().unwrap_or(&0) as u32;
+    let p1 = prefetch.last().copied().unwrap_or(0).saturating_add(1) as u32;
+    let v0 = visible.first().copied().unwrap_or(0) as u32;
+    let v1 = visible.last().copied().map(|row| row.saturating_add(1)).unwrap_or(0) as u32;
+    let span = (p0, p1, st.icon_gen, px);
+    if st.icon_span == span && !st.icon_force {
+        return;
+    }
+    st.icon_force = false;
+    st.icon_span = span;
+    let Some(model) = st.model.as_ref() else { return };
+    let listing = model.listing();
+    let want_thumb = thumbs::wanted(st.view);
+    let mut asks = Vec::new();
+    let mut thumb_asks = Vec::new();
+    for row in prefetch {
+        let Some(index) = st.rows.get(row).copied() else { continue };
+        let index = index as usize;
+        let Some(item) = listing.items().get(index) else { continue };
+        let Some(name) = listing.name(index) else { continue };
+        if want_thumb {
+            thumb_asks.push(ThumbAsk { row: row as u32, name: name.clone(), size: item.size, written: item.written, folder: item.is_dir != 0, attrs: item.attrs });
+        }
+        asks.push(RowAsk { row: row as u32, name, attrs: item.attrs, link: item.kind == Kind::Link });
+    }
+    let hwnd_bits = hwnd.0 as isize;
+    icons::request(hwnd_bits, st.icon_gen, &st.path, &asks, (v0, v1), (p0, p1), px);
+    if want_thumb {
+        thumbs::request(hwnd_bits, st.icon_gen, &st.path, &thumb_asks, (v0, v1), (p0, p1), px);
+    } else {
+        thumbs::retire(st.icon_gen);
+    }
+}
+
+fn icon_band(hwnd: HWND, st: &State) -> (usize, usize) {
+    if st.grouped() {
+        let visible = if st.icon() {
+            let g = icon_geom(hwnd, st);
+            st.flow.prefetch_items(st.scroll_y, g.body_h).0
+        } else {
+            let mut rc = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+            let m = metrics(st.dpi);
+            let page = page_rows((rc.bottom - m.header_h).max(0), m.row_h).max(1);
+            st.flow.detail_items(st.top, page).0
+        };
+        return match (visible.first(), visible.last()) {
+            (Some(&start), Some(&end)) => (start, end.saturating_add(1)),
+            _ => (0, 0),
+        };
+    }
+    if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, st.rows.len());
+        return (range.start, range.end);
+    }
+    let m = metrics(st.dpi);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let body = (rc.bottom - m.header_h).max(0);
+    visible_band(st.top, body, m.row_h, st.rows.len())
+}
+
+fn icon_edge(st: &State) -> u32 {
+    if st.icon() { px_icon(st) } else { icons::icon_px(st.dpi) }
+}
+
+fn px_icon(st: &State) -> u32 {
+    crate::px(st.dpi, st.view.icon_dip()).max(1) as u32
+}
+
+fn icon_at(st: &State, row: usize, px: u32) -> IconState {
+    let Some(model) = st.model.as_ref() else { return IconState::Missing };
+    let Some(index) = st.rows.get(row).copied() else { return IconState::Missing };
+    let index = index as usize;
+    let listing = model.listing();
+    let Some(item) = listing.items().get(index) else { return IconState::Missing };
+    let Some(name) = listing.name(index) else { return IconState::Missing };
+    icons::lookup(&st.path, &name, item.attrs, item.kind == Kind::Link, px)
+}
+
+fn row_icon(dir: &str, name: &str, attrs: u32, link: bool, px: u32) -> IconState {
+    icons::lookup(dir, name, attrs, link, px)
+}
+
+fn apply_icons(hwnd: HWND) {
+    let gen = with_state(hwnd, |st| st.icon_gen).unwrap_or(0);
+    let arrivals = icons::drain(hwnd.0 as isize, gen);
+    if arrivals.is_empty() {
+        return;
+    }
+    let refresh = arrivals.iter().any(|item| item.index < 0);
+    let rows = with_state(hwnd, |st| {
+        if refresh {
+            st.icon_force = true;
+        }
+        let px = icon_edge(st);
+        let (v0, v1) = icon_band(hwnd, st);
+        let mut rows = Vec::new();
+        for row in v0..v1 {
+            let state = icon_at(st, row, px);
+            let hit = arrivals.iter().any(|item| {
+                item.index >= 0 && item.px == px && matches!(state, IconState::Ready(_)) && icons::same_icon(state, item.index, item.overlay)
+            });
+            if hit {
+                rows.push(Some(row));
+            }
+        }
+        rows
+    });
+    if refresh {
+        schedule_icons(hwnd);
+    }
+    if let Some(rows) = rows {
+        if !rows.is_empty() {
+            invalidate_rows(hwnd, &rows, "icon");
+        }
+    }
+}
+
+fn apply_thumbs(hwnd: HWND) {
+    let gen = with_state(hwnd, |st| st.icon_gen).unwrap_or(0);
+    let Some(arrival) = thumbs::drain(hwnd.0 as isize, gen) else {
+        return;
+    };
+    let rows = with_state(hwnd, |st| {
+        if !thumbs::wanted(st.view) {
+            return Vec::new();
+        }
+        let px = icon_edge(st);
+        if arrival.px != px {
+            return Vec::new();
+        }
+        let (v0, v1) = icon_band(hwnd, st);
+        let Some(model) = st.model.as_ref() else { return Vec::new() };
+        let listing = model.listing();
+        let mut rows = Vec::new();
+        for row in v0..v1 {
+            let Some(&index) = st.rows.get(row) else { continue };
+            let index = index as usize;
+            let Some(item) = listing.items().get(index) else { continue };
+            let Some(name) = listing.name(index) else { continue };
+            if thumbs::path_key(&st.path, &name) != arrival.path {
+                continue;
+            }
+            let state = thumbs::lookup(&st.path, &name, item.size, item.written, px, item.is_dir != 0, st.view);
+            if matches!(state, ThumbState::Ready { .. }) {
+                rows.push(Some(row));
+            }
+            break;
+        }
+        rows
+    });
+    if let Some(rows) = rows {
+        if !rows.is_empty() {
+            invalidate_rows(hwnd, &rows, "thumb");
+        }
+    }
+    note_thumbs(hwnd);
+}
+
+fn note_thumbs(hwnd: HWND) {
+    with_state(hwnd, |st| {
+        if st.thumbs_timed || st.t0 == 0 || !(st.complete || st.failed) {
+            return;
+        }
+        if !thumbs::wanted(st.view) || thumbs_ready(hwnd, st) {
+            st.thumbs_timed = true;
+            timing::write_line(st.t0, "thumbs_done");
+        }
+    });
+}
+
+fn thumbs_ready(hwnd: HWND, st: &State) -> bool {
+    if st.rows.is_empty() {
+        return st.complete || st.failed;
+    }
+    let (v0, v1) = icon_band(hwnd, st);
+    if v0 == v1 {
+        return false;
+    }
+    let px = icon_edge(st);
+    let Some(model) = st.model.as_ref() else { return false };
+    let listing = model.listing();
+    (v0..v1).all(|row| {
+        let Some(&index) = st.rows.get(row) else { return true };
+        let index = index as usize;
+        let Some(item) = listing.items().get(index) else { return true };
+        if item.is_dir != 0 {
+            return true;
+        }
+        let Some(name) = listing.name(index) else { return true };
+        matches!(thumbs::lookup(&st.path, &name, item.size, item.written, px, false, st.view), ThumbState::Ready { .. } | ThumbState::None)
+    })
+}
+
+fn note_icons(hwnd: HWND) {
+    with_state(hwnd, |st| {
+        if st.icons_timed || st.t0 == 0 || !(st.complete || st.failed) {
+            return;
+        }
+        if icons_ready(hwnd, st) {
+            st.icons_timed = true;
+            timing::write_line(st.t0, "icons_done");
+        }
+    });
+}
+
+fn icons_ready(hwnd: HWND, st: &State) -> bool {
+    if st.rows.is_empty() {
+        return st.complete || st.failed;
+    }
+    let (v0, v1) = icon_band(hwnd, st);
+    if v0 == v1 {
+        return false;
+    }
+    let px = icon_edge(st);
+    (v0..v1).all(|row| icons::icon_settled(icon_at(st, row, px)))
+}
+
+fn paint(hwnd: HWND) {
+    schedule_icons(hwnd);
+    let Some(rc) = client_box(hwnd) else {
+        counters::note_paint(0);
+        return;
+    };
+    let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+    let kind = unsafe { GetUpdateRgn(hwnd, region, false) };
+    let mut bounds = RECT::default();
+    unsafe { let _ = GetRgnBox(region, &mut bounds); }
+    let mut ps = PAINTSTRUCT::default();
+    let _ = unsafe { BeginPaint(hwnd, &mut ps) };
+    unsafe { let _ = EndPaint(hwnd, &ps); }
+
+    let started = if timing::enabled() { timing::now() } else { 0 };
+    let decided = with_state(hwnd, |st| {
+        let fresh = st.renderer.is_none();
+        let update = if kind.0 == 0 || kind == NULLREGION { px_of(ps.rcPaint) } else { px_of(bounds) };
+        let large = update_covers_most(update, rc.right, rc.bottom);
+        // A blit can invalidate a focus row and the new band. The bounding box of
+        // those two rects looks like the whole client, but the pixels in between
+        // are the ones the copy keeps. Do not promote that to a full paint.
+        let forced = st.paint_all || fresh || kind.0 == 0;
+        let blit = if forced { None } else { st.blit_dy.take() };
+        if blit.is_none() {
+            st.blit_dy = None;
+        }
+        let all = forced || (blit.is_none() && large);
+        let why = if all && (large || fresh) && !st.paint_all { "full" } else if st.paint_why.is_empty() { "expose" } else { st.paint_why };
+        st.paint_all = false;
+        st.paint_why = "";
+        let m = metrics(st.dpi);
+        let header_h = if st.icon() { 0 } else { m.header_h };
+        let header_hit = !st.icon() && update.top < m.header_h && update.bottom > 0;
+        (all, why, blit, header_h, header_hit, update)
+    });
+    let Some((mut all, why, blit, header_h, header_hit, update)) = decided else {
+        unsafe { let _ = DeleteObject(region.into()); }
+        counters::note_paint(0);
+        return;
+    };
+    if let Some(dy) = blit {
+        let copied = with_state(hwnd, |st| st.renderer.as_mut().is_some_and(|renderer| renderer.capture_shift(dy, header_h))).unwrap_or(false);
+        if !copied {
+            // The retained buffer could not move. Draw every visible row instead.
+            all = true;
+        }
+    }
+    let planned = with_state(hwnd, |st| {
+        let m = metrics(st.dpi);
+        let icon = st.icon();
+        let g = icon.then(|| icon_geom(hwnd, st));
+        ensure_flow(hwnd, st);
+        let rows = if st.grouped() && icon {
+            let body = g.as_ref().map(|g| g.body_h).unwrap_or(rc.bottom);
+            let visible = st.flow.items_in_y(st.scroll_y, st.scroll_y.saturating_add(body));
+            if all {
+                visible
+            } else {
+                let cell = g.as_ref().map(|g| (g.grid.cell_w, g.grid.cell_h)).unwrap_or((1, 1));
+                visible.into_iter().filter(|&index| {
+                    let Some((x, y)) = st.flow.item_origin(index) else { return false };
+                    let top = y.saturating_sub(st.scroll_y);
+                    let band = RECT { left: x.max(0), top: top.max(0), right: x.saturating_add(cell.0).min(rc.right), bottom: top.saturating_add(cell.1).min(rc.bottom) };
+                    band.right > band.left && band.bottom > band.top && unsafe { RectInRegion(region, &band).as_bool() }
+                }).collect()
+            }
+        } else if st.grouped() {
+            let count = st.flow.detail_len();
+            if all {
+                let (start, end) = visible_band(st.top, (rc.bottom - m.header_h).max(0), m.row_h, count);
+                (start..end).collect::<Vec<_>>()
+            } else if kind == COMPLEXREGION {
+                visible_rows_in_region(region, st.top, count, &m, rc.right, rc.bottom)
+            } else {
+                rows_touching(&[update], st.top, count, &m, rc.right, rc.bottom)
+            }
+        } else if all {
+            if let Some(g) = g.as_ref() {
+                let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, st.rows.len());
+                (range.start..range.end).collect::<Vec<_>>()
+            } else {
+                let (start, end) = visible_band(st.top, (rc.bottom - m.header_h).max(0), m.row_h, st.rows.len());
+                (start..end).collect::<Vec<_>>()
+            }
+        } else if let Some(g) = g.as_ref() {
+            icon_cells_in_region(region, st.top, &g.grid, g.body_h, rc.right, rc.bottom)
+        } else if kind == COMPLEXREGION {
+            visible_rows_in_region(region, st.top, st.rows.len(), &m, rc.right, rc.bottom)
+        } else {
+            rows_touching(&[update], st.top, st.rows.len(), &m, rc.right, rc.bottom)
+        };
+        let header = !icon && (all || header_hit);
+        let mut clips = Vec::new();
+        if !all {
+            if header {
+                clips.push(PxRect { left: 0, top: 0, right: rc.right, bottom: m.header_h.max(1) });
+            }
+            for &row in &rows {
+                let rect = if st.grouped() && icon {
+                    let cell = g.as_ref().map(|g| (g.grid.cell_w, g.grid.cell_h)).unwrap_or((0, 0));
+                    st.flow.item_origin(row).map(|(x, y)| {
+                        let top = y.saturating_sub(st.scroll_y).saturating_sub(m.inflate);
+                        PxRect { left: x.saturating_sub(m.inflate), top: top.max(0), right: x.saturating_add(cell.0).saturating_add(m.inflate), bottom: y.saturating_sub(st.scroll_y).saturating_add(cell.1).saturating_add(m.inflate) }
+                    })
+                } else if let Some(g) = g.as_ref() {
+                    grid::dirty_rect(row, st.top, &g.grid, rc.right, rc.bottom, m.inflate)
+                } else {
+                    row_invalidate_rect(row, st.top, &m, rc.right, rc.bottom)
+                };
+                if let Some(rect) = rect {
+                    if st.grouped() {
+                        merge_clip(&mut clips, rect);
+                    } else {
+                        clips.push(rect);
+                    }
+                }
+            }
+            if let Some(rect) = st.pointer.band_rect() {
+                clips.push(PxRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom });
+            }
+        }
+        let frame = build_frame(hwnd, st, rc.right, rc.bottom, &rows);
+        (frame, clips, all, header, why, rows.len())
+    });
+    unsafe { let _ = DeleteObject(region.into()); }
+    let Some((frame, clips, full, header, why, drawn)) = planned else {
+        counters::note_paint(0);
+        return;
+    };
+    let colors = frame.colors;
+    let dpi = frame.dpi;
+    let ok = with_state(hwnd, |st| {
+        let ready = st.renderer.as_mut().is_some_and(|renderer| renderer.prepare(hwnd, dpi, &colors, rc.right as u32, rc.bottom as u32));
+        if !ready {
+            st.renderer = Renderer::new(hwnd, dpi, &colors, rc.right as u32, rc.bottom as u32).ok();
+        }
+        let first = !st.timed_draw;
+        if first {
+            timing::mark("begin_draw");
+        }
+        let painted = st.renderer.as_mut().is_some_and(|renderer| renderer.paint(&frame, &clips, header, full));
+        if first {
+            timing::mark_extra("end_draw", &format!("rows={drawn}"));
+            if drawn > 0 {
+                st.timed_draw = true;
+                st.painted_rows = true;
+            } else if st.failed || (st.complete && st.rows.is_empty()) {
+                st.timed_draw = true;
+            }
+        } else if drawn > 0 {
+            st.painted_rows = true;
+        }
+        painted
+    });
+    counters::note_paint(drawn as u64);
+    if timing::enabled() {
+        timing::write_paint(why, drawn, timing::elapsed_us(started, timing::now()));
+    }
+    if ok == Some(false) {
+        with_state(hwnd, |st| st.renderer = None);
+        invalidate_full(hwnd, "device");
+    }
+    note_icons(hwnd);
+    note_thumbs(hwnd);
+}
+
+/// One paint of a grouped scroll. Adjacent row rects become one clip so the body is not redrawn once per row.
+fn merge_clip(clips: &mut Vec<PxRect>, rect: PxRect) {
+    if let Some(last) = clips.last_mut() {
+        let gap = 4;
+        if rect.left <= last.right + gap && last.left <= rect.right + gap && rect.top <= last.bottom + gap && last.top <= rect.bottom + gap {
+            last.left = last.left.min(rect.left);
+            last.top = last.top.min(rect.top);
+            last.right = last.right.max(rect.right);
+            last.bottom = last.bottom.max(rect.bottom);
+            return;
+        }
+    }
+    clips.push(rect);
+}
+
+fn icon_cells_in_region(region: HRGN, top: usize, g: &grid::Grid, body_h: i32, client_w: i32, client_h: i32) -> Vec<usize> {
+    let range = grid::visible_range(top, body_h, g.cell_h, g.columns, g.count);
+    let mut out = Vec::new();
+    for index in range.start..range.end {
+        let Some(rect) = grid::cell_rect(index, top, g, client_w, client_h) else { continue };
+        let band = RECT {
+            left: rect.left.max(0),
+            top: rect.top.max(0),
+            right: rect.right.min(client_w),
+            bottom: rect.bottom.min(client_h),
+        };
+        if band.right <= band.left || band.bottom <= band.top {
+            continue;
+        }
+        if unsafe { RectInRegion(region, &band).as_bool() } {
+            out.push(index);
+        }
+    }
+    out
+}
+
+fn visible_rows_in_region(region: HRGN, top: usize, count: usize, m: &layout::Metrics, client_w: i32, client_h: i32) -> Vec<usize> {
+    let mut rows = Vec::new();
+    for row in top..count {
+        let Some(rect) = row_invalidate_rect(row, top, m, client_w, client_h) else { break };
+        let band = RECT { left: rect.left.max(0), top: rect.top, right: rect.right.min(client_w), bottom: rect.bottom };
+        if unsafe { RectInRegion(region, &band).as_bool() } {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &[usize]) -> Frame {
+    let m = metrics(st.dpi);
+    let focused = unsafe { GetFocus() } == hwnd;
+    let mut rows = Vec::with_capacity(rows_to_draw.len());
+    let mut group_headers = Vec::new();
+    if let Some(model) = st.model.as_ref() {
+        let listing = model.listing();
+        for &row in rows_to_draw {
+            let (list_index, slot, placed, origin_x, origin_y) = if st.grouped() && st.icon() {
+                let Some((x, y)) = st.flow.item_origin(row) else { continue };
+                (row, row, true, x, y.saturating_sub(st.scroll_y))
+            } else if st.grouped() {
+                match st.flow.place_details(row) {
+                    Place::Header(band) => {
+                        if let Some(header) = group_header_paint(st, band, m.header_h + (row as i32 - st.top as i32) * m.row_h, m.row_h) {
+                            group_headers.push(header);
+                        }
+                        continue;
+                    }
+                    Place::Item(index) => (index, row, false, 0, 0),
+                    Place::Miss => continue,
+                }
+            } else if row < st.rows.len() {
+                (row, row, false, 0, 0)
+            } else {
+                continue;
+            };
+            if list_index >= st.rows.len() {
+                continue;
+            }
+            let index = st.rows[list_index] as usize;
+            let item = listing.items().get(index);
+            let dir = item.is_some_and(|item| item.is_dir != 0);
+            let name = listing.name_units(index).unwrap_or_default().to_vec();
+            let written = item.map(|item| item.written).unwrap_or(0);
+            let attrs = item.map(|item| item.attrs).unwrap_or(0);
+            let link = item.is_some_and(|item| item.kind == Kind::Link);
+            let hidden = icons::is_hidden(attrs);
+            let px = icon_edge(st);
+            let file_size = item.map(|item| item.size).unwrap_or(0);
+            let name_text = String::from_utf16_lossy(&name);
+            let icon = row_icon(&st.path, &name_text, attrs, link, px);
+            let (icon_index, icon_overlay, icon_ready) = match icon {
+                IconState::Ready(id) => (id.index, id.overlay, true),
+                _ => (-1, 0, false),
+            };
+            let thumb = thumbs::lookup(&st.path, &name_text, file_size, written, px, dir, st.view);
+            let (thumb_w, thumb_h) = match thumb {
+                ThumbState::Ready { w, h } => (w, h),
+                _ => (0, 0),
+            };
+            let selected = st.rows.get(list_index).is_some_and(|id| st.sel.contains(*id));
+            let is_focus = st.focus == list_index && !st.rows.is_empty();
+            let look = row_look(selected, focused, st.hover == Some(list_index));
+            // The paint brushes use this same look. The call keeps the colour table live.
+            let _ = row_style(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed), look);
+            // Icon cells draw the name only. The date and size strings ask the locale per row.
+            let icon_only = st.icon();
+            rows.push(RowPaint {
+                name,
+                date: if icon_only { String::new() } else { format_filetime(written, None) },
+                kind: if icon_only { String::new() } else { model.type_label(index).to_string() },
+                size: if icon_only { String::new() } else { format_size(file_size, dir, None) },
+                dir,
+                hidden,
+                icon_index,
+                icon_overlay,
+                icon_ready,
+                file_size,
+                written,
+                thumb_w,
+                thumb_h,
+                look,
+                focused: is_focus,
+                focus_live: focused,
+                slot,
+                placed,
+                origin_x,
+                origin_y,
+            });
+        }
+    }
+    if st.grouped() && st.icon() {
+        let client_h = _height.max(0);
+        for band in 0..st.flow.bands.len() {
+            let y = st.flow.header_content_y(band).unwrap_or(0).saturating_sub(st.scroll_y);
+            let h = st.flow.group_h;
+            if y + h <= 0 || y >= client_h {
+                continue;
+            }
+            if let Some(header) = group_header_paint(st, band, y, h) {
+                group_headers.push(header);
+            }
+        }
+    }
+    let empty = if st.failed {
+        Some(crate::tr(crate::Key::CanTOpenThisFolder).to_string())
+    } else if st.complete && st.rows.is_empty() {
+        Some(crate::tr(crate::Key::FolderEmpty).to_string())
+    } else {
+        None
+    };
+    let icon_view = st.icon();
+    let g = icon_view.then(|| grid::layout(st.view, st.dpi, width, st.rows.len()));
+    Frame {
+        rows,
+        view_top: st.top,
+        widths: st.widths,
+        scroll_x: if icon_view { 0 } else { st.scroll_x },
+        header_h: if icon_view { 0 } else { m.header_h },
+        row_h: g.as_ref().map(|g| g.cell_h).unwrap_or(m.row_h),
+        radius: m.radius,
+        icon: g.as_ref().map(|g| g.icon).unwrap_or(m.icon),
+        icon_gap: m.icon_gap,
+        pad_x: m.pad_x,
+        client_w: width,
+        icon_view,
+        columns: g.as_ref().map(|g| g.columns).unwrap_or(1),
+        cell_w: g.as_ref().map(|g| g.cell_w).unwrap_or(0),
+        label_lines: g.as_ref().map(|g| g.lines).unwrap_or(1),
+        colors: list_colors(crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed)),
+        sort: st.sort,
+        headers: header_texts(),
+        empty,
+        dpi: st.dpi,
+        folder: st.path.clone(),
+        group_headers,
+        grouped: st.grouped(),
+        band: st.pointer.band_rect().map(|rect| PxRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }),
+    }
+}
+
+fn group_header_paint(st: &State, band: usize, y: i32, h: i32) -> Option<GroupHeaderPaint> {
+    let item = st.flow.bands.get(band)?;
+    Some(GroupHeaderPaint {
+        text: group::header_text(&item.name, item.count),
+        collapsed: item.collapsed,
+        hot: st.hot_group == Some(band),
+        focused: false,
+        y,
+        h,
+    })
+}
+
+fn header_texts() -> [String; 4] {
+    [
+        crate::tr(crate::Key::Name).to_string(),
+        crate::tr(crate::Key::DateModified).to_string(),
+        crate::tr(crate::Key::ListColType).to_string(),
+        crate::tr(crate::Key::Size).to_string(),
+    ]
+}
+
+/// One column row the test channel can read. Text matches what paint draws.
+pub(crate) struct ChannelRow {
+    pub index: usize,
+    pub name: String,
+    pub date: String,
+    pub kind: String,
+    pub size: String,
+    pub folder: bool,
+    pub row: usize,
+    pub col: usize,
+    /// `icon`, `placeholder`, or `thumbnail`. What this cell is drawing.
+    pub show: String,
+}
+
+/// Snapshot of one drawn list. `None` from [`channel_view`] means the hwnd is not ours.
+pub(crate) struct ChannelView {
+    pub path: String,
+    pub focus: usize,
+    pub focus_name: String,
+    pub top: usize,
+    pub total: usize,
+    pub visible_start: usize,
+    pub visible_end: usize,
+    pub rows: Vec<ChannelRow>,
+    pub painted: bool,
+    pub listing_complete: bool,
+    pub types_ready: bool,
+    pub failed: bool,
+    pub dpi: i32,
+    pub row_h: i32,
+    pub header_h: i32,
+    pub widths: [i32; 4],
+    /// `details`, `small`, `medium`, `large`, or `extra`.
+    pub mode: String,
+    pub cell_w: i32,
+    pub cell_h: i32,
+    pub icon_px: i32,
+    /// Grid columns. Details is 1: each row is one cell.
+    pub grid_columns: usize,
+}
+
+impl ChannelView {
+    pub(crate) fn ready(&self) -> bool {
+        self.painted && self.listing_complete
+    }
+
+    pub(crate) fn focus_shown(&self) -> bool {
+        self.total > 0 && !self.failed
+    }
+}
+
+pub(crate) enum ChannelScroll {
+    Delta(i32),
+    Index(usize),
+    Name(String),
+}
+
+pub(crate) enum ChannelPick {
+    Index(usize),
+    Name(String),
+}
+
+pub(crate) fn list_hwnd(pane: usize) -> HWND {
+    native_hwnd(pane)
+}
+
+/// Client point for a harness click. `empty` is above the window, which hit-tests as no row.
+/// A client point that hit-tests as empty space, for the folder background menu.
+pub(crate) fn channel_menu_point(hwnd: HWND) -> Option<(i32, i32)> {
+    with_state(hwnd, |st| background_client(hwnd, st))
+}
+
+pub(crate) fn channel_point(hwnd: HWND, index: Option<i64>, empty: bool) -> std::result::Result<(i32, i32), String> {
+    let found = with_state(hwnd, |st| {
+        if empty {
+            return Ok((4, -1));
+        }
+        let Some(index) = index else { return Err("click needs an index".to_string()) };
+        if index < 0 || index as usize >= st.rows.len() {
+            return Err(format!("row {index} is outside 0..{}", st.rows.len()));
+        }
+        let view = index as usize;
+        reveal_view(hwnd, st, view);
+        item_center(hwnd, st, view).ok_or_else(|| "the row has no cell".to_string())
+    });
+    found.ok_or_else(|| "native list is not showing".to_string())?
+}
+
+fn item_center(hwnd: HWND, st: &State, index: usize) -> Option<(i32, i32)> {
+    let (width, height) = client_size(hwnd);
+    if st.grouped() && st.icon() {
+        let (x, y) = st.flow.item_origin(index)?;
+        let g = icon_geom(hwnd, st);
+        let top = y.saturating_sub(st.scroll_y);
+        return Some((x + g.grid.cell_w / 2, top + g.grid.cell_h / 2));
+    }
+    if st.icon() {
+        let g = icon_geom(hwnd, st);
+        let rect = grid::cell_rect(index, st.top, &g.grid, width, height)?;
+        return Some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2));
+    }
+    let m = metrics(st.dpi);
+    let visual = if st.grouped() { st.flow.detail_row_of_item(index).unwrap_or(index) } else { index };
+    let y = m.header_h + (visual as i32 - st.top as i32) * m.row_h + m.row_h / 2;
+    Some((m.pad_x + m.icon, y))
+}
+
+pub(crate) fn name_selected(pane: usize, name: &str) -> Option<bool> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| {
+        let model = st.model.as_ref()?;
+        let listing = model.listing();
+        let view = st.rows.iter().position(|id| listing.name(*id as usize).is_some_and(|row| row.eq_ignore_ascii_case(name)))?;
+        Some(row_selected(st, view))
+    })
+    .flatten()
+}
+
+/// Paint anything the list already invalidated, so a query matches the window.
+pub(crate) fn flush_list(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe { let _ = UpdateWindow(hwnd); }
+}
+
+pub(crate) fn channel_mode(hwnd: HWND, name: &str) -> std::result::Result<ChannelView, String> {
+    let mode = grid::parse(name).ok_or_else(|| "view mode must be details, small, medium, large, or extra".to_string())?;
+    if with_state(hwnd, |_| ()).is_none() {
+        return Err("native list is not showing".to_string());
+    }
+    apply_mode(hwnd, mode);
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+pub(crate) fn channel_view(hwnd: HWND) -> Option<ChannelView> {
+    with_state(hwnd, |st| {
+        ensure_flow(hwnd, st);
+        view_of(hwnd, st)
+    })
+}
+
+/// Same path as a double-click or Enter: `index` is a filtered row.
+pub(crate) fn channel_open(hwnd: HWND, index: usize) -> std::result::Result<ChannelView, String> {
+    let count = with_state(hwnd, |st| st.rows.len()).ok_or_else(|| "native list is not showing".to_string())?;
+    if count == 0 || index >= count {
+        return Err(format!("row {index} is outside 0..{count}"));
+    }
+    activate_row(hwnd, index, true);
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+/// Same path as Backspace and Alt+Up.
+pub(crate) fn channel_up(hwnd: HWND) -> std::result::Result<ChannelView, String> {
+    let pane = with_state(hwnd, |st| st.pane).ok_or_else(|| "native list is not showing".to_string())?;
+    unsafe { go_parent(pane) };
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+pub(crate) fn pane_group(pane: usize) -> GroupSpec {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| st.group).unwrap_or_default()
+}
+
+pub(crate) fn set_pane_group(pane: usize, spec: GroupSpec) -> bool {
+    let hwnd = native_hwnd(pane);
+    let ok = with_state(hwnd, |st| {
+        let focus = st.rows.get(st.focus).copied();
+        st.group = spec;
+        apply_group(st, focus);
+        st.flow.cell_w = 0;
+        ensure_flow(hwnd, st);
+        if st.grouped() {
+            if st.icon() {
+                let g = icon_geom(hwnd, st);
+                st.scroll_y = st.flow.reveal_scroll(st.focus, 0, g.body_h);
+            } else {
+                let page = body_page(hwnd, st.dpi);
+                let visual = st.flow.detail_row_of_item(st.focus).unwrap_or(0);
+                st.top = layout::reveal(visual, visual, page, st.flow.detail_len());
+            }
+        }
+        true
+    })
+    .unwrap_or(false);
+    if ok {
+        invalidate_full(hwnd, "group");
+        sync_bars(hwnd);
+        schedule_icons(hwnd);
+    }
+    ok
+}
+
+pub(crate) fn toggle_pane_group(pane: usize, id: &str) -> bool {
+    let hwnd = native_hwnd(pane);
+    let y = with_state(hwnd, |st| {
+        let band = st.flow.bands.iter().position(|band| band.id == id)?;
+        group::toggle_collapsed(&mut st.collapsed, st.group.key, id);
+        relayout_group(hwnd, st);
+        st.icon_gen = st.icon_gen.wrapping_add(1).max(1);
+        icons::retire(st.icon_gen);
+        thumbs::retire(st.icon_gen);
+        st.icon_force = true;
+        Some(group_client_y(hwnd, st, band))
+    })
+    .flatten();
+    let Some(y) = y else { return false };
+    invalidate_below(hwnd, y);
+    sync_bars(hwnd);
+    schedule_icons(hwnd);
+    true
+}
+
+pub(crate) fn channel_group(hwnd: HWND, text: &str) -> std::result::Result<ChannelView, String> {
+    let spec = group::parse_spec(text).ok_or_else(|| format!("group key must be none, name, date, type, or size ({text})"))?;
+    let pane = with_state(hwnd, |st| st.pane).ok_or_else(|| "native list is not showing".to_string())?;
+    if !set_pane_group(pane, spec) {
+        return Err("native list is not showing".to_string());
+    }
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
+    with_state(hwnd, |st| {
+        ensure_flow(hwnd, st);
+        let view = view_of(hwnd, st);
+        let mut rows = Vec::new();
+        if st.grouped() && !st.icon() {
+            let m = metrics(st.dpi);
+            let mut rc = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+            let (start, end) = on_screen(st.top, (rc.bottom - m.header_h).max(0), m.row_h, st.flow.detail_len());
+            for visual in start..end {
+                match st.flow.place_details(visual) {
+                    Place::Header(band) => {
+                        if let Some(item) = st.flow.bands.get(band) {
+                            rows.push(serde_json::json!({"kind": "header", "id": item.id, "name": item.name, "count": item.count, "collapsed": item.collapsed, "row": visual}));
+                        }
+                    }
+                    Place::Item(index) => {
+                        if let Some(line) = state_item(st, index) {
+                            rows.push(line);
+                        }
+                    }
+                    Place::Miss => {}
+                }
+            }
+        } else if st.grouped() {
+            let mut rc = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+            for (band, item) in st.flow.bands.iter().enumerate() {
+                let y = st.flow.header_content_y(band).unwrap_or(0).saturating_sub(st.scroll_y);
+                if y + st.flow.group_h > 0 && y < rc.bottom {
+                    rows.push(serde_json::json!({"kind": "header", "id": item.id, "name": item.name, "count": item.count, "collapsed": item.collapsed, "y": y}));
+                }
+            }
+            for row in &view.rows {
+                rows.push(serde_json::json!({"kind": "item", "index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder, "row": row.row, "col": row.col, "show": row.show}));
+            }
+        } else {
+            for row in &view.rows {
+                rows.push(serde_json::json!({"kind": "item", "index": row.index, "name": row.name, "date": row.date, "type": row.kind, "size": row.size, "folder": row.folder, "row": row.row, "col": row.col, "show": row.show}));
+            }
+        }
+        let groups: Vec<_> = st.flow.bands.iter().map(|band| serde_json::json!({"id": band.id, "name": band.name, "count": band.count, "collapsed": band.collapsed})).collect();
+        let focused = view.total > 0 && !view.failed;
+        let page = page_capacity(hwnd, st);
+        let fits = st.rows.len() <= page;
+        let mut bar = scroll_info(st.top as i32, st.rows.len() as i32, page as u32);
+        bar.fMask = SIF_POS | SIF_RANGE | SIF_PAGE;
+        unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut bar); }
+        serde_json::json!({
+            "path": view.path,
+            "focus": if focused { serde_json::json!(view.focus) } else { serde_json::Value::Null },
+            "focus_name": if focused { serde_json::json!(view.focus_name) } else { serde_json::Value::Null },
+            "top": view.top,
+            "total": view.total,
+            "fits": fits,
+            "scroll_pos": bar.nPos,
+            "scroll_max": bar.nMax,
+            "scroll_page": bar.nPage,
+            "scroll_y": st.scroll_y,
+            "group": st.group.key.as_str(),
+            "order": st.group.dir.as_str(),
+            "build_us": st.group_us,
+            "groups": groups,
+            "rows": rows,
+            "watch": watch_state(st),
+            "selected": st.sel.count_order(&st.rows),
+            "selected_listing": st.sel.count_listing(),
+            "selected_names": selected_names(st, 50),
+            "anchor": anchor_view(st).map(|index| serde_json::json!(index)).unwrap_or(serde_json::Value::Null),
+            "anchor_name": anchor_name(st).map(|name| serde_json::json!(name)).unwrap_or(serde_json::Value::Null),
+            "menu": crate::context_menu_state(),
+            "rename": rename_state(hwnd),
+        })
+    })
+}
+
+fn state_item(st: &State, index: usize) -> Option<serde_json::Value> {
+    let model = st.model.as_ref()?;
+    let listing = model.listing();
+    let item_index = *st.rows.get(index)? as usize;
+    let item = listing.items().get(item_index);
+    let folder = item.is_some_and(|item| item.is_dir != 0);
+    let name = listing.name(item_index).unwrap_or_default();
+    Some(serde_json::json!({
+        "kind": "item",
+        "index": index,
+        "name": name,
+        "date": format_filetime(item.map(|item| item.written).unwrap_or(0), None),
+        "type": model.type_label(item_index),
+        "size": format_size(item.map(|item| item.size).unwrap_or(0), folder, None),
+        "folder": folder,
+    }))
+}
+
+pub(crate) fn channel_toggle_group(hwnd: HWND, id: &str) -> std::result::Result<ChannelView, String> {
+    let pane = with_state(hwnd, |st| st.pane).ok_or_else(|| "native list is not showing".to_string())?;
+    if !toggle_pane_group(pane, id) {
+        return Err(format!("no group {id}"));
+    }
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+pub(crate) fn channel_scroll(hwnd: HWND, how: ChannelScroll) -> std::result::Result<ChannelView, String> {
+    let page = with_state(hwnd, |st| body_page(hwnd, st.dpi)).ok_or_else(|| "native list is not showing".to_string())?;
+    let moved = with_state(hwnd, |st| {
+        let old_top = st.top;
+        let old_focus = st.focus;
+        let old_y = st.scroll_y;
+        if st.grouped() {
+            ensure_flow(hwnd, st);
+            match &how {
+                ChannelScroll::Delta(delta) => {
+                    if st.icon() {
+                        let g = icon_geom(hwnd, st);
+                        scroll_icon(st, *delta, &g);
+                    } else {
+                        scroll_rows(st, *delta, page);
+                    }
+                }
+                ChannelScroll::Index(index) => {
+                    if st.rows.is_empty() || *index >= st.rows.len() {
+                        return Err(format!("row {index} is outside 0..{}", st.rows.len()));
+                    }
+                    st.focus = *index;
+                    if st.icon() {
+                        let g = icon_geom(hwnd, st);
+                        st.scroll_y = st.flow.reveal_scroll(*index, st.scroll_y, g.body_h);
+                    } else {
+                        let visual = st.flow.detail_row_of_item(*index).unwrap_or(0);
+                        st.top = layout::reveal(visual, st.top, page, st.flow.detail_len());
+                    }
+                }
+                ChannelScroll::Name(name) => {
+                    let index = find_name(st, name).ok_or_else(|| format!("no row named {name}"))?;
+                    st.focus = index;
+                    if st.icon() {
+                        let g = icon_geom(hwnd, st);
+                        st.scroll_y = st.flow.reveal_scroll(index, st.scroll_y, g.body_h);
+                    } else {
+                        let visual = st.flow.detail_row_of_item(index).unwrap_or(0);
+                        st.top = layout::reveal(visual, st.top, page, st.flow.detail_len());
+                    }
+                }
+            }
+            return Ok((old_top, old_focus, old_y));
+        }
+        let count = st.rows.len();
+        let next = match &how {
+            ChannelScroll::Delta(delta) => {
+                if st.icon() {
+                    let g = icon_geom(hwnd, st);
+                    let columns = g.grid.columns.max(1);
+                    let row = old_top / columns;
+                    let moved = if *delta < 0 { row.saturating_sub((-*delta) as usize) } else { row.saturating_add(*delta as usize) };
+                    grid::clamp_top(moved.saturating_mul(columns), count, columns, g.page_rows)
+                } else if *delta < 0 {
+                    st.top.saturating_sub((-*delta) as usize)
+                } else {
+                    st.top.saturating_add(*delta as usize)
+                }
+            }
+            ChannelScroll::Index(index) => {
+                if count == 0 || *index >= count {
+                    return Err(format!("row {index} is outside 0..{count}"));
+                }
+                *index
+            }
+            ChannelScroll::Name(name) => find_name(st, name).ok_or_else(|| format!("no row named {name}"))?,
+        };
+        st.top = if st.icon() {
+            match &how {
+                ChannelScroll::Delta(_) => next,
+                _ => {
+                    let g = icon_geom(hwnd, st);
+                    grid::top_for_focus(next, count, g.grid.columns, g.page_rows)
+                }
+            }
+        } else {
+            clamp_top(next, count, page)
+        };
+        st.anchor = st.rows.get(st.top).copied();
+        Ok((old_top, old_focus, old_y))
+    });
+    let (old_top, old_focus, old_y) = moved.ok_or_else(|| "native list is not showing".to_string())??;
+    finish_scroll(hwnd, old_top, old_focus, old_y);
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+pub(crate) fn channel_focus(hwnd: HWND, how: ChannelPick) -> std::result::Result<ChannelView, String> {
+    let page = with_state(hwnd, |st| body_page(hwnd, st.dpi)).ok_or_else(|| "native list is not showing".to_string())?;
+    let moved = with_state(hwnd, |st| {
+        let count = st.rows.len();
+        let index = match &how {
+            ChannelPick::Index(index) => {
+                if count == 0 || *index >= count {
+                    return Err(format!("row {index} is outside 0..{count}"));
+                }
+                *index
+            }
+            ChannelPick::Name(name) => find_name(st, name).ok_or_else(|| format!("no row named {name}"))?,
+        };
+        let old = st.focus;
+        let old_top = st.top;
+        let old_y = st.scroll_y;
+        st.focus = index;
+        if st.grouped() {
+            ensure_flow(hwnd, st);
+            if st.icon() {
+                let g = icon_geom(hwnd, st);
+                st.scroll_y = st.flow.reveal_scroll(st.focus, st.scroll_y, g.body_h);
+            } else {
+                let visual = st.flow.detail_row_of_item(st.focus).unwrap_or(0);
+                st.top = layout::reveal(visual, st.top, page, st.flow.detail_len());
+            }
+        } else {
+            st.top = if st.icon() {
+                let g = icon_geom(hwnd, st);
+                grid::reveal_top(st.focus, st.top, count, g.grid.columns, g.page_rows)
+            } else {
+                layout::reveal(st.focus, st.top, page, count)
+            };
+        }
+        st.anchor = st.rows.get(st.top).copied();
+        Ok((old, index, old_top, st.top, old_y))
+    });
+    let (old, _index, old_top, _top, old_y) = moved.ok_or_else(|| "native list is not showing".to_string())??;
+    finish_scroll(hwnd, old_top, old, old_y);
+    flush_list(hwnd);
+    channel_view(hwnd).ok_or_else(|| "native list is not showing".to_string())
+}
+
+fn find_name(st: &State, name: &str) -> Option<usize> {
+    let model = st.model.as_ref()?;
+    let listing = model.listing();
+    st.rows.iter().position(|&index| listing.name(index as usize).is_some_and(|row| row.eq_ignore_ascii_case(name)))
+}
+
+fn on_screen(top: usize, body_h: i32, row_h: i32, count: usize) -> (usize, usize) {
+    if count == 0 || row_h <= 0 || body_h <= 0 {
+        let start = top.min(count);
+        return (start, start);
+    }
+    let shown = (body_h as usize).div_ceil(row_h as usize);
+    let start = top.min(count);
+    (start, start.saturating_add(shown).min(count))
+}
+
+fn view_of(hwnd: HWND, st: &State) -> ChannelView {
+    let m = metrics(st.dpi);
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let icon = st.icon();
+    let g = icon.then(|| icon_geom(hwnd, st));
+    let (start, end, cell_w, cell_h, icon_px, columns, header_h, row_h) = if let Some(g) = g.as_ref() {
+        let range = grid::visible_range(st.top, g.body_h, g.grid.cell_h, g.grid.columns, st.rows.len());
+        (range.start, range.end, g.grid.cell_w, g.grid.cell_h, g.grid.icon, g.grid.columns, 0, g.grid.cell_h)
+    } else {
+        let body_h = (rc.bottom - m.header_h).max(0);
+        let (start, end) = on_screen(st.top, body_h, m.row_h, st.rows.len());
+        (start, end, rc.right.max(0), m.row_h, icons::icon_px(st.dpi) as i32, 1, m.header_h, m.row_h)
+    };
+    let slots: Vec<usize> = if st.grouped() {
+        if icon {
+            let body = g.as_ref().map(|item| item.body_h).unwrap_or(rc.bottom.max(0));
+            st.flow.items_in_y(st.scroll_y, st.scroll_y.saturating_add(body))
+        } else {
+            let page = (end.saturating_sub(start)).max(1);
+            st.flow.detail_items(st.top, page).0
+        }
+    } else {
+        (start..end).collect()
+    };
+    let mut rows = Vec::new();
+    if let Some(model) = st.model.as_ref() {
+        let listing = model.listing();
+        for row in slots {
+            let Some(&index) = st.rows.get(row) else { continue };
+            let index = index as usize;
+            let item = listing.items().get(index);
+            let folder = item.is_some_and(|item| item.is_dir != 0);
+            let name = listing.name(index).unwrap_or_default();
+            let written = item.map(|item| item.written).unwrap_or(0);
+            let (cell_row, cell_col) = if columns <= 1 { (row, 0) } else { grid::cell_of(row, columns) };
+            let file_size = item.map(|item| item.size).unwrap_or(0);
+            let px = icon_edge(st);
+            let link = item.is_some_and(|item| item.kind == Kind::Link);
+            let attrs = item.map(|item| item.attrs).unwrap_or(0);
+            let icon = row_icon(&st.path, &name, attrs, link, px);
+            let thumb = thumbs::lookup(&st.path, &name, file_size, written, px, folder, st.view);
+            let show = thumbs::cell_face(matches!(icon, IconState::Ready(_)), thumb).to_string();
+            rows.push(ChannelRow {
+                index: row,
+                name,
+                date: format_filetime(written, None),
+                kind: model.type_label(index).to_string(),
+                size: format_size(file_size, folder, None),
+                folder,
+                row: cell_row,
+                col: cell_col,
+                show,
+            });
+            if rows.len() == 4096 {
+                break;
+            }
+        }
+    }
+    let focus_name = if st.rows.is_empty() {
+        String::new()
+    } else {
+        st.model.as_ref().and_then(|model| st.rows.get(st.focus).and_then(|&index| model.listing().name(index as usize))).unwrap_or_default()
+    };
+    let types_ready = st.failed || st.rows.is_empty() || st.model.as_ref().is_some_and(|model| model.types_ready());
+    let painted = st.painted_rows || st.timed_draw;
+    let listing_complete = st.failed || (st.complete && types_ready);
+    ChannelView {
+        path: st.path.clone(),
+        focus: st.focus,
+        focus_name,
+        top: st.top,
+        total: st.rows.len(),
+        visible_start: start,
+        visible_end: end,
+        rows,
+        painted,
+        listing_complete,
+        types_ready,
+        failed: st.failed,
+        dpi: st.dpi,
+        row_h,
+        header_h,
+        widths: st.widths,
+        mode: st.view.name().to_string(),
+        cell_w,
+        cell_h,
+        icon_px,
+        grid_columns: columns,
+    }
+}
+
+fn watch_state(st: &State) -> serde_json::Value {
+    let stats = st.watch.stats();
+    serde_json::json!({
+        "path": stats.path,
+        "watching": stats.watching,
+        "events": stats.events,
+        "batches": stats.batches,
+        "relists": stats.relists,
+        "pending": stats.pending,
+        "shell": stats.shell,
+    })
+}
+
+fn on_watch(hwnd: HWND) {
+    let mut climb = false;
+    let mut relist = false;
+    let mut kick = false;
+    with_state(hwnd, |st| {
+        for note in st.watch.take_notes() {
+            if note.generation != st.watch.generation() || note.epoch != st.watch.epoch() {
+                continue;
+            }
+            match note.body {
+                watch::ReadyBody::Quiet => {
+                    st.watch.note_batch();
+                    st.watch.set_applying(false);
+                }
+                watch::ReadyBody::Relist => {
+                    st.watch.set_applying(false);
+                    relist = true;
+                }
+                watch::ReadyBody::Model { model, change, sort, filter } => {
+                    st.watch.note_batch();
+                    st.watch.set_applying(false);
+                    if sort != st.sort || filter != st.filter {
+                        st.queued = Some(std::sync::Arc::new(watch::listing_from(&change.rows)));
+                        kick = true;
+                    } else {
+                        let paint = install_kept(hwnd, st, model, Some(change));
+                        st.watch.store_paint(paint);
+                        st.complete = true;
+                        st.listing_done = true;
+                        st.failed = false;
+                    }
+                }
+            }
+        }
+        for batch in st.watch.drain_incoming() {
+            if batch.generation != st.watch.generation() {
+                st.watch.ack();
+                continue;
+            }
+            st.watch.ack();
+            if batch.gone {
+                climb = true;
+                break;
+            }
+            if relist || st.watch.relisting() {
+                if !batch.relist {
+                    st.watch.enqueue(batch);
+                }
+                continue;
+            }
+            if batch.relist {
+                relist = true;
+                continue;
+            }
+            if st.watch.applying() || st.model.is_none() {
+                st.watch.enqueue(batch);
+                continue;
+            }
+            begin_apply(hwnd, st, batch.events);
+        }
+    });
+    if climb {
+        climb_away(hwnd);
+        return;
+    }
+    let paint = with_state(hwnd, |st| st.watch.take_paint()).flatten();
+    if let Some(paint) = paint {
+        present_delta(hwnd, paint);
+    }
+    if kick {
+        kick_model(hwnd);
+    }
+    if relist {
+        begin_relist(hwnd);
+        return;
+    }
+    pump_watch(hwnd);
+}
+
+fn on_watch_shell(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+    let watched = with_state(hwnd, |st| st.path.clone()).unwrap_or_default();
+    if unsafe { watch::shell_effect(wp, lp, &watched) } == delta::ShellEffect::Climb {
+        climb_away(hwnd);
+    }
+}
+
+fn pump_watch(hwnd: HWND) {
+    let mut relist = false;
+    let mut climb = false;
+    with_state(hwnd, |st| {
+        if st.watch.applying() || st.watch.relisting() {
+            return;
+        }
+        while let Some(batch) = st.watch.pop_queued() {
+            if batch.generation != st.watch.generation() {
+                continue;
+            }
+            if batch.gone {
+                climb = true;
+                return;
+            }
+            if batch.relist {
+                relist = true;
+                return;
+            }
+            if st.model.is_none() {
+                st.watch.defer(batch);
+                return;
+            }
+            begin_apply(hwnd, st, batch.events);
+            return;
+        }
+    });
+    if climb {
+        climb_away(hwnd);
+    } else if relist {
+        begin_relist(hwnd);
+    }
+}
+
+fn begin_apply(hwnd: HWND, st: &mut State, events: Vec<delta::DirEvent>) {
+    let Some(model) = st.model.as_ref() else {
+        st.watch.defer(watch::Incoming { generation: st.watch.generation(), relist: false, gone: false, events });
+        return;
+    };
+    let rows = watch::records_of(model.listing());
+    let sort = st.sort;
+    let filter = st.filter.clone();
+    let generation = st.watch.generation();
+    let epoch = st.watch.bump_epoch();
+    let dir = st.path.clone();
+    st.watch.set_applying(true);
+    watch::spawn_apply(dir, rows, events, sort, filter, generation, epoch, hwnd.0 as isize, st.watch.apply_slot());
+}
+
+fn begin_relist(hwnd: HWND) {
+    let job = with_state(hwnd, |st| {
+        let path = st.path.clone();
+        if path.is_empty() {
+            st.watch.set_applying(false);
+            return None;
+        }
+        st.watch.restart(hwnd, &path);
+        st.watch.mark_relisting();
+        st.listing_done = false;
+        st.inflight = None;
+        st.pending = false;
+        st.queued = None;
+        let generation = st.generation.bump();
+        Some(crate::pane::native::enumerate::ListingRequest {
+            dir: PathBuf::from(path),
+            generation,
+            token: st.generation.token(),
+            hwnd: hwnd.0 as isize,
+            msg: WM_NATIVE_ENUM,
+            slot: Arc::clone(&st.enum_slot),
+            timing: StreamTiming::standard(),
+            limits: ReadLimits::standard(),
+            t0: st.t0,
+            #[cfg(test)]
+            on_item: None,
+        })
+    });
+    if let Some(job) = job.flatten() {
+        let _ = crate::pane::native::enumerate::request_listing(job);
+    }
+}
+
+fn install_kept(hwnd: HWND, st: &mut State, model: ListModel, carried: Option<delta::Change>) -> watch::DeltaPaint {
+    let old_names = row_names(st);
+    let old_scroll = st.top;
+    let focus_name = focus_name_of(st);
+    let top_name = top_anchor_name(st);
+    let grouped = st.grouped();
+    let icon = st.icon();
+    let screen = if grouped && icon { item_screen(st, &top_name) } else { 0 };
+    let visual_off = if grouped && !icon { visual_offset(st, &top_name) } else { 0 };
+    let old_recs = st.model.as_ref().map(|model| watch::records_of(model.listing())).unwrap_or_default();
+    let old_listing = listing_names(st);
+    st.model = Some(model);
+    let new_recs = st.model.as_ref().map(|model| watch::records_of(model.listing())).unwrap_or_default();
+    let (refresh, dropped, renames) = match carried {
+        Some(change) => (change.refresh, change.dropped, change.renames),
+        None => delta::diff_records(&old_recs, &new_recs),
+    };
+    let new_listing = listing_names(st);
+    st.sel = st.sel.remap(&old_listing, &new_listing, &renames);
+    rebuild_rows(st);
+    let new_names = row_names(st);
+    let (focus_i, top_i) = delta::place(&old_names, &new_names, &focus_name, &top_name, &renames);
+    let page = page_capacity(hwnd, st);
+    let new_item_top = if st.rows.is_empty() {
+        st.focus = 0;
+        st.top = 0;
+        st.scroll_y = 0;
+        0
+    } else {
+        st.focus = focus_i.min(st.rows.len() - 1);
+        let anchor = top_i.min(st.rows.len() - 1);
+        if grouped && icon {
+            ensure_flow(hwnd, st);
+            let g = icon_geom(hwnd, st);
+            if st.flow.content_h() <= g.body_h {
+                st.scroll_y = 0;
+                st.top = 0;
+            } else if let Some((_, y)) = st.flow.item_origin(anchor) {
+                st.scroll_y = group::clamp_scroll(y.saturating_sub(screen), st.flow.content_h(), g.body_h);
+                st.top = anchor;
+            }
+        } else if grouped {
+            ensure_flow(hwnd, st);
+            let visual = st.flow.detail_row_of_item(anchor).unwrap_or(0);
+            st.top = delta::scroll_offset(st.flow.detail_len(), visual.saturating_sub(visual_off), page);
+        } else {
+            // One offset for the rows and the scrollbar. A list that fits starts at 0.
+            st.top = delta::scroll_offset(st.rows.len(), anchor, page);
+            st.scroll_y = 0;
+        }
+        let anchor_at = if grouped { anchor } else { st.top };
+        if let Some(row) = st.rows.get(anchor_at) {
+            st.anchor = Some(*row);
+        }
+        st.top
+    };
+    let plan = delta::paint_plan(&old_names, &new_names, old_scroll, new_item_top, page, &refresh);
+    let mut full = plan.full;
+    let mut rows = plan.rows;
+    if grouped && (full || !rows.is_empty()) {
+        full = true;
+        rows.clear();
+    }
+    watch::DeltaPaint { full, rows, refresh, dropped, path: st.path.clone() }
+}
+
+fn row_names(st: &State) -> Vec<String> {
+    let Some(model) = st.model.as_ref() else { return Vec::new() };
+    st.rows.iter().filter_map(|&index| model.listing().name(index as usize)).collect()
+}
+
+fn top_anchor_name(st: &State) -> String {
+    if st.rows.is_empty() {
+        return String::new();
+    }
+    let index = if st.grouped() && !st.icon() {
+        let mut found = None;
+        let end = st.flow.detail_len().max(st.top.saturating_add(1));
+        for visual in st.top..end {
+            if let Place::Item(item) = st.flow.place_details(visual) {
+                found = Some(item);
+                break;
+            }
+        }
+        found.unwrap_or(st.top.min(st.rows.len() - 1))
+    } else if st.grouped() && st.icon() {
+        let h = st.flow.cell_h.max(1);
+        st.flow.items_in_y(st.scroll_y, st.scroll_y.saturating_add(h)).first().copied().unwrap_or(st.focus.min(st.rows.len() - 1))
+    } else {
+        st.top.min(st.rows.len() - 1)
+    };
+    st.model.as_ref().and_then(|model| st.rows.get(index).and_then(|&row| model.listing().name(row as usize))).unwrap_or_default()
+}
+
+fn visual_offset(st: &State, name: &str) -> usize {
+    let Some(item) = find_name(st, name) else { return 0 };
+    st.flow.detail_row_of_item(item).unwrap_or(st.top).saturating_sub(st.top)
+}
+
+fn item_screen(st: &State, name: &str) -> i32 {
+    let Some(item) = find_name(st, name) else { return 0 };
+    let Some((_, y)) = st.flow.item_origin(item) else { return 0 };
+    y - st.scroll_y
+}
+
+/// How many rows or cells fit in the body. This does not depend on the scroll offset.
+fn page_capacity(hwnd: HWND, st: &State) -> usize {
+    if st.icon() {
+        let g = icon_geom(hwnd, st);
+        g.page_rows.saturating_mul(g.grid.columns.max(1)).max(1)
+    } else {
+        body_page(hwnd, st.dpi).max(1)
+    }
+}
+
+fn present_delta(hwnd: HWND, paint: watch::DeltaPaint) {
+    icons::forget(&paint.path, &paint.dropped);
+    icons::forget(&paint.path, &paint.refresh);
+    thumbs::forget(&paint.path, &paint.dropped);
+    if paint.full {
+        invalidate_full(hwnd, "data");
+    } else if !paint.rows.is_empty() {
+        let rows: Vec<Option<usize>> = paint.rows.into_iter().map(Some).collect();
+        invalidate_rows(hwnd, &rows, "data");
+    }
+    let refresh = paint.refresh;
+    let wanted = with_state(hwnd, |st| {
+        let hit = refresh.iter().any(|name| find_name(st, name).is_some());
+        if hit {
+            st.icon_force = true;
+        }
+        hit
+    })
+    .unwrap_or(false);
+    if wanted {
+        schedule_icons(hwnd);
+    }
+    sync_bars(hwnd);
+    unsafe { crate::update_status() };
+}
+
+fn climb_away(hwnd: HWND) {
+    let Some((pane, path)) = with_state(hwnd, |st| {
+        let pane = st.pane;
+        let path = st.path.clone();
+        st.watch.stop();
+        (pane, path)
+    }) else {
+        return;
+    };
+    let up = crate::pane::near_dir(&path, |candidate| std::fs::metadata(candidate).map(|meta| meta.is_dir()));
+    let Some(up) = up else {
+        with_state(hwnd, |st| {
+            st.failed = true;
+            st.complete = true;
+            st.rows.clear();
+            st.model = None;
+        });
+        invalidate_full(hwnd, "data");
+        unsafe { crate::update_status() };
+        return;
+    };
+    if up.eq_ignore_ascii_case(&path) {
+        return;
+    }
+    let leaf = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("").to_string();
+    unsafe {
+        crate::app(|app| crate::pane::gone_note(app, &path, &up));
+        crate::update_status();
+    }
+    if !leaf.is_empty() {
+        set_recall(open::Recall::reveal(leaf));
+    }
+    if unsafe { !crate::navigate(pane, &up) } {
+        clear_recall();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, RegisterClassW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP};
+
+    use super::{batch_plan, on_enum, on_model, with_state, BatchPlan, Inflight, WM_NATIVE_ENUM, WM_NATIVE_MODEL};
+    use crate::pane::native::enumerate::{EnumNote, Generation, Listing, Phase};
+    use crate::pane::native::model::{request_model, ModelRequest, SortSpec};
+
+    #[test]
+    fn the_first_screen_uses_the_earliest_partial() {
+        let phases = [Phase::Partial, Phase::Partial, Phase::Complete];
+        assert_eq!(batch_plan(false, &phases), BatchPlan { now: Some(0), follow: Some(2) });
+        assert_eq!(batch_plan(true, &phases), BatchPlan { now: Some(2), follow: None });
+    }
+
+    #[test]
+    fn one_complete_batch_is_the_screen() {
+        assert_eq!(batch_plan(false, &[Phase::Complete]), BatchPlan { now: Some(0), follow: None });
+        assert_eq!(batch_plan(false, &[Phase::Failed, Phase::Partial]), BatchPlan { now: Some(1), follow: None });
+    }
+
+    /// The timing clock is off (`t0 == 0`). A partial still paints first, and the
+    /// complete follow-up has to fill type names. This failed when `saw_first`
+    /// moved only inside the timing-file branch.
+    #[test]
+    fn the_type_column_fills_after_the_partial_without_a_timing_clock() {
+        let window = list_window();
+        let mut full = Listing::new();
+        full.push_synthetic("docs", 1, 0, true);
+        full.push_synthetic("notes.txt", 2, 40, false);
+        let partial = Arc::new(full.prefix(1));
+        let full = Arc::new(full);
+        let (generation, slot) = with_state(window.0, |st| {
+            st.t0 = 0;
+            st.saw_first = false;
+            (st.generation.current(), Arc::clone(&st.enum_slot))
+        })
+        .unwrap();
+        let worker = std::thread::current().id();
+        slot.push(EnumNote { generation, phase: Phase::Partial, listing: Some(partial), error: None, worker });
+        slot.push(EnumNote { generation, phase: Phase::Complete, listing: Some(Arc::clone(&full)), error: None, worker });
+        on_enum(window.0);
+        let ready = pump_models(window.0, Duration::from_secs(5), |st| {
+            st.model.as_ref().is_some_and(|model| model.types_ready() && model.listing().len() == full.len())
+        });
+        assert!(ready, "type pass did not arrive");
+        with_state(window.0, |st| {
+            let model = st.model.as_ref().unwrap();
+            let folder = labeled(model, &full, true);
+            let file = labeled(model, &full, false);
+            assert!(!folder.is_empty(), "folder type");
+            assert!(!file.is_empty(), "file type");
+        });
+    }
+
+    /// Deferred and typed models for one listing land in one drain. Applying the
+    /// deferred model used to clear `inflight` and drop the labels.
+    #[test]
+    fn a_type_pass_in_the_same_drain_is_not_dropped() {
+        let window = list_window();
+        let mut listing = Listing::new();
+        listing.push_synthetic("docs", 1, 0, true);
+        listing.push_synthetic("notes.txt", 2, 40, false);
+        let listing = Arc::new(listing);
+        let generation = Generation::new();
+        let built = |defer_types: bool| {
+            let slot = Arc::new(crate::pane::native::model::ModelSlot::new());
+            request_model(ModelRequest {
+                listing: Arc::clone(&listing),
+                base_keys: None,
+                sort: SortSpec::default(),
+                filter: String::new(),
+                generation: generation.current(),
+                token: generation.token(),
+                hwnd: 0,
+                msg: 0,
+                slot: Arc::clone(&slot),
+                t0: 0,
+                defer_types,
+            })
+            .join()
+            .unwrap();
+            slot.drain().pop().unwrap().model
+        };
+        let deferred = built(true);
+        let typed = built(false);
+        assert!(!deferred.types_ready());
+        assert!(typed.types_ready());
+        let ptr = Arc::as_ptr(&listing) as usize;
+        let (gen, slot) = with_state(window.0, |st| {
+            st.t0 = 0;
+            st.saw_first = false;
+            st.sort = SortSpec::default();
+            st.filter.clear();
+            st.queued = Some(Arc::clone(&listing));
+            st.inflight = Some(Inflight { ptr, sort: st.sort, filter: st.filter.clone() });
+            (st.generation.current(), Arc::clone(&st.model_slot))
+        })
+        .unwrap();
+        let worker = std::thread::current().id();
+        slot.push(crate::pane::native::model::ModelNote { generation: gen, model: deferred, worker });
+        slot.push(crate::pane::native::model::ModelNote { generation: gen, model: typed, worker });
+        on_model(window.0);
+        with_state(window.0, |st| {
+            let model = st.model.as_ref().expect("model");
+            assert!(model.types_ready());
+            assert!(!labeled(model, &listing, true).is_empty(), "folder type");
+            assert!(!labeled(model, &listing, false).is_empty(), "file type");
+        });
+    }
+
+    /// A real directory, not a synthetic listing. Type text is what the channel
+    /// reports for the visible rows, which is the same string paint draws.
+    #[test]
+    fn a_temp_folder_reports_type_text_for_a_folder_and_a_file() {
+        let dir = std::env::temp_dir().join(format!("maguro-list-channel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("SubFolder")).unwrap();
+        std::fs::write(dir.join("note.txt"), b"hello").unwrap();
+        let _cleanup = DirGuard(&dir);
+        let window = list_window();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(window.0, None, 0, 0, 800, 600, windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE);
+        }
+        let (generation, token, slot) = with_state(window.0, |st| {
+            st.path = dir.display().to_string();
+            st.t0 = 0;
+            st.saw_first = false;
+            st.complete = false;
+            st.painted_rows = false;
+            st.timed_draw = false;
+            let generation = st.generation.bump();
+            (generation, st.generation.token(), Arc::clone(&st.enum_slot))
+        })
+        .unwrap();
+        let worker = crate::pane::native::enumerate::request_listing(crate::pane::native::enumerate::ListingRequest {
+            dir: dir.clone(),
+            generation,
+            token,
+            hwnd: window.0.0 as isize,
+            msg: WM_NATIVE_ENUM,
+            slot,
+            timing: crate::pane::native::enumerate::StreamTiming::standard(),
+            limits: crate::pane::native::enumerate::ReadLimits::standard(),
+            t0: 0,
+            on_item: None,
+        });
+        let ready = pump_models(window.0, Duration::from_secs(15), |st| {
+            st.complete && st.rows.len() >= 2 && st.model.as_ref().is_some_and(|model| model.types_ready())
+        });
+        let _ = worker.join();
+        assert!(ready, "listing did not become ready");
+        invalidate_and_paint(window.0);
+        let view = super::channel_view(window.0).expect("view");
+        let mut box_rc = windows::Win32::Foundation::RECT::default();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(window.0, &mut box_rc) };
+        assert!(view.ready(), "painted={} complete={} rows={} total={} client={}x{}", view.painted, view.listing_complete, view.rows.len(), view.total, box_rc.right, box_rc.bottom);
+        let folder = view.rows.iter().find(|row| row.folder).expect("folder row");
+        let file = view.rows.iter().find(|row| !row.folder).expect("file row");
+        assert_eq!(folder.name, "SubFolder");
+        assert_eq!(file.name, "note.txt");
+        assert!(!folder.kind.is_empty(), "folder type blank");
+        assert!(!file.kind.is_empty(), "file type blank");
+        assert!(folder.size.is_empty(), "folder size should be blank, got {}", folder.size);
+        assert!(!file.size.is_empty(), "file size blank");
+    }
+
+    fn invalidate_and_paint(hwnd: HWND) {
+        // Call the paint path directly. The window proc swallows a panic, which
+        // would leave `painted` false and hide the failure.
+        super::invalidate_full(hwnd, "data");
+        super::paint(hwnd);
+    }
+
+    struct DirGuard<'a>(&'a std::path::Path);
+    impl Drop for DirGuard<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0);
+        }
+    }
+
+    fn labeled(model: &crate::pane::native::model::ListModel, listing: &Listing, dir: bool) -> String {
+        let index = model
+            .view()
+            .iter()
+            .copied()
+            .find(|&index| (listing.items()[index as usize].is_dir != 0) == dir)
+            .expect("row");
+        model.type_label(index as usize).to_string()
+    }
+
+    struct ListWindow(HWND);
+    impl Drop for ListWindow {
+        fn drop(&mut self) {
+            unsafe { let _ = DestroyWindow(self.0); }
+        }
+    }
+
+    fn list_window() -> ListWindow {
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| unsafe {
+            let inst = GetModuleHandleW(None).unwrap_or_default();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(super::list_proc),
+                hInstance: inst.into(),
+                lpszClassName: windows::core::w!("MaguroNativeList"),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&class);
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("MaguroNativeList"), windows::core::w!(""), WS_POPUP, 0, 0, 640, 480, None, None, None, None).unwrap_or_default()
+        };
+        assert!(!hwnd.0.is_null(), "native list window");
+        ListWindow(hwnd)
+    }
+
+    fn pump_models(hwnd: HWND, limit: Duration, mut done: impl FnMut(&super::State) -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, Some(hwnd), WM_NATIVE_ENUM, WM_NATIVE_MODEL, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let ready = with_state(hwnd, |st| done(st)).unwrap_or(false);
+            if ready {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+}
+

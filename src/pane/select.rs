@@ -63,17 +63,17 @@ pub(crate) unsafe fn match_geo_now(desel: bool) -> MatchGeo {
 
 pub(crate) unsafe fn open_match(i: usize, desel: bool) {
     let (main, open, last, path) = app(|a| (a.main, a.matcher.is_some(), a.match_last.clone(), a.s.paths[i].clone()));
-    if open || view_of::<IFolderView2>(i).is_none() {
+    if open || rows_at(i).is_none() {
         return;
     }
-    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let Some(fv) = rows_at(i) else { return };
     let g = match_geo_now(desel);
     let mut rc = RECT::default();
     // Win10 has no SysListView32. The items view (or the shell view, if that child is not up yet)
     // is the rect the pattern box sits on. A null window leaves the box at the origin.
-    let mut anchor = view_list(&fv);
+    let mut anchor = fv.items_hwnd();
     if anchor.0.is_null() {
-        anchor = fv.cast::<IShellView>().and_then(|v| v.GetWindow()).unwrap_or_default();
+        anchor = fv.host_hwnd().unwrap_or_default();
     }
     if !anchor.0.is_null() {
         _ = GetWindowRect(anchor, &mut rc);
@@ -128,22 +128,22 @@ pub(crate) unsafe fn set_note(note: String) {
     update_status();
 }
 
-pub(crate) unsafe fn bulk_select(fv: &IFolderView2, mut each: impl FnMut(i32) -> bool) -> Option<usize> {
-    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0).max(0);
+pub(crate) unsafe fn bulk_select(fv: &FolderRows, mut each: impl FnMut(i32) -> bool) -> Option<usize> {
+    let n = fv.count_all().unwrap_or(0).max(0);
     if n as u32 > SEND_MAX {
         set_note(tr(crate::Key::TooManyItemsMatchOver10000).into());
         return None;
     }
-    _ = fv.SetRedraw(false);
+    _ = fv.set_redraw(false);
     let done = (0..n).filter(|&k| each(k)).count();
-    _ = fv.SetRedraw(true);
+    _ = fv.set_redraw(true);
     Some(done)
 }
 
 pub(crate) unsafe fn run_match(flip: bool) {
     let Some((h, edit, i, path, desel)) = app(|a| a.matcher.as_ref().map(|m| (m.hwnd, m.edit, m.pane, m.path.clone(), m.desel))) else { return };
     let desel = desel != flip;
-    let fv = view_of::<IFolderView2>(i).filter(|_| app(|a| i < a.s.panes() && a.s.paths[i] == path));
+    let fv = rows_at(i).filter(|_| app(|a| i < a.s.panes() && a.s.paths[i] == path));
     let Some(fv) = fv else {
         _ = MessageBeep(MB_ICONWARNING);
         _ = DestroyWindow(h);
@@ -160,7 +160,7 @@ pub(crate) unsafe fn run_match(flip: bool) {
     let spec = HSTRING::from(spec);
     let mut first = !desel;
     let n = bulk_select(&fv, |k| {
-        let Ok(it) = fv.GetItem::<IShellItem>(k) else { return false };
+        let Ok(it) = fv.item_at(k) else { return false };
         let attr = it.GetAttributes(SFGAO_FLAGS(SFGAO_FOLDER.0 | SFGAO_STREAM.0)).unwrap_or_default().0;
         if real_folder(attr) {
             return false;
@@ -174,7 +174,7 @@ pub(crate) unsafe fn run_match(flip: bool) {
             (false, true) => SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0,
             (false, false) => SVSI_SELECT.0,
         };
-        let ok = fv.SelectItem(k, flags as u32).is_ok();
+        let ok = fv.select_index(k, flags as u32).is_ok();
         first &= !ok;
         ok
     });
@@ -195,14 +195,14 @@ pub(crate) unsafe fn run_match(flip: bool) {
 }
 
 pub(crate) unsafe fn invert_selection(i: usize) {
-    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let Some(fv) = rows_at(i) else { return };
     let n = bulk_select(&fv, |k| {
-        let Ok(pidl) = fv.Item(k) else { return false };
-        let state = fv.GetSelectionState(pidl);
+        let Ok(pidl) = fv.child_pidl(k) else { return false };
+        let state = fv.selection_state(pidl);
         CoTaskMemFree(Some(pidl as _));
         let Ok(state) = state else { return false };
         let flag = if state & SVSI_SELECT.0 as u32 != 0 { SVSI_DESELECT } else { SVSI_SELECT };
-        fv.SelectItem(k, flag.0 as u32).is_ok()
+        fv.select_index(k, flag.0 as u32).is_ok()
     });
     if let Some(n) = n {
         set_note(tf(Key::InvertN, &[("n", &n.to_string())]));

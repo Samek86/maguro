@@ -125,8 +125,8 @@ pub(crate) fn collect_sel(n: Option<u32>, fact: impl Fn(u32) -> Option<SelFact>)
     s
 }
 
-pub(crate) unsafe fn selected_size(fv: &IFolderView2) -> Sel {
-    let arr = fv.GetSelection(false).ok();
+pub(crate) unsafe fn selected_size(fv: &super::filelist::FolderRows) -> Sel {
+    let arr = fv.selected_items().ok();
     let n = arr.as_ref().and_then(|a| a.GetCount().ok());
     collect_sel(n, |k| {
         let item = arr.as_ref()?.GetItemAt(k).ok()?;
@@ -347,14 +347,46 @@ pub(crate) fn resum_sizes() {
     app(|a| a.status_key.clear());
 }
 
+/// Item count for the drawn list. No disk: free space stays off this line.
+unsafe fn native_status(i: usize, path: &str, main: HWND, n: i32) {
+    let disp = app(|a| a.panes.get(i).and_then(|p| p.as_ref()).map(|p| p.disp.clone()).unwrap_or_default());
+    let title = crate::window_title(&disp);
+    if text_of(main) != title {
+        let _ = SetWindowTextW(main, &HSTRING::from(&title));
+    }
+    let spec = filter_of(i);
+    let mut head = tf(Key::ItemsN, &[("n", &n.to_string())]);
+    if !spec.is_empty() {
+        head = format!("{head}     ·     {} {spec}", tr(crate::Key::Filter));
+    }
+    let changed = app(|a| {
+        if a.status == head && a.status_key == format!("native|{i}|{path}|{n}|{spec}") {
+            return false;
+        }
+        a.status_key = format!("native|{i}|{path}|{n}|{spec}");
+        a.status = head;
+        a.status_base = (a.status.clone(), None, String::new());
+        true
+    });
+    if changed {
+        let rc = app(|a| status_rect(&geo(a)));
+        let _ = InvalidateRect(Some(main), Some(&rc), true);
+        crate::toolbar::sync_enabled();
+    }
+}
+
 // Polled by a 300ms timer; the expensive parts only run when the active pane's state changed.
 // Other ticks only merge the folder size worker's progress into the stored text.
 pub(crate) unsafe fn update_status() {
     mark_drive();
     let (i, path, main) = app(|a| (a.s.active, a.s.paths[a.s.active].clone(), a.main));
-    let Some(fv) = view_of::<IFolderView2>(i) else { return };
-    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0);
-    let shell_sel = fv.ItemCount(SVGIO_SELECTION).unwrap_or(0);
+    if super::native::showing(i) {
+        native_status(i, &path, main, super::native::row_count(i));
+        return;
+    }
+    let Some(fv) = super::filelist::rows_at(i) else { return };
+    let n = fv.count_all().unwrap_or(0);
+    let shell_sel = fv.count_selected().unwrap_or(0);
     // A delete can leave the shell count on rows that are already gone. `trust` is false
     // while we show the corrected count and skip the size walk of those rows.
     let (sel, trust) = selection_count(i, shell_sel);
@@ -366,7 +398,7 @@ pub(crate) unsafe fn update_status() {
     let (show, net) = app(|a| (a.s.folder_sizes, a.s.folder_sizes_network));
     super::set_opts(show, net);
     let marked = crate::marks::count_in_folder(&path);
-    let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{busy}|{zoom:?}|{rev}|{show}|{net}|{trust}|{marked}", fv.GetFocusedItem().unwrap_or(-1));
+    let key = format!("{i}|{path}|{n}|{sel}|{}|{spec}|{busy}|{zoom:?}|{rev}|{show}|{net}|{trust}|{marked}", fv.focused().unwrap_or(-1));
     if app(|a| a.status_key != key) {
         status_base(i, &path, main, &fv, n, sel, &spec, busy, zoom, trust);
         app(|a| a.status_key = key);
@@ -417,7 +449,7 @@ pub(crate) unsafe fn update_status() {
 }
 
 // The status text around the selection size, the window title, and a new folder size job.
-pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &IFolderView2, n: i32, sel: i32, spec: &str, busy: bool, zoom: Option<usize>, trust: bool) {
+pub(crate) unsafe fn status_base(i: usize, path: &str, main: HWND, fv: &super::filelist::FolderRows, n: i32, sel: i32, spec: &str, busy: bool, zoom: Option<usize>, trust: bool) {
     let title = window_title(&app(|a| a.panes[i].as_ref().map(|p| p.disp.clone()).unwrap_or_default()));
     if text_of(main) != title {
         _ = SetWindowTextW(main, &HSTRING::from(title));

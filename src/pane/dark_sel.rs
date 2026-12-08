@@ -3,7 +3,11 @@
 //! The hosted DirectUIHWND paints a selected row in the same colour as the list
 //! background. After that paint, each selected row is recoloured in place: the
 //! background becomes the selection fill, text stays light, and a short bar is
-//! drawn on the left edge. The light theme does not query or recolour.
+//! drawn on the left edge. The read starts when the selection changes. Its
+//! result is sent back, so a drag-detect loop still paints before the button
+//! comes up. A plain click also selects the hit row on button down,
+//! because a new items view commits that selection on button up. The light
+//! theme does not query or recolour.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,9 +25,9 @@ use crate::pane::marks_overlay::uia::{self as star_uia};
 
 /// Subclass id on DirectUIHWND. Distinct from the DefView (1), list (2), and star (8) procs.
 const DARK_SEL_SUB: usize = 11;
-/// Posted when a background selection read is ready. `wParam` is unused; the queue is drained.
+/// Sent when a background selection read is ready. `wParam` is unused; the queue is drained.
 pub(crate) const WM_DARKSEL: u32 = WM_APP + 101;
-/// Coalesce selection notifications. `TIMER_SEL + pane`.
+/// Retry when the items window does not exist yet. `TIMER_SEL + pane`.
 const TIMER_SEL: usize = 140;
 const SEL_MS: u32 = 45;
 /// Scroll and resize settle. Same quiet period as the mark stars. `TIMER_SEL_SETTLE + pane`.
@@ -44,14 +48,36 @@ pub(crate) fn uses_left_strip(mode: i32) -> bool {
     matches!(mode, 0 | 2 | 3 | 4 | 8)
 }
 
+/// Ctrl or Shift click. The shell owns the range or the toggle; we do not select first.
+pub(crate) fn extend_click(buttons: u32) -> bool {
+    buttons & (MK_CONTROL.0 as u32 | MK_SHIFT.0 as u32) != 0
+}
+
+/// One rectangle covering every non-empty row. The synchronous repaint uses it.
+pub(crate) fn bounds_of(rows: &[PxRect]) -> Option<PxRect> {
+    let mut acc: Option<PxRect> = None;
+    for row in rows.iter().copied().filter(|row| !row.is_empty()) {
+        acc = Some(match acc {
+            None => row,
+            Some(have) => PxRect {
+                left: have.left.min(row.left),
+                top: have.top.min(row.top),
+                right: have.right.max(row.right),
+                bottom: have.bottom.max(row.bottom),
+            },
+        });
+    }
+    acc
+}
+
 /// 3 DIP, in pixels. Below 96 DPI stays at 96, matching the other painters.
 pub(crate) fn bar_px(dpi: i32) -> i32 {
     crate::px(dpi, BAR_DIP).max(1)
 }
 
-/// The app is in front and keyboard focus is inside this list.
-pub(crate) fn focus_state(app_active: bool, focus_in_list: bool) -> bool {
-    app_active && focus_in_list
+/// The app is in front and this list belongs to the active pane.
+pub(crate) fn focus_state(app_active: bool, active_pane: bool) -> bool {
+    app_active && active_pane
 }
 
 pub(crate) fn list_focused(list: HWND) -> bool {
@@ -64,9 +90,8 @@ pub(crate) fn list_focused(list: HWND) -> bool {
             return false;
         }
         let front = GetForegroundWindow() == main || GetActiveWindow() == main;
-        let focus = GetFocus();
-        let inside = focus == list || IsChild(list, focus).as_bool();
-        focus_state(front, inside)
+        let _ = crate::bind_hwnd(main);
+        focus_state(front, crate::app(|a| crate::pane_at(a, list) == Some(a.s.active)))
     }
 }
 
@@ -327,6 +352,18 @@ fn dark() -> bool {
 
 thread_local! {
     static PANES: RefCell<HashMap<isize, State>> = RefCell::new(HashMap::new());
+    static PAINT_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct PaintDepth;
+impl Drop for PaintDepth {
+    fn drop(&mut self) {
+        PAINT_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn in_paint() -> bool {
+    PAINT_DEPTH.with(|depth| depth.get() > 0)
 }
 
 fn hwnd_bits(h: HWND) -> isize {
@@ -418,6 +455,28 @@ fn paint_inval(hwnd: HWND, inval: Inval) {
     }
 }
 
+/// Paint the rows before returning. A drag-detect loop does not dispatch the
+/// posted paint that `InvalidateRect` would wait for. Nested paint only marks
+/// the rows dirty; `RedrawWindow` from inside `WM_PAINT` would recurse.
+fn paint_now(hwnd: HWND, inval: Inval) {
+    if in_paint() {
+        paint_inval(hwnd, inval);
+        return;
+    }
+    let flags = RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE;
+    match inval {
+        Inval::None => {}
+        Inval::All => unsafe {
+            let _ = RedrawWindow(Some(hwnd), None, None, flags);
+        },
+        Inval::Rows(rows) => {
+            let Some(bounds) = bounds_of(&rows) else { return };
+            let rect = RECT { left: bounds.left, top: bounds.top, right: bounds.right, bottom: bounds.bottom };
+            unsafe { let _ = RedrawWindow(Some(hwnd), Some(&rect), None, flags); }
+        }
+    }
+}
+
 unsafe fn ensure_hook(main: HWND, pane: usize) -> Option<HWND> {
     let dui = items_dui(pane)?;
     if !IsWindow(Some(dui)).as_bool() {
@@ -450,7 +509,8 @@ fn enqueue(main: HWND, pane: usize, dui: HWND) {
     }
     let (mode, icon, dpi) = unsafe { mode_icon_dpi(pane, dui) };
     let view = unsafe { shell_view(pane) };
-    let target = if view.0.is_null() { dui } else { view };
+    // UIA reads the items view from the list window itself, as the mark stars do.
+    let target = if dui.0.is_null() { view } else { dui };
     let bits = hwnd_bits(dui);
     let epoch = with_state(bits, |state| {
         state.main = hwnd_bits(main);
@@ -476,13 +536,44 @@ fn schedule(main: HWND, pane: usize) {
     }
 }
 
-/// Selection changed. The read waits one short beat so a burst is a single query.
+/// Read this pane now. The worker replaces a job that is still queued, so a
+/// burst of selection changes becomes one read of the latest one. The timer is
+/// only the retry for a list window that does not exist yet.
+fn kick(main: HWND, pane: usize) {
+    if !dark_on() || pane >= crate::MAXP || main.0.is_null() {
+        return;
+    }
+    unsafe {
+        let Some(dui) = ensure_hook(main, pane) else {
+            schedule(main, pane);
+            return;
+        };
+        enqueue(main, pane, dui);
+    }
+}
+
+/// The active pane moved. Both panes repaint their stored rows in the new focus colours.
+pub(crate) unsafe fn on_active(old: usize, new: usize) {
+    if !dark_on() {
+        return;
+    }
+    for pane in [old, new] {
+        if pane >= crate::MAXP {
+            continue;
+        }
+        let Some(dui) = items_dui(pane) else { continue };
+        let rows = with_state(hwnd_bits(dui), |state| state.rows.clone());
+        invalidate_rows(dui, &rows);
+    }
+}
+
+/// Selection changed. The read starts now; a queued read for this pane is replaced.
 pub(crate) fn on_selection(pane: usize) {
     if !dark_on() || pane >= crate::MAXP {
         return;
     }
     let main = crate::app(|a| a.main);
-    schedule(main, pane);
+    kick(main, pane);
 }
 
 /// Folder navigation is leaving. Drop stored rows so the next folder is not highlighted with them.
@@ -508,9 +599,7 @@ pub(crate) unsafe fn on_arrived(pane: usize) {
         return;
     }
     let main = crate::app(|a| a.main);
-    if ensure_hook(main, pane).is_some() {
-        schedule(main, pane);
-    }
+    kick(main, pane);
 }
 
 /// View mode changed. Item geometry moves, so the next read repaints the whole list.
@@ -519,14 +608,17 @@ pub(crate) unsafe fn on_view_mode(pane: usize) {
         return;
     }
     let main = crate::app(|a| a.main);
-    let Some(dui) = ensure_hook(main, pane) else { return };
+    let Some(dui) = ensure_hook(main, pane) else {
+        schedule(main, pane);
+        return;
+    };
     with_state(hwnd_bits(dui), |state| {
         state.rows.clear();
         state.hover = None;
         state.wipe = true;
         state.retries = 0;
     });
-    schedule(main, pane);
+    enqueue(main, pane, dui);
 }
 
 /// Dark theme is on for this pane. Install the subclass when the items surface exists.
@@ -537,9 +629,7 @@ pub(crate) unsafe fn on_dark(pane_hwnd: HWND) {
     let _ = crate::bind_hwnd(GetAncestor(pane_hwnd, GA_ROOT));
     let Some(pane) = crate::pane_of(pane_hwnd) else { return };
     let main = crate::app(|a| a.main);
-    if ensure_hook(main, pane).is_some() {
-        schedule(main, pane);
-    }
+    kick(main, pane);
 }
 
 /// Light theme. The subclass stays and forwards. A repaint drops any recoloured pixels.
@@ -740,7 +830,7 @@ unsafe fn apply(main: HWND, snap: query::Snap) {
             Inval::Rows(rects)
         }
     });
-    paint_inval(dui, inval);
+    paint_now(dui, inval);
 }
 
 fn pane_now(dui: HWND, hint: usize) -> usize {
@@ -768,6 +858,12 @@ unsafe fn sel_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, pane: usize) -> L
     }
     if msg == WM_PAINT {
         return paint_sel(h, wp, lp);
+    }
+    // A new items view commits the selection on button up and then drag-detects
+    // inside this message. Select the hit row first so the read starts on the
+    // way down, before that loop hides timers and posted paints.
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+        preselect_click(h, pane, wp, lp);
     }
     // The list handles the message first. A later failure must not swallow it.
     let result = DefSubclassProc(h, msg, wp, lp);
@@ -843,7 +939,23 @@ fn note_leave(h: HWND) {
     }
 }
 
+unsafe fn preselect_click(dui: HWND, pane: usize, wp: WPARAM, lp: LPARAM) {
+    if extend_click(wp.0 as u32) || pane >= crate::MAXP {
+        return;
+    }
+    // DirectUI has no list-view hit test. The same accessible-name lookup the
+    // right-click uses selects the row under this click before the shell's
+    // button-down handler, which on a new view waits for button up.
+    let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
+    if !ClientToScreen(dui, &mut pt).as_bool() {
+        return;
+    }
+    super::view::select_accessible_row(pane, pt);
+}
+
 unsafe fn paint_sel(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    PAINT_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    let _depth = PaintDepth;
     let update = CreateRectRgn(0, 0, 0, 0);
     let kind = if update.0.is_null() { GDI_REGION_TYPE(0) } else { GetUpdateRgn(h, update, false) };
     let result = DefSubclassProc(h, WM_PAINT, wp, lp);
@@ -1180,8 +1292,10 @@ mod query {
         }
         let hwnd = HWND(main as *mut core::ffi::c_void);
         unsafe {
+            // Sent, not posted: a drag-detect loop dispatches sent messages and
+            // leaves `WM_TIMER` and `PostMessage` sitting until the button is up.
             if IsWindow(Some(hwnd)).as_bool() {
-                let _ = PostMessageW(Some(hwnd), WM_DARKSEL, WPARAM(0), LPARAM(0));
+                let _ = SendNotifyMessageW(hwnd, WM_DARKSEL, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -1357,7 +1471,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_is_the_active_app_and_the_list() {
+    fn focus_is_the_active_app_and_the_active_pane() {
         assert!(focus_state(true, true));
         assert!(!focus_state(false, true));
         assert!(!focus_state(true, false));
@@ -1393,6 +1507,17 @@ mod tests {
         assert_eq!(load_bgra(&bgra), 0x202020);
         store_bgra(&mut bgra, 0x165772);
         assert_eq!(bgra, [0x72, 0x57, 0x16, 0xFF]);
+    }
+
+    #[test]
+    fn extend_click_is_ctrl_or_shift_and_bounds_cover_the_rows() {
+        assert!(!extend_click(0));
+        assert!(!extend_click(MK_LBUTTON.0 as u32));
+        assert!(extend_click(MK_CONTROL.0 as u32));
+        assert!(extend_click(MK_SHIFT.0 as u32 | MK_LBUTTON.0 as u32));
+        assert_eq!(bounds_of(&[]), None);
+        assert_eq!(bounds_of(&[rect(0, 10, 0, 30)]), None);
+        assert_eq!(bounds_of(&[rect(8, 40, 100, 62), rect(4, 10, 80, 30)]), Some(rect(4, 10, 100, 62)));
     }
 
     #[test]

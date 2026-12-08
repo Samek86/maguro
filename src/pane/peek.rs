@@ -12,6 +12,7 @@ use super::prehost::{
     release_host_window, remember_handler_pid, should_reclaim, CloseLook, ComUninit, HandlerSession, HandlerSignal, HostCtl, HostDone, HostRun, InitKind, WM_HOST_UNLOAD,
 };
 use super::preview::*;
+use super::filelist::{rows_at, shell_at, FolderRows};
 use super::{focus_find_list, focus_view, peek_find_neighbour, peek_find_select_path, step_find_sel};
 use windows::Win32::Graphics::Dwm::{DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
@@ -950,11 +951,11 @@ unsafe fn create_peek(i: usize) -> bool {
 }
 
 pub(crate) unsafe fn open_peek(i: usize) {
-    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let Some(fv) = rows_at(i) else { return };
     if !app(|a| a.peek.0.is_null()) {
         return;
     }
-    if fv.GetFocusedItem().unwrap_or(-1) < 0 {
+    if fv.focused().unwrap_or(-1) < 0 {
         _ = MessageBeep(MB_ICONWARNING);
         return;
     }
@@ -1028,12 +1029,12 @@ pub(crate) unsafe fn load_peek(plain: bool) {
         }
     }
     let (h, i) = app(|a| (a.peek, a.peek_pane));
-    let Some(fv) = view_of::<IFolderView2>(i) else { return };
+    let Some(fv) = rows_at(i) else { return };
     unload_handler();
     drop_zoom(h);
     reset_scroll();
     view(|v| v.media_fallback = None);
-    let it = fv.GetItem::<IShellItem>(fv.GetFocusedItem().unwrap_or(-1)).ok();
+    let it = fv.item_at(fv.focused().unwrap_or(-1)).ok();
     let shown = |kind| it.as_ref().and_then(|it| it.GetDisplayName(kind).ok()).map(|p| pwstr(p));
     app(|a| a.peek_name = shown(SIGDN_NORMALDISPLAY).unwrap_or_default());
     let (w, ht) = request_stage(h);
@@ -1066,13 +1067,12 @@ pub(crate) unsafe fn step_peek(prev: bool) {
             show_path(&hit.path, false);
         }
     } else {
-        let Some(fv) = view_of::<IFolderView2>(app(|a| a.peek_pane)) else { return };
-        let cur = fv.GetFocusedItem().unwrap_or(-1);
-        let mut next = -1;
-        let hr = (Interface::vtable(&fv).GetVisibleItem)(Interface::as_raw(&fv), cur, prev.into(), &mut next);
-        let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0);
+        let Some(fv) = rows_at(app(|a| a.peek_pane)) else { return };
+        let cur = fv.focused().unwrap_or(-1);
+        let (hr, next) = fv.visible_neighbour(cur, prev);
+        let n = fv.count_all().unwrap_or(0);
         let flags = SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0;
-        if hr == S_OK && (0..n).contains(&next) && fv.SelectItem(next, flags as u32).is_ok() {
+        if hr == S_OK && (0..n).contains(&next) && fv.select_index(next, flags as u32).is_ok() {
             load_peek(false);
         }
     }
@@ -1114,14 +1114,13 @@ fn set_after_del(plan: Option<AfterDel>) {
     *AFTER_DEL.lock().unwrap_or_else(|e| e.into_inner()) = plan;
 }
 
-unsafe fn visible_item_path(fv: &IFolderView2, cur: i32, prev: bool) -> Option<(String, String)> {
-    let mut next = -1;
-    let hr = (Interface::vtable(fv).GetVisibleItem)(Interface::as_raw(fv), cur, prev.into(), &mut next);
-    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0);
+unsafe fn visible_item_path(fv: &FolderRows, cur: i32, prev: bool) -> Option<(String, String)> {
+    let (hr, next) = fv.visible_neighbour(cur, prev);
+    let n = fv.count_all().unwrap_or(0);
     if hr != S_OK || !(0..n).contains(&next) {
         return None;
     }
-    let it = fv.GetItem::<IShellItem>(next).ok()?;
+    let it = fv.item_at(next).ok()?;
     let path = it
         .GetDisplayName(SIGDN_FILESYSPATH)
         .ok()
@@ -1144,10 +1143,10 @@ unsafe fn plan_after_peek_delete() -> AfterDel {
             None => AfterDel::Close,
         };
     }
-    let Some(fv) = view_of::<IFolderView2>(app(|a| a.peek_pane)) else {
+    let Some(fv) = rows_at(app(|a| a.peek_pane)) else {
         return AfterDel::Close;
     };
-    let cur = fv.GetFocusedItem().unwrap_or(-1);
+    let cur = fv.focused().unwrap_or(-1);
     if let Some((path, name)) = visible_item_path(&fv, cur, false).or_else(|| visible_item_path(&fv, cur, true)) {
         AfterDel::Show { path, name }
     } else {
@@ -1156,19 +1155,19 @@ unsafe fn plan_after_peek_delete() -> AfterDel {
 }
 
 unsafe fn select_peek_path(i: usize, path: &str) -> bool {
-    let Some(fv) = view_of::<IFolderView2>(i) else {
+    let Some(fv) = rows_at(i) else {
         return false;
     };
-    let n = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0);
+    let n = fv.count_all().unwrap_or(0);
     let flags = (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32;
     for k in 0..n {
-        let Ok(it) = fv.GetItem::<IShellItem>(k) else {
+        let Ok(it) = fv.item_at(k) else {
             continue;
         };
         let shown = |kind| it.GetDisplayName(kind).ok().map(|p| pwstr(p));
         let item = shown(SIGDN_FILESYSPATH).or_else(|| shown(SIGDN_DESKTOPABSOLUTEPARSING));
         if item.as_deref() == Some(path) {
-            return fv.SelectItem(k, flags).is_ok();
+            return fv.select_index(k, flags).is_ok();
         }
     }
     false
@@ -1178,8 +1177,8 @@ unsafe fn apply_after_peek_delete(h: HWND) {
     HOLD_PEEK.store(false, Ordering::SeqCst);
     let plan = take_after_del();
     let i = app(|a| a.peek_pane);
-    if let Some(sv) = view_of::<IShellView>(i) {
-        _ = sv.Refresh();
+    if let Some(sv) = shell_at(i) {
+        _ = sv.refresh();
     }
     match plan {
         Some(AfterDel::Show { path, name }) => {
@@ -1280,8 +1279,8 @@ pub(crate) unsafe fn rename_peek() {
         return;
     }
     let i = app(|a| a.peek_pane);
-    if let Some(sv) = view_of::<IShellView>(i) {
-        _ = sv.Refresh();
+    if let Some(sv) = shell_at(i) {
+        _ = sv.refresh();
     }
     app(|a| a.peek_name = new_name.clone());
     if let Some(req) = peek_job().req.as_mut() {

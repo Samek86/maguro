@@ -1,0 +1,345 @@
+//! Open, parent, and history for the drawn list.
+//!
+//! The decisions are pure. The window asks the shell and the filesystem, then
+//! calls the same navigate and file-open paths the Explorer list uses.
+
+use super::kind;
+
+/// What a row is, once the shell and the filesystem have answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenKind {
+    /// A directory, junction, or directory symlink. Browse `path`.
+    Folder,
+    /// A shortcut whose target is a folder. Browse `target`.
+    FolderLink,
+    /// A file, including a shortcut that does not resolve to a folder.
+    File,
+    /// Missing, denied, or an offline drive. The pane stays.
+    Missing,
+}
+
+/// What the list does with one item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Browse(String),
+    Launch(String),
+    Stay,
+}
+
+/// `target` is the folder a shortcut points at. A file ignores it.
+pub(crate) fn decide(kind: OpenKind, path: &str, target: Option<&str>) -> Decision {
+    match kind {
+        OpenKind::Folder => Decision::Browse(path.to_string()),
+        OpenKind::FolderLink => match target.map(str::trim).filter(|text| !text.is_empty()) {
+            Some(target) => Decision::Browse(target.to_string()),
+            None => Decision::Stay,
+        },
+        OpenKind::File => Decision::Launch(path.to_string()),
+        OpenKind::Missing => Decision::Stay,
+    }
+}
+
+/// One fake or real row. `blocked` is access denied, a missing target, or an offline drive.
+pub(crate) struct RowInput<'a> {
+    pub path: &'a str,
+    pub folder: bool,
+    pub link_target: Option<&'a str>,
+    pub blocked: bool,
+}
+
+pub(crate) fn decide_row(row: &RowInput<'_>) -> Decision {
+    let kind = if row.blocked {
+        OpenKind::Missing
+    } else if row.link_target.is_some_and(|target| !target.trim().is_empty()) {
+        OpenKind::FolderLink
+    } else if row.folder {
+        OpenKind::Folder
+    } else {
+        OpenKind::File
+    };
+    decide(kind, row.path, row.link_target)
+}
+
+/// Attribute probe of a folder we might browse. A share is [`Probe::Skip`]:
+/// this thread does not stat it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    Directory,
+    NotDirectory,
+    Error,
+    Skip,
+}
+
+/// `true` when browsing would move the pane onto a target it cannot open.
+pub(crate) fn folder_stays(probe: Probe) -> bool {
+    matches!(probe, Probe::Error | Probe::NotDirectory)
+}
+
+/// A listing failure other than "not found". Not found still walks to the parent.
+/// 2 is file not found, 3 is path not found.
+pub(crate) fn listing_failure_reverts(code: u32) -> bool {
+    code != 0 && code != 2 && code != 3
+}
+
+/// Parent of `path`, and the name to focus there. A drive root and a UNC root stay.
+pub(crate) struct UpPlan {
+    pub parent: Option<String>,
+    pub focus: Option<String>,
+}
+
+pub(crate) fn up_plan(path: &str) -> UpPlan {
+    let parent = kind::parent_path(path);
+    let focus = parent.as_ref().and_then(|_| child_name(path));
+    UpPlan { parent, focus }
+}
+
+fn child_name(path: &str) -> Option<String> {
+    let path = path.trim().trim_end_matches(['\\', '/']);
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("");
+    if name.is_empty() || name.ends_with(':') { None } else { Some(name.to_string()) }
+}
+
+/// Where the pointer went down, or the second click of a double-click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Press {
+    Item(usize),
+    /// Group header. A single click toggles it. A double-click does not.
+    Group,
+    Empty,
+    Divider(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PressAct {
+    Focus(usize),
+    Toggle,
+    Open(usize),
+    Fit(usize),
+    Ignore,
+}
+
+pub(crate) fn press_act(press: Press, double: bool) -> PressAct {
+    match (double, press) {
+        (false, Press::Item(index)) => PressAct::Focus(index),
+        (false, Press::Group) => PressAct::Toggle,
+        (true, Press::Item(index)) => PressAct::Open(index),
+        (true, Press::Divider(index)) => PressAct::Fit(index),
+        (false, Press::Divider(_) | Press::Empty) | (true, Press::Group | Press::Empty) => PressAct::Ignore,
+    }
+}
+
+/// Second click. The item or header from the first click wins, so a header
+/// that collapses and reveals a row underneath does not open that row.
+pub(crate) fn double_act(down: Press, here: Press) -> PressAct {
+    let _ = here;
+    match down {
+        Press::Group | Press::Empty => PressAct::Ignore,
+        Press::Divider(index) => press_act(Press::Divider(index), true),
+        Press::Item(index) => press_act(Press::Item(index), true),
+    }
+}
+
+/// One history entry: the folder, the focused name, and the scroll.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Place {
+    pub path: String,
+    pub focus: String,
+    pub top: usize,
+    pub scroll_x: i32,
+    pub scroll_y: i32,
+}
+
+/// Focus and scroll to apply once the new listing has rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Recall {
+    pub focus: String,
+    /// `None` scrolls the focused name into view. `Some` restores that top.
+    pub top: Option<usize>,
+    pub scroll_x: i32,
+    pub scroll_y: Option<i32>,
+}
+
+impl Recall {
+    pub(crate) fn restore(place: &Place) -> Self {
+        Self { focus: place.focus.clone(), top: Some(place.top), scroll_x: place.scroll_x, scroll_y: Some(place.scroll_y) }
+    }
+
+    pub(crate) fn reveal(name: String) -> Self {
+        Self { focus: name, top: None, scroll_x: 0, scroll_y: None }
+    }
+}
+
+/// Per-pane back and forward stacks. `cur` is the folder on screen.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Trail {
+    pub back: Vec<Place>,
+    pub cur: String,
+    pub fwd: Vec<Place>,
+}
+
+/// A new folder (opened item or parent). `left` is the folder we were in.
+pub(crate) fn arrive_new(trail: &mut Trail, arrived: &str, mut left: Place) {
+    if trail.cur.eq_ignore_ascii_case(arrived) {
+        return;
+    }
+    if !trail.cur.is_empty() {
+        left.path = trail.cur.clone();
+        trail.back.push(left);
+    }
+    trail.fwd.clear();
+    trail.cur = arrived.to_string();
+}
+
+/// `dest` was popped before the browse. `left` is the folder we are leaving.
+pub(crate) fn arrive_back(trail: &mut Trail, arrived: &str, mut left: Place) {
+    if !trail.cur.is_empty() && !trail.cur.eq_ignore_ascii_case(arrived) {
+        left.path = trail.cur.clone();
+        trail.fwd.push(left);
+    }
+    trail.cur = arrived.to_string();
+}
+
+pub(crate) fn arrive_forward(trail: &mut Trail, arrived: &str, mut left: Place) {
+    if !trail.cur.is_empty() && !trail.cur.eq_ignore_ascii_case(arrived) {
+        left.path = trail.cur.clone();
+        trail.back.push(left);
+    }
+    trail.cur = arrived.to_string();
+}
+
+/// Undo a visit that did not open. The failed path is dropped, not forwarded.
+pub(crate) fn undo_arrival(trail: &mut Trail) -> Option<Place> {
+    let prev = trail.back.pop()?;
+    trail.cur.clear();
+    Some(prev)
+}
+
+pub(crate) fn pop_back(trail: &mut Trail) -> Option<Place> {
+    trail.back.pop()
+}
+
+pub(crate) fn pop_forward(trail: &mut Trail) -> Option<Place> {
+    trail.fwd.pop()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row<'a>(path: &'a str, folder: bool, link: Option<&'a str>, blocked: bool) -> RowInput<'a> {
+        RowInput { path, folder, link_target: link, blocked }
+    }
+
+    #[test]
+    fn open_dispatch_covers_folder_link_file_and_missing() {
+        let folder = decide_row(&row(r"C:\work\docs", true, None, false));
+        assert_eq!(folder, Decision::Browse(r"C:\work\docs".into()));
+        let link = decide_row(&row(r"C:\work\docs.lnk", false, Some(r"D:\docs"), false));
+        assert_eq!(link, Decision::Browse(r"D:\docs".into()));
+        let file = decide_row(&row(r"C:\work\notes.txt", false, None, false));
+        assert_eq!(file, Decision::Launch(r"C:\work\notes.txt".into()));
+        let missing = decide_row(&row(r"C:\work\gone.lnk", false, Some(r"D:\missing"), true));
+        assert_eq!(missing, Decision::Stay);
+        let denied = decide_row(&row(r"C:\work\secret", true, None, true));
+        assert_eq!(denied, Decision::Stay);
+        assert_eq!(decide(OpenKind::FolderLink, r"C:\a.lnk", None), Decision::Stay);
+        assert!(folder_stays(Probe::Error));
+        assert!(folder_stays(Probe::NotDirectory));
+        assert!(!folder_stays(Probe::Directory));
+        assert!(!folder_stays(Probe::Skip));
+    }
+
+    #[test]
+    fn up_from_a_nested_folder_a_drive_root_and_a_unc_root() {
+        let nested = up_plan(r"C:\work\docs");
+        assert_eq!(nested.parent.as_deref(), Some(r"C:\work"));
+        assert_eq!(nested.focus.as_deref(), Some("docs"));
+        let deep = up_plan(r"C:\work\docs\");
+        assert_eq!(deep.parent.as_deref(), Some(r"C:\work"));
+        assert_eq!(deep.focus.as_deref(), Some("docs"));
+        let root = up_plan(r"C:\");
+        assert_eq!(root.parent, None);
+        assert_eq!(root.focus, None);
+        let letter = up_plan(r"C:\Windows");
+        assert_eq!(letter.parent.as_deref(), Some(r"C:\"));
+        assert_eq!(letter.focus.as_deref(), Some("Windows"));
+        let unc_root = up_plan(r"\\server\share");
+        assert_eq!(unc_root.parent, None);
+        assert_eq!(unc_root.focus, None);
+        let unc = up_plan(r"\\server\share\docs");
+        assert_eq!(unc.parent.as_deref(), Some(r"\\server\share"));
+        assert_eq!(unc.focus.as_deref(), Some("docs"));
+        assert_eq!(up_plan("shell:Desktop").parent, None);
+    }
+
+    #[test]
+    fn back_after_open_restores_focus_and_scroll() {
+        let mut trail = Trail::default();
+        arrive_new(&mut trail, r"C:\work", Place { focus: "docs".into(), top: 12, scroll_x: 40, scroll_y: 80, ..Place::default() });
+        assert_eq!(trail.cur, r"C:\work");
+        assert!(trail.back.is_empty(), "the first folder has nothing behind it");
+        arrive_new(&mut trail, r"C:\work\docs", Place { focus: "docs".into(), top: 12, scroll_x: 40, scroll_y: 80, ..Place::default() });
+        assert_eq!(trail.back.len(), 1);
+        assert_eq!(trail.back[0].path, r"C:\work");
+        assert_eq!(trail.back[0].focus, "docs");
+        assert_eq!(trail.back[0].top, 12);
+        assert_eq!(trail.back[0].scroll_x, 40);
+        assert_eq!(trail.back[0].scroll_y, 80);
+        assert!(trail.fwd.is_empty());
+        let dest = pop_back(&mut trail).unwrap();
+        let recall = Recall::restore(&dest);
+        assert_eq!(recall.focus, "docs");
+        assert_eq!(recall.top, Some(12));
+        assert_eq!(recall.scroll_x, 40);
+        assert_eq!(recall.scroll_y, Some(80));
+        arrive_back(&mut trail, r"C:\work", Place { focus: "readme.txt".into(), top: 1, scroll_x: 0, scroll_y: 16, ..Place::default() });
+        assert_eq!(trail.cur, r"C:\work");
+        assert_eq!(trail.fwd.len(), 1);
+        assert_eq!(trail.fwd[0].path, r"C:\work\docs");
+        assert_eq!(trail.fwd[0].focus, "readme.txt");
+        assert_eq!(trail.fwd[0].scroll_y, 16);
+        let again = pop_forward(&mut trail).unwrap();
+        arrive_forward(&mut trail, r"C:\work\docs", Place::default());
+        assert_eq!(again.focus, "readme.txt");
+        assert_eq!(trail.cur, r"C:\work\docs");
+    }
+
+    #[test]
+    fn up_is_a_new_history_entry_and_a_failed_open_drops_that_entry() {
+        let mut trail = Trail::default();
+        arrive_new(&mut trail, r"C:\work\docs", Place::default());
+        arrive_new(&mut trail, r"C:\work", Place { focus: "readme.txt".into(), top: 2, ..Place::default() });
+        assert_eq!(trail.cur, r"C:\work");
+        assert_eq!(trail.back[0].path, r"C:\work\docs");
+        assert_eq!(trail.back[0].focus, "readme.txt");
+        let back = undo_arrival(&mut trail).unwrap();
+        assert_eq!(back.path, r"C:\work\docs");
+        assert_eq!(back.focus, "readme.txt");
+        assert_eq!(back.top, 2);
+        assert!(trail.cur.is_empty());
+        assert!(trail.fwd.is_empty(), "a failed open is not a forward target");
+    }
+
+    #[test]
+    fn a_header_double_click_does_not_open_or_toggle_twice() {
+        assert_eq!(press_act(Press::Group, false), PressAct::Toggle);
+        assert_eq!(press_act(Press::Group, true), PressAct::Ignore);
+        assert_eq!(double_act(Press::Group, Press::Item(4)), PressAct::Ignore);
+        assert_eq!(double_act(Press::Empty, Press::Item(1)), PressAct::Ignore);
+        assert_eq!(double_act(Press::Item(3), Press::Item(9)), PressAct::Open(3));
+        assert_eq!(press_act(Press::Item(3), false), PressAct::Focus(3));
+        assert_eq!(double_act(Press::Divider(1), Press::Empty), PressAct::Fit(1));
+        let header = [press_act(Press::Group, false), double_act(Press::Group, Press::Group)];
+        assert_eq!(header, [PressAct::Toggle, PressAct::Ignore]);
+    }
+
+    #[test]
+    fn access_denied_and_not_ready_revert_and_not_found_does_not() {
+        assert!(listing_failure_reverts(5));
+        assert!(listing_failure_reverts(21));
+        assert!(listing_failure_reverts(53));
+        assert!(!listing_failure_reverts(2));
+        assert!(!listing_failure_reverts(3));
+        assert!(!listing_failure_reverts(0));
+    }
+}
