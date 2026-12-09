@@ -7,7 +7,7 @@
 //! one grid row at a time, and a blit is reused only when that shift keeps a
 //! whole row of pixels.
 
-use super::layout::{reveal, scroll_paint, FullReason, PxRect, ScrollBox, ScrollPaint};
+use super::layout::{reveal, row_selected, scroll_paint, FullReason, PxRect, RowLook, ScrollBox, ScrollPaint};
 use crate::{px, LIST_ROW_DIP};
 
 /// Keeps the shared 28 DIP tile token referenced. Small icons use the 21 px
@@ -208,6 +208,13 @@ pub(crate) fn label_lines(mode: Mode) -> u8 {
 /// the paint does not have a separate kind for those glyphs.
 pub(crate) fn large_tile_has_frame(is_folder: bool, has_thumbnail: bool) -> bool {
     !is_folder && !has_thumbnail
+}
+
+/// Whether the large-icon white plate is drawn. Explorer paints it behind an
+/// unselected file icon only: a selected tile is filled with the selection
+/// colour and the icon sits directly on it, with no plate and no edge.
+pub(crate) fn draw_plate(shell_icon: i32, dir: bool, has_thumb: bool, look: RowLook) -> bool {
+    shell_icon == 96 && large_tile_has_frame(dir, has_thumb) && !row_selected(look)
 }
 
 /// Top-left of the square icon box. The box is `icon` px on a side and starts `pad` below the cell.
@@ -1254,6 +1261,15 @@ mod tests {
     #[test]
     fn large_tile_frame_skips_a_thumbnail() {
         assert!(!large_tile_has_frame(false, true), "photo.png and 写真.jpg");
+    }
+
+    #[test]
+    fn draw_plate_is_for_an_unselected_large_file_tile_only() {
+        assert!(draw_plate(96, false, false, RowLook::Normal), "unselected file");
+        assert!(!draw_plate(96, false, false, RowLook::SelectedFocus), "selected file");
+        assert!(!draw_plate(96, true, false, RowLook::Normal), "folder");
+        assert!(!draw_plate(96, false, true, RowLook::Normal), "thumbnail");
+        assert!(!draw_plate(48, false, false, RowLook::Normal), "non-96 shell icon");
     }
 
     #[test]

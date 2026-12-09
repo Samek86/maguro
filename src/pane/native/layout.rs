@@ -122,6 +122,17 @@ pub(crate) fn row_look(selected: bool, window_focused: bool, hover: bool) -> Row
     }
 }
 
+/// True for the four selected looks, focused or idle, hovered or not.
+pub(crate) fn row_selected(look: RowLook) -> bool {
+    matches!(
+        look,
+        RowLook::SelectedFocus
+            | RowLook::SelectedFocusHover
+            | RowLook::SelectedIdle
+            | RowLook::SelectedIdleHover
+    )
+}
+
 /// Fill, and the dark selection bar when this state has one.
 pub(crate) fn row_style(dark: bool, look: RowLook) -> (u32, Option<u32>) {
     let colors = list_colors(dark);
@@ -1248,6 +1259,16 @@ mod tests {
         assert_eq!(row_look(true, false, true), RowLook::SelectedIdleHover);
         assert_eq!(row_look(false, true, true), RowLook::Hover);
         assert_eq!(row_look(false, false, false), RowLook::Normal);
+    }
+
+    #[test]
+    fn row_selected_is_true_only_for_the_four_selected_looks() {
+        assert!(!row_selected(RowLook::Normal));
+        assert!(!row_selected(RowLook::Hover));
+        assert!(row_selected(RowLook::SelectedFocus));
+        assert!(row_selected(RowLook::SelectedFocusHover));
+        assert!(row_selected(RowLook::SelectedIdle));
+        assert!(row_selected(RowLook::SelectedIdleHover));
     }
 
     #[test]
