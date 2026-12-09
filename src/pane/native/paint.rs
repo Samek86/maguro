@@ -1246,9 +1246,11 @@ impl Renderer {
     fn draw_glyph(&mut self, frame: &Frame, row: &RowPaint, x: f32, y: f32, icon: i32) {
         let px = icon.max(1) as u32;
         // The plate is decided after the thumbnail lookup. A photo that has
-        // pixels is not a file-icon tile. A folder never is.
+        // pixels is not a file-icon tile. A folder never is. A selected file
+        // tile sits straight on the selection fill, as Explorer draws it.
         let thumb = if row.thumb_w > 0 && row.thumb_h > 0 { self.thumb_bitmap(frame, row, px) } else { None };
-        let plated = frame.shell_icon == 96 && super::grid::large_tile_has_frame(row.dir, thumb.is_some());
+        let file_tile = frame.shell_icon == 96 && super::grid::large_tile_has_frame(row.dir, thumb.is_some());
+        let plated = super::grid::draw_plate(frame.shell_icon, row.dir, thumb.is_some(), row.look);
         if plated {
             let rect = d2rect(x, y, x + icon as f32, y + icon as f32);
             fill(&self.target, &rect, &self.plate);
@@ -1264,7 +1266,7 @@ impl Renderer {
             unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
             // Medium photos keep the line around the fitted bitmap. A large
             // thumbnail has no tile and no extra stroke.
-            if !plated && frame.shell_icon != 96 {
+            if !file_tile && frame.shell_icon != 96 {
                 hairline(&self.target, dest, &self.line);
             }
             drew = true;
