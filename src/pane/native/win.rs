@@ -34,7 +34,7 @@ use crate::pane::native::grid::{self, Mode};
 use crate::pane::native::group::{self, Flow, GroupKey, GroupSpec, Place, SlotKey};
 use crate::pane::native::layout::{
     self, anchor_row, autofit_span, clamp_hscroll, clamp_top, hit_shown, hit_test, hover_rows, invalidate_rects, list_colors_accent, metrics, next_sort, page_rows, row_invalidate_rect, row_look, row_style,
-    rows_touching, scroll_paint, shown_width, update_covers_most, visible_band, wheel_rows, BlitBand, FullReason, Hit, PxRect, ScrollBox, ScrollPaint,
+    rows_touching, scroll_paint, shown_width, update_covers_most, visible_band, wheel_delta_rows, wheel_rows, BlitBand, FullReason, Hit, PxRect, ScrollBox, ScrollPaint,
 };
 use crate::pane::native::snap;
 use crate::pane::native::model::{request_model, Column, ListModel, ModelRequest, ModelSlot, SortSpec};
@@ -1053,6 +1053,7 @@ fn start_listing(hwnd: HWND, path: &str) {
             drop_rename_for(st, hwnd, super::rename_click::Interrupt::FolderChanged);
             st.anchor = None;
             st.top = 0;
+            st.wheel = 0;
             st.focus = 0;
             st.scroll_x = 0;
             st.hover = None;
@@ -2097,6 +2098,7 @@ fn place_mode(hwnd: HWND, mode: Mode, user: bool) {
             st.echo_mode = None;
         }
         st.view = mode;
+        st.wheel = 0;
         st.scroll_x = 0;
         st.icon_force = true;
         st.icon_span = (0, 0, 0, 0);
@@ -4055,9 +4057,9 @@ fn apply_drag_step(hwnd: HWND, st: &mut State, dy: i32, dx: i32) -> Option<(usiz
     if dy != 0 {
         if st.icon() {
             let g = icon_geom(hwnd, st);
-            scroll_icon(st, dy, &g);
+            scroll_icon(st, dy, &g, FocusRule::Clamp);
         } else {
-            scroll_rows(st, dy, body_page(hwnd, st.dpi));
+            scroll_rows(st, dy, body_page(hwnd, st.dpi), FocusRule::Clamp);
         }
     }
     if dx != 0 && !st.icon() {
@@ -4552,9 +4554,9 @@ fn on_band_tick(hwnd: HWND) {
             let prev = (st.top, st.focus, st.scroll_y);
             if st.icon() {
                 let g = icon_geom(hwnd, st);
-                scroll_icon(st, delta, &g);
+                scroll_icon(st, delta, &g, FocusRule::Clamp);
             } else {
-                scroll_rows(st, delta, body_page(hwnd, st.dpi));
+                scroll_rows(st, delta, body_page(hwnd, st.dpi), FocusRule::Clamp);
             }
             scrolled = Some(prev);
         }
@@ -6094,12 +6096,12 @@ fn on_wheel(hwnd: HWND, delta: i32) {
         let steps = wheel_rows(&mut st.wheel, delta, lines);
         if st.icon() {
             let g = icon_geom(hwnd, st);
-            let delta_rows = if lines < 0 { steps * g.page_rows as i32 } else { steps * lines.max(0) };
-            scroll_icon(st, delta_rows, &g);
+            let delta_rows = wheel_delta_rows(steps, lines, g.page_rows as i32);
+            scroll_icon(st, delta_rows, &g, FocusRule::Keep);
         } else {
             let page = body_page(hwnd, st.dpi);
-            let delta_rows = if lines < 0 { steps * page as i32 } else { steps };
-            scroll_rows(st, delta_rows, page);
+            let delta_rows = wheel_delta_rows(steps, lines, page as i32);
+            scroll_rows(st, delta_rows, page, FocusRule::Keep);
         }
         old
     });
@@ -6156,7 +6158,7 @@ fn on_vscroll(hwnd: HWND, code: u32) {
                 } else {
                     0
                 };
-                scroll_icon(st, delta, &g);
+                scroll_icon(st, delta, &g, FocusRule::Keep);
             }
             }
         } else {
@@ -6184,7 +6186,7 @@ fn on_vscroll(hwnd: HWND, code: u32) {
                 } else {
                     0
                 };
-                scroll_rows(st, delta, page);
+                scroll_rows(st, delta, page, FocusRule::Keep);
             }
             if !(st.grouped() && !st.icon()) {
                 st.anchor = st.rows.get(st.top).copied();
@@ -6234,7 +6236,10 @@ fn on_hscroll(hwnd: HWND, code: u32) {
     invalidate_full(hwnd, "scroll");
 }
 
-fn scroll_icon(st: &mut State, delta_rows: i32, g: &IconGeom) {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FocusRule { Keep, Clamp }
+
+fn scroll_icon(st: &mut State, delta_rows: i32, g: &IconGeom, rule: FocusRule) {
     if st.grouped() {
         let step = if delta_rows == i32::MIN / 4 {
             -st.scroll_y
@@ -6248,10 +6253,12 @@ fn scroll_icon(st: &mut State, delta_rows: i32, g: &IconGeom) {
             st.top = item;
             st.anchor = st.rows.get(item).copied();
             let last = st.flow.items_in_y(st.scroll_y, st.scroll_y.saturating_add(g.body_h)).last().copied().unwrap_or(item);
-            if st.focus < item {
-                st.focus = item;
-            } else if st.focus > last {
-                st.focus = last;
+            if rule == FocusRule::Clamp {
+                if st.focus < item {
+                    st.focus = item;
+                } else if st.focus > last {
+                    st.focus = last;
+                }
             }
         }
         return;
@@ -6263,19 +6270,22 @@ fn scroll_icon(st: &mut State, delta_rows: i32, g: &IconGeom) {
     st.anchor = st.rows.get(st.top).copied();
     let count = st.rows.len();
     if count == 0 {
+        // An empty list has no item to keep focus on.
         st.focus = 0;
         return;
     }
     let page_items = g.rows.full_from(st.top / columns, g.body_h).saturating_mul(columns).max(1);
     let last = st.top.saturating_add(page_items).saturating_sub(1);
-    if st.focus < st.top {
-        st.focus = st.top;
-    } else if st.focus > last {
-        st.focus = last.min(count - 1);
+    if rule == FocusRule::Clamp {
+        if st.focus < st.top {
+            st.focus = st.top;
+        } else if st.focus > last {
+            st.focus = last.min(count - 1);
+        }
     }
 }
 
-fn scroll_rows(st: &mut State, delta: i32, page: usize) {
+fn scroll_rows(st: &mut State, delta: i32, page: usize, rule: FocusRule) {
     if st.grouped() && !st.icon() {
         let count = st.flow.detail_len();
         let next = if delta < 0 { st.top.saturating_sub((-delta) as usize) } else { st.top.saturating_add(delta as usize) };
@@ -6284,7 +6294,7 @@ fn scroll_rows(st: &mut State, delta: i32, page: usize) {
         if let Some(item) = st.flow.anchor_item(st.top) {
             let last_visual = st.top.saturating_add(page.saturating_sub(1));
             let focus_visual = st.flow.detail_row_of_item(st.focus).unwrap_or(item);
-            if focus_visual < st.top || focus_visual > last_visual {
+            if rule == FocusRule::Clamp && (focus_visual < st.top || focus_visual > last_visual) {
                 if let Place::Item(index) = st.flow.place_details(st.top) {
                     st.focus = index;
                 } else if let Place::Header(band) = st.flow.place_details(st.top) {
@@ -6303,14 +6313,17 @@ fn scroll_rows(st: &mut State, delta: i32, page: usize) {
     st.top = clamp_top(next, count, page);
     st.anchor = st.rows.get(st.top).copied();
     if count == 0 {
+        // An empty list has no item to keep focus on.
         st.focus = 0;
         return;
     }
     let last = st.top + page - 1;
-    if st.focus < st.top {
-        st.focus = st.top;
-    } else if st.focus > last {
-        st.focus = last.min(count - 1);
+    if rule == FocusRule::Clamp {
+        if st.focus < st.top {
+            st.focus = st.top;
+        } else if st.focus > last {
+            st.focus = last.min(count - 1);
+        }
     }
 }
 
@@ -8116,9 +8129,9 @@ pub(crate) fn channel_scroll(hwnd: HWND, how: ChannelScroll) -> std::result::Res
                 ChannelScroll::Delta(delta) => {
                     if st.icon() {
                         let g = icon_geom(hwnd, st);
-                        scroll_icon(st, *delta, &g);
+                        scroll_icon(st, *delta, &g, FocusRule::Clamp);
                     } else {
-                        scroll_rows(st, *delta, page);
+                        scroll_rows(st, *delta, page, FocusRule::Clamp);
                     }
                 }
                 ChannelScroll::Index(index) => {
