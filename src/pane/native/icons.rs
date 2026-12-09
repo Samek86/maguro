@@ -22,8 +22,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, GetIconInfo, PostMessageW, DI_NORMAL, HICON, ICONINFO};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_UNPINNED, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_UNPINNED, FILE_FLAGS_AND_ATTRIBUTES,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
@@ -54,11 +55,15 @@ pub(crate) fn icon_opacity(hidden: bool, cut: bool) -> f32 {
     if hidden || cut { GHOST_OPACITY } else { 1.0 }
 }
 
-const CLOUD_ATTR: u32 = FILE_ATTRIBUTE_OFFLINE.0
+/// Attributes whose icon carries a per-file shell overlay: cloud state,
+/// NTFS compression, and EFS encryption. One real lookup per distinct mask.
+const OVERLAY_ATTR: u32 = FILE_ATTRIBUTE_OFFLINE.0
     | FILE_ATTRIBUTE_PINNED.0
     | FILE_ATTRIBUTE_UNPINNED.0
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0
-    | FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+    | FILE_ATTRIBUTE_COMPRESSED.0
+    | FILE_ATTRIBUTE_ENCRYPTED.0;
 const CUSTOM_DIR: u32 = FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0;
 
 pub(crate) const WM_NATIVE_ICON: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 142;
@@ -210,7 +215,7 @@ pub(crate) fn is_hidden(attrs: u32) -> bool {
 }
 
 pub(crate) fn cloud_mask(attrs: u32) -> u32 {
-    attrs & CLOUD_ATTR
+    attrs & OVERLAY_ATTR
 }
 
 /// Per-file when the icon depends on this file. `.dll` stays on the extension: Explorer uses one icon.
@@ -1589,6 +1594,23 @@ mod tests {
         assert!(!decision.hit);
         assert_eq!(decision.work.len(), 1);
         assert!(matches!(decision.work[0], Work::Ext { .. }));
+    }
+
+    #[test]
+    fn compressed_and_encrypted_files_take_the_shell_overlay() {
+        let compressed = FILE_ATTRIBUTE_COMPRESSED.0;
+        let encrypted = FILE_ATTRIBUTE_ENCRYPTED.0;
+        assert_eq!(cloud_mask(0), 0);
+        assert_eq!(cloud_mask(FILE), 0);
+        assert_eq!(cloud_mask(compressed), compressed);
+        assert_eq!(cloud_mask(encrypted), encrypted);
+        assert_eq!(cloud_mask(compressed | encrypted), compressed | encrypted);
+        assert_eq!(cloud_mask(compressed | FILE_ATTRIBUTE_HIDDEN.0), compressed);
+        assert_eq!(cloud_mask(FILE_ATTRIBUTE_OFFLINE.0), FILE_ATTRIBUTE_OFFLINE.0);
+        assert_eq!(cloud_mask(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0), FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0);
+        assert_eq!(cloud_mask(FILE_ATTRIBUTE_PINNED.0), FILE_ATTRIBUTE_PINNED.0);
+        // The overlay mask is the part Explorer draws; other bits stay out of it.
+        assert_eq!(cloud_mask(FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0), 0);
     }
 
     #[test]

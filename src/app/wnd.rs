@@ -689,17 +689,22 @@ fn main_proc_inner(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     crate::store::flush_writes();
                 }
             }
-            // Windows light/dark changed. Queued so nothing is drawn inside the broadcast.
+            // Windows light/dark or Folder Options changed. Queued so nothing is drawn inside the broadcast.
             WM_SETTINGCHANGE => {
                 if lp.0 != 0 {
                     let wide = PCWSTR(lp.0 as *const u16);
-                    if wide.to_string().is_ok_and(|s| s == "ImmersiveColorSet") {
-                        _ = PostMessageW(Some(h), WM_THEME_SYNC, WPARAM(0), LPARAM(0));
+                    if let Ok(s) = wide.to_string() {
+                        if s == "ImmersiveColorSet" {
+                            _ = PostMessageW(Some(h), WM_THEME_SYNC, WPARAM(0), LPARAM(0));
+                        } else if s == "ShellState" {
+                            _ = PostMessageW(Some(h), WM_HIDDEN_SYNC, WPARAM(0), LPARAM(0));
+                        }
                     }
                 }
                 return DefWindowProcW(h, msg, wp, lp);
             }
             WM_THEME_SYNC => theme_sync(),
+            WM_HIDDEN_SYNC => crate::pane::native::on_hidden_changed(),
             WM_ENTERMENULOOP => {
                 settings::menu_enter();
                 crate::pane::marks_overlay::note_menu(true);

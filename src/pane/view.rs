@@ -2890,6 +2890,12 @@ pub(crate) unsafe fn hidden() -> bool {
     ss._bitfield1 & 1 != 0
 }
 
+pub(crate) unsafe fn super_hidden() -> bool {
+    let mut ss = SHELLSTATEA::default();
+    SHGetSetSettings(Some(&mut ss), SSF_SHOWSUPERHIDDEN, false);
+    ss._bitfield1 & 0x8000 != 0
+}
+
 pub(crate) unsafe fn toggle_hidden() {
     let mut ss = SHELLSTATEA::default();
     SHGetSetSettings(Some(&mut ss), SSF_SHOWALLOBJECTS, false);

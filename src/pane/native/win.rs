@@ -40,7 +40,7 @@ use crate::pane::native::snap;
 use crate::pane::native::model::{request_model, Column, ListModel, ModelRequest, ModelSlot, SortSpec};
 use crate::pane::native::paint::{Frame, GroupHeaderPaint, Renderer, RowPaint};
 use crate::pane::native::open;
-use crate::pane::native::route::{self, shown_rows, Gesture, Route};
+use crate::pane::native::route::{self, shown_rows, Gesture, HiddenRule, Route};
 use crate::pane::native::select::{self, Effect, Mods};
 use crate::pane::native::counters;
 use crate::pane::native::delta;
@@ -129,7 +129,7 @@ struct State {
     model_slot: Arc<ModelSlot>,
     sort: SortSpec,
     filter: String,
-    show_hidden: bool,
+    hidden: HiddenRule,
     /// `a.s.ext`. Display names are rebuilt when this changes.
     show_ext: bool,
     model: Option<ListModel>,
@@ -262,7 +262,7 @@ impl State {
             model_slot: Arc::new(ModelSlot::new()),
             sort: SortSpec::default(),
             filter: String::new(),
-            show_hidden: false,
+            hidden: HiddenRule { hidden: false, super_hidden: false },
             show_ext: true,
             model: None,
             rows: Vec::new(),
@@ -1092,7 +1092,7 @@ fn start_listing(hwnd: HWND, path: &str) {
         thumbs::retire(st.icon_gen);
         icons::bump_pixel_generation();
         thumbs::bump_generation();
-        st.show_hidden = unsafe { crate::hidden() };
+        st.hidden = unsafe { HiddenRule { hidden: crate::hidden(), super_hidden: crate::super_hidden() } };
         st.show_ext = show_ext;
         st.filter = crate::filter_of(st.pane);
         st.inflight = None;
@@ -1220,11 +1220,11 @@ pub(crate) unsafe fn on_ext_changed() {
 }
 
 pub(crate) unsafe fn on_hidden_changed() {
-    let show = crate::hidden();
+    let hidden = HiddenRule { hidden: crate::hidden(), super_hidden: crate::super_hidden() };
     let hwnds = crate::app(|a| a.panes.iter().flatten().filter(|p| p.list.is_native()).map(|p| p.native_hwnd).collect::<Vec<_>>());
     for hwnd in hwnds {
         with_state(hwnd, |st| {
-            st.show_hidden = show;
+            st.hidden = hidden;
             rebuild_rows(st);
             st.icons_timed = false;
             st.thumbs_timed = false;
@@ -3496,8 +3496,8 @@ fn rebuild_rows(st: &mut State) {
     };
     let listing = model.listing();
     let order = model.view();
-    let show = st.show_hidden;
-    st.rows = shown_rows(|index| listing.items().get(index as usize).map(|item| item.attrs), order, show);
+    let rule = st.hidden;
+    st.rows = shown_rows(|index| listing.items().get(index as usize).map(|item| item.attrs), order, rule);
     apply_group(st, focus_id);
 }
 
@@ -3516,7 +3516,7 @@ fn apply_group(st: &mut State, focus_id: Option<u32>) {
             return;
         };
         let listing = model.listing();
-        shown_rows(|index| listing.items().get(index as usize).map(|item| item.attrs), model.view(), st.show_hidden)
+        shown_rows(|index| listing.items().get(index as usize).map(|item| item.attrs), model.view(), st.hidden)
     };
     st.rows = flat;
     let spec = st.group;

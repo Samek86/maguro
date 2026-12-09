@@ -1,7 +1,8 @@
 //! What the drawn list handles itself, and what falls back to Explorer.
 //!
 //! Hidden files follow Explorer: a hidden name is shown only when "show hidden
-//! files" is on, and a name that is both hidden and system stays hidden.
+//! files" is on, and a name that is both hidden and system also needs
+//! "hide protected operating system files" off.
 
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
 
@@ -53,19 +54,29 @@ pub(crate) fn route(gesture: Gesture) -> Route {
     }
 }
 
-/// Same rule as the Explorer list: hidden+system stays hidden.
-pub(crate) fn row_visible(attrs: u32, show_hidden: bool) -> bool {
+/// The two Folder Options that decide whether hidden names are listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HiddenRule {
+    pub(crate) hidden: bool,
+    pub(crate) super_hidden: bool,
+}
+
+/// Same rule as the Explorer list: hidden+system needs both options.
+pub(crate) fn row_visible(attrs: u32, rule: HiddenRule) -> bool {
     let hidden = attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0;
     let system = attrs & FILE_ATTRIBUTE_SYSTEM.0 != 0;
-    if hidden && system {
-        return false;
+    if !hidden {
+        return true;
     }
-    !hidden || show_hidden
+    if system {
+        return rule.hidden && rule.super_hidden;
+    }
+    rule.hidden
 }
 
 /// Filtered view order with hidden rows removed. `order` is listing indexes.
-pub(crate) fn shown_rows(attrs_of: impl Fn(u32) -> Option<u32>, order: &[u32], show_hidden: bool) -> Vec<u32> {
-    order.iter().copied().filter(|&index| attrs_of(index).is_some_and(|attrs| row_visible(attrs, show_hidden))).collect()
+pub(crate) fn shown_rows(attrs_of: impl Fn(u32) -> Option<u32>, order: &[u32], rule: HiddenRule) -> Vec<u32> {
+    order.iter().copied().filter(|&index| attrs_of(index).is_some_and(|attrs| row_visible(attrs, rule))).collect()
 }
 
 #[cfg(test)]
@@ -96,12 +107,22 @@ mod tests {
     fn hidden_and_system_rows_follow_explorer() {
         let hidden = FILE_ATTRIBUTE_HIDDEN.0;
         let system = FILE_ATTRIBUTE_SYSTEM.0;
-        assert!(row_visible(0, false));
-        assert!(row_visible(system, false));
-        assert!(!row_visible(hidden, false));
-        assert!(row_visible(hidden, true));
-        assert!(!row_visible(hidden | system, false));
-        assert!(!row_visible(hidden | system, true));
+        let neither = HiddenRule { hidden: false, super_hidden: false };
+        let hidden_only = HiddenRule { hidden: true, super_hidden: false };
+        let super_only = HiddenRule { hidden: false, super_hidden: true };
+        let both = HiddenRule { hidden: true, super_hidden: true };
+        for rule in [neither, hidden_only, super_only, both] {
+            assert!(row_visible(0, rule), "{rule:?}");
+            assert!(row_visible(system, rule), "system alone stays visible: {rule:?}");
+        }
+        assert!(!row_visible(hidden, neither));
+        assert!(!row_visible(hidden, super_only));
+        assert!(row_visible(hidden, hidden_only));
+        assert!(row_visible(hidden, both));
+        assert!(!row_visible(hidden | system, neither));
+        assert!(!row_visible(hidden | system, hidden_only));
+        assert!(!row_visible(hidden | system, super_only));
+        assert!(row_visible(hidden | system, both));
         let order = [0, 1, 2, 3];
         let attrs = |index: u32| match index {
             0 => Some(0),
@@ -109,7 +130,8 @@ mod tests {
             2 => Some(hidden | system),
             _ => Some(system),
         };
-        assert_eq!(shown_rows(attrs, &order, false), vec![0, 3]);
-        assert_eq!(shown_rows(attrs, &order, true), vec![0, 1, 3]);
+        assert_eq!(shown_rows(attrs, &order, neither), vec![0, 3]);
+        assert_eq!(shown_rows(attrs, &order, hidden_only), vec![0, 1, 3]);
+        assert_eq!(shown_rows(attrs, &order, both), vec![0, 1, 2, 3]);
     }
 }
