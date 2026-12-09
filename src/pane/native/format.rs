@@ -1,13 +1,20 @@
 //! Explorer details text. Dates use the short date and short time.
 //! Sizes are kilobytes rounded up, like `StrFormatKBSize`. Folders are blank.
+//! The kilobyte unit comes from Windows, so it follows the display language.
 //!
-//! Callers pass a locale name. `None` is the user locale. Tests pass `en-US`.
+//! Callers pass a locale name. `None` is the user locale and asks Windows for
+//! Explorer's own unit text. Tests pass `en-US`, which keeps the ` KB` suffix.
+
+use std::sync::OnceLock;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Globalization::{GetDateFormatEx, GetLocaleInfoEx, GetNumberFormatEx, GetTimeFormatEx, DATE_SHORTDATE, LOCALE_SDECIMAL, LOCALE_STHOUSAND, NUMBERFMTW, TIME_NOSECONDS};
+use windows::Win32::Storage::EnhancedStorage::PKEY_Size;
 use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Time::FileTimeToSystemTime;
+use windows::Win32::UI::Shell::PropertiesSystem::{PSFormatForDisplay, PDFF_ALWAYSKB};
 
 /// `filetime` is a UTC `FILETIME` bit pattern. The text is local time.
 pub(crate) fn format_filetime(filetime: u64, locale: Option<&str>) -> String {
@@ -39,7 +46,32 @@ pub(crate) fn format_size(bytes: u64, folder: bool, locale: Option<&str>) -> Str
         return String::new();
     }
     let kb = if bytes == 0 { 0 } else { bytes.div_ceil(1024) };
-    format!("{} KB", format_grouped(kb, locale))
+    if locale.is_none() {
+        format!("{}{}", format_grouped(kb, None), kb_suffix())
+    } else {
+        format!("{} KB", format_grouped(kb, locale))
+    }
+}
+
+/// Explorer's text for 1024 bytes, minus the leading `1`, e.g. `" KB"` or `"KB"`.
+fn kb_suffix() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut buf = [0u16; 64];
+        let sample = PROPVARIANT::from(1024u64);
+        let ok = unsafe { PSFormatForDisplay(&PKEY_Size, &sample, PDFF_ALWAYSKB, &mut buf) };
+        ok.ok()
+            .and_then(|()| {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                suffix_from(&String::from_utf16_lossy(&buf[..len])).map(str::to_owned)
+            })
+            .unwrap_or_else(|| " KB".to_string())
+    })
+}
+
+fn suffix_from(sample: &str) -> Option<&str> {
+    let rest = sample.strip_prefix('1')?;
+    if rest.starts_with(|c: char| c.is_ascii_digit()) { None } else { Some(rest) }
 }
 
 #[cfg(test)]
@@ -144,5 +176,15 @@ mod tests {
         assert_eq!(format_size(1_048_576, false, Some("en-US")), "1,024 KB");
         assert_eq!(kb_rounded_up(0), 0);
         assert_eq!(kb_rounded_up(1025), 2);
+    }
+
+    #[test]
+    fn explorer_kb_suffix() {
+        assert_eq!(suffix_from("1 KB"), Some(" KB"));
+        assert_eq!(suffix_from("1KB"), Some("KB"));
+        assert_eq!(suffix_from("1 Ko"), Some(" Ko"));
+        assert_eq!(suffix_from(""), None);
+        assert_eq!(suffix_from("12 KB"), None);
+        assert_eq!(suffix_from("x KB"), None);
     }
 }
