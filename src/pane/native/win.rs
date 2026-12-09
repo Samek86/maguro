@@ -3633,6 +3633,19 @@ fn relayout_group(hwnd: HWND, st: &mut State) {
     ensure_flow(hwnd, st);
 }
 
+/// Collapse or expand one group header. Returns the client y from which the
+/// list below needs repainting, or `None` when the band is gone.
+fn toggle_band(hwnd: HWND, st: &mut State, band: usize) -> Option<i32> {
+    let id = st.flow.bands.get(band)?.id.clone();
+    group::toggle_collapsed(&mut st.collapsed, st.group.key, &id);
+    relayout_group(hwnd, st);
+    st.icon_gen = st.icon_gen.wrapping_add(1).max(1);
+    icons::retire(st.icon_gen);
+    thumbs::retire(st.icon_gen);
+    st.icon_force = true;
+    Some(group_client_y(hwnd, st, band))
+}
+
 fn note_timing(st: &mut State) {
     // The first-paint pump and the type-name follow-up both read `saw_first`.
     // The timing file is optional, so the flag has to move before that return.
@@ -5870,17 +5883,16 @@ fn on_down(hwnd: HWND, (x, y): (i32, i32), mods: Mods, alt: bool, pane_was_activ
                 st.held_open = Some(open::activation_views(row, &selected, selected.len() > 1));
             }
             Hit::Group(band) => {
-                st.down = Some(open::Press::Group);
-                if open::press_act(open::Press::Group, false) == open::PressAct::Toggle {
-                    if let Some(id) = st.flow.bands.get(band).map(|item| item.id.clone()) {
-                        group::toggle_collapsed(&mut st.collapsed, st.group.key, &id);
-                        relayout_group(hwnd, st);
-                        st.icon_gen = st.icon_gen.wrapping_add(1).max(1);
-                        icons::retire(st.icon_gen);
-                        thumbs::retire(st.icon_gen);
-                        st.icon_force = true;
-                        collapse_from = Some(group_client_y(hwnd, st, band));
-                    }
+                // The chevron is a fixed client-x target; it does not scroll
+                // with the columns. Everything else in the header is text.
+                let press = if open::group_chevron_hit(x, metrics(st.dpi).pad_x, st.dpi) {
+                    open::Press::GroupChevron
+                } else {
+                    open::Press::GroupText
+                };
+                st.down = Some(press);
+                if open::press_act(press, false) == open::PressAct::Toggle {
+                    collapse_from = toggle_band(hwnd, st, band);
                 }
             }
             Hit::None => {
@@ -5932,26 +5944,48 @@ fn on_double(hwnd: HWND, (x, y): (i32, i32), wp: u32) {
     let mut fit = None;
     let mut open_at = None;
     let mut go_up = false;
+    let mut toggle_group = None;
     with_state(hwnd, |st| {
         let down = st.down.unwrap_or(open::Press::Empty);
         let hit = hit_of(hwnd, st, x, y);
         let here = match hit {
             Hit::Divider(index) => open::Press::Divider(index),
             Hit::Row(row) => open::Press::Item(row),
-            Hit::Group(_) => open::Press::Group,
+            Hit::Group(_) => {
+                if open::group_chevron_hit(x, metrics(st.dpi).pad_x, st.dpi) {
+                    open::Press::GroupChevron
+                } else {
+                    open::Press::GroupText
+                }
+            }
             _ => open::Press::Empty,
         };
-        // A group header toggled on the first click. This click does not toggle
-        // again, and it does not open a row that slid under the cursor.
+        // The chevron already toggled on the first click. A double-click on
+        // the header text toggles once here, and a double-click that started
+        // on a header never opens a row that slid under the cursor.
         match open::double_act(down, here) {
             open::PressAct::Open(row) => open_at = Some(row),
             open::PressAct::Fit(index) => fit = Some(index),
+            open::PressAct::Toggle => {
+                if let Hit::Group(band) = hit {
+                    toggle_group = Some(band);
+                }
+            }
             _ if blank_double(st, down, hit, y, ctrl, shift, dblup) => go_up = true,
             _ => {}
         }
         st.drag = None;
         st.down = None;
     });
+    if let Some(band) = toggle_group {
+        let y = with_state(hwnd, |st| toggle_band(hwnd, st, band)).flatten();
+        if let Some(y) = y {
+            invalidate_below(hwnd, y);
+            sync_bars(hwnd);
+            schedule_icons(hwnd);
+        }
+        return;
+    }
     if let Some(index) = fit {
         fit_column(hwnd, index);
         let pane = with_state(hwnd, |st| {
