@@ -723,10 +723,19 @@ pub(crate) fn wheel_rows(carry: &mut i32, delta: i32, lines: i32) -> i32 {
         *carry = 0;
         return if delta > 0 { -1 } else if delta < 0 { 1 } else { 0 };
     }
+    // A reversed wheel starts a fresh notch; a leftover of the old direction must not eat it.
+    if *carry != 0 && delta != 0 && (*carry > 0) != (delta > 0) {
+        *carry = 0;
+    }
     *carry = carry.saturating_add(delta);
     let notches = *carry / WHEEL_DELTA;
     *carry -= notches * WHEEL_DELTA;
     -notches * lines.max(0)
+}
+
+/// Rows to scroll for `steps` notches. `lines < 0` means "one screen": one page per notch.
+pub(crate) fn wheel_delta_rows(steps: i32, lines: i32, page_rows: i32) -> i32 {
+    if lines < 0 { steps * page_rows.max(1) } else { steps }
 }
 
 pub(crate) fn first_direction(column: Column) -> Direction {
@@ -1034,6 +1043,23 @@ mod tests {
         assert_eq!(wheel_rows(&mut carry, 40, 3), 0);
         assert_eq!(wheel_rows(&mut carry, 80, 3), -3);
         assert_eq!(wheel_rows(&mut carry, 120, -1), -1);
+        let mut carry = 105;
+        assert_eq!(wheel_rows(&mut carry, -120, 3), 3);
+        assert_eq!(carry, 0);
+        let mut carry = 105;
+        assert_eq!(wheel_rows(&mut carry, 15, 3), -3);
+        assert_eq!(carry, 0);
+        let mut carry = -15;
+        assert_eq!(wheel_rows(&mut carry, 120, 3), -3);
+        assert_eq!(carry, 0);
+        let mut carry = 0;
+        assert_eq!((0..8).map(|_| wheel_rows(&mut carry, -15, 3)).sum::<i32>(), 3);
+        assert_eq!(carry, 0);
+        assert_eq!(wheel_delta_rows(3, 3, 29), 3);
+        assert_eq!(wheel_delta_rows(-3, 3, 29), -3);
+        assert_eq!(wheel_delta_rows(1, -1, 29), 29);
+        assert_eq!(wheel_delta_rows(-1, -1, 29), -29);
+        assert_eq!(wheel_delta_rows(2, -1, 0), 2);
         assert!(!shell_scroll_is_cheap(false, 10));
         assert!(shell_scroll_is_cheap(true, 10));
         assert!(!shell_scroll_is_cheap(true, 5000));
