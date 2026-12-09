@@ -76,6 +76,7 @@ pub(crate) const ID_WS_RENAME: usize = 1920;
 pub(crate) const ID_WS_CLEAR: usize = 1930;
 pub(crate) const ID_WS_CONFIRM: usize = 1940;
 pub(crate) const WM_THEME_SYNC: u32 = WM_APP + 47;
+pub(crate) const WM_HIDDEN_SYNC: u32 = WM_APP + 67; // Folder Options changed: re-filter native lists
 pub(crate) const WM_THEME_PANE: u32 = WM_APP + 63; // rebuild one shell view for the theme that just changed
 pub(crate) const WM_THEME_SCROLL: u32 = WM_APP + 64; // scroll and select-all, after that view has rows
 pub(crate) const WM_THEME_RELAUNCH: u32 = WM_APP + 65; // DirectUIHWND birth theme: save+relaunch after theme flip
