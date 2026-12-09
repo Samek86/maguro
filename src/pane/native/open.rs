@@ -103,8 +103,11 @@ fn child_name(path: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Press {
     Item(usize),
-    /// Group header. A single click toggles it. A double-click does not.
-    Group,
+    /// Group header chevron. A single click toggles it; the second click of a
+    /// double-click does not toggle it again.
+    GroupChevron,
+    /// Group header text. A single click does nothing; a double-click toggles.
+    GroupText,
     Empty,
     Divider(usize),
 }
@@ -121,11 +124,21 @@ pub(crate) enum PressAct {
 pub(crate) fn press_act(press: Press, double: bool) -> PressAct {
     match (double, press) {
         (false, Press::Item(index)) => PressAct::Focus(index),
-        (false, Press::Group) => PressAct::Toggle,
+        (false, Press::GroupChevron) => PressAct::Toggle,
         (true, Press::Item(index)) => PressAct::Open(index),
         (true, Press::Divider(index)) => PressAct::Fit(index),
-        (false, Press::Divider(_) | Press::Empty) | (true, Press::Group | Press::Empty) => PressAct::Ignore,
+        (false, Press::GroupText | Press::Divider(_) | Press::Empty)
+        | (true, Press::GroupChevron | Press::GroupText | Press::Empty) => PressAct::Ignore,
     }
+}
+
+/// The group chevron's click target: the drawn mark plus a 4 DIP margin on
+/// both sides. The painter draws it at `left = pad_x` with a 10 DIP mark.
+pub(crate) fn group_chevron_hit(x: i32, pad_x: i32, dpi: i32) -> bool {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let left = pad_x as f32 - 4.0 * scale;
+    let right = pad_x as f32 + 14.0 * scale;
+    (x as f32) >= left && (x as f32) < right
 }
 
 /// What the hosted list calls a row when it decides a multi-selection.
@@ -184,11 +197,16 @@ pub(crate) fn empty_double_up(dblup: bool, ctrl: bool, shift: bool) -> bool {
 }
 
 /// Second click. The item or header from the first click wins, so a header
-/// that collapses and reveals a row underneath does not open that row.
+/// that collapses and reveals a row underneath does not open that row. A
+/// double-click on the header text toggles it once; the chevron already
+/// toggled on the first click.
 pub(crate) fn double_act(down: Press, here: Press) -> PressAct {
-    let _ = here;
     match down {
-        Press::Group | Press::Empty => PressAct::Ignore,
+        Press::GroupChevron | Press::Empty => PressAct::Ignore,
+        Press::GroupText => match here {
+            Press::GroupText | Press::GroupChevron => PressAct::Toggle,
+            _ => PressAct::Ignore,
+        },
         Press::Divider(index) => press_act(Press::Divider(index), true),
         Press::Item(index) => press_act(Press::Item(index), true),
     }
@@ -383,16 +401,53 @@ mod tests {
     }
 
     #[test]
-    fn a_header_double_click_does_not_open_or_toggle_twice() {
-        assert_eq!(press_act(Press::Group, false), PressAct::Toggle);
-        assert_eq!(press_act(Press::Group, true), PressAct::Ignore);
-        assert_eq!(double_act(Press::Group, Press::Item(4)), PressAct::Ignore);
-        assert_eq!(double_act(Press::Empty, Press::Item(1)), PressAct::Ignore);
-        assert_eq!(double_act(Press::Item(3), Press::Item(9)), PressAct::Open(3));
+    fn a_header_chevron_click_toggles_and_a_text_click_does_not() {
+        assert_eq!(press_act(Press::GroupChevron, false), PressAct::Toggle);
+        assert_eq!(press_act(Press::GroupText, false), PressAct::Ignore);
+        assert_eq!(press_act(Press::GroupChevron, true), PressAct::Ignore);
+        assert_eq!(press_act(Press::GroupText, true), PressAct::Ignore);
         assert_eq!(press_act(Press::Item(3), false), PressAct::Focus(3));
         assert_eq!(double_act(Press::Divider(1), Press::Empty), PressAct::Fit(1));
-        let header = [press_act(Press::Group, false), double_act(Press::Group, Press::Group)];
-        assert_eq!(header, [PressAct::Toggle, PressAct::Ignore]);
+    }
+
+    #[test]
+    fn a_header_text_double_click_toggles_once_and_never_opens_a_row() {
+        // The first text click does nothing, so the double-click toggles once.
+        let text = [press_act(Press::GroupText, false), double_act(Press::GroupText, Press::GroupText)];
+        assert_eq!(text, [PressAct::Ignore, PressAct::Toggle]);
+        // The chevron toggled on the way down; the second click must not repeat it.
+        let chevron = [press_act(Press::GroupChevron, false), double_act(Press::GroupChevron, Press::GroupChevron)];
+        assert_eq!(chevron, [PressAct::Toggle, PressAct::Ignore]);
+        // The text toggles once on the double-click; the chevron already
+        // toggled on the way down, so its second click is ignored.
+        assert_eq!(double_act(Press::GroupText, Press::GroupText), PressAct::Toggle);
+        assert_eq!(double_act(Press::GroupText, Press::GroupChevron), PressAct::Toggle);
+        assert_eq!(double_act(Press::GroupChevron, Press::GroupText), PressAct::Ignore);
+        // A double-click that started on the header must not open a row that
+        // slid under the cursor when the group collapsed, and one that ends
+        // off the header does nothing.
+        assert_eq!(double_act(Press::GroupText, Press::Item(4)), PressAct::Ignore);
+        assert_eq!(double_act(Press::GroupText, Press::Empty), PressAct::Ignore);
+        assert_eq!(double_act(Press::GroupChevron, Press::Item(4)), PressAct::Ignore);
+        assert_eq!(double_act(Press::Empty, Press::Item(1)), PressAct::Ignore);
+        assert_eq!(double_act(Press::Item(3), Press::Item(9)), PressAct::Open(3));
+    }
+
+    #[test]
+    fn the_group_chevron_hit_zone_covers_the_mark_and_a_four_dip_margin() {
+        // 96 DPI: pad_x = 12, mark 10, margin 4 -> [8, 26).
+        assert!(!group_chevron_hit(7, 12, 96));
+        assert!(group_chevron_hit(8, 12, 96));
+        assert!(group_chevron_hit(25, 12, 96));
+        assert!(!group_chevron_hit(26, 12, 96));
+        // 144 DPI: scale 1.5, pad_x = 18, mark 15, margin 6 -> [12, 39).
+        assert!(!group_chevron_hit(11, 18, 144));
+        assert!(group_chevron_hit(12, 18, 144));
+        assert!(group_chevron_hit(38, 18, 144));
+        assert!(!group_chevron_hit(39, 18, 144));
+        // Below 96 DPI the painter clamps to 96.
+        assert!(group_chevron_hit(8, 12, 72));
+        assert!(!group_chevron_hit(26, 12, 72));
     }
 
     #[test]
