@@ -1250,7 +1250,14 @@ impl Renderer {
         // tile sits straight on the selection fill, as Explorer draws it.
         let thumb = if row.thumb_w > 0 && row.thumb_h > 0 { self.thumb_bitmap(frame, row, px) } else { None };
         let file_tile = frame.shell_icon == 96 && super::grid::large_tile_has_frame(row.dir, thumb.is_some());
-        let plated = super::grid::draw_plate(frame.shell_icon, row.dir, thumb.is_some(), row.look);
+        // Unknown or not-yet-ready icons keep the plate, as today. A large
+        // glyph scaled to fill the 96 px box gets none.
+        let small_glyph = if row.icon_ready && thumb.is_none() {
+            super::icons::glyph_is_small(row.icon_index, row.icon_overlay, px).unwrap_or(true)
+        } else {
+            true
+        };
+        let plated = super::grid::draw_plate(frame.shell_icon, row.dir, thumb.is_some(), row.look, small_glyph);
         if plated {
             let rect = d2rect(x, y, x + icon as f32, y + icon as f32);
             fill(&self.target, &rect, &self.plate);

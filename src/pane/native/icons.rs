@@ -406,6 +406,7 @@ impl IndexCache {
 
 struct PixelEntry {
     pixels: Option<Vec<u8>>,
+    small: bool,
     gen: u64,
 }
 
@@ -444,22 +445,30 @@ impl PixelCache {
         Some(entry.pixels.is_some())
     }
 
-    fn insert_ready(&mut self, index: i32, overlay: u8, px: u32, pixels: Vec<u8>) {
-        self.insert(index, overlay, px, Some(pixels));
+    fn insert_ready(&mut self, index: i32, overlay: u8, px: u32, pixels: Vec<u8>, small: bool) {
+        self.insert(index, overlay, px, Some(pixels), small);
     }
 
     fn insert_failed(&mut self, index: i32, overlay: u8, px: u32) {
-        self.insert(index, overlay, px, None);
+        self.insert(index, overlay, px, None, false);
     }
 
-    fn insert(&mut self, index: i32, overlay: u8, px: u32, pixels: Option<Vec<u8>>) {
+    fn insert(&mut self, index: i32, overlay: u8, px: u32, pixels: Option<Vec<u8>>, small: bool) {
         let key = Self::key(index, overlay, px);
         let add = pixels.as_ref().map(|buf| buf.len()).unwrap_or(0);
-        if let Some(old) = self.map.insert(key, PixelEntry { pixels, gen: self.gen }) {
+        if let Some(old) = self.map.insert(key, PixelEntry { pixels, small, gen: self.gen }) {
             self.bytes = self.bytes.saturating_sub(old.pixels.as_ref().map(|buf| buf.len()).unwrap_or(0));
         }
         self.bytes += add;
         self.evict();
+    }
+
+    /// The cached small-glyph flag. `None` when missing or the raster failed.
+    /// Does not touch the generation.
+    fn small(&self, index: i32, overlay: u8, px: u32) -> Option<bool> {
+        let entry = self.map.get(&Self::key(index, overlay, px))?;
+        entry.pixels.as_ref()?;
+        Some(entry.small)
     }
 
     fn evict(&mut self) {
@@ -844,6 +853,12 @@ pub(crate) fn touch_pixels(index: i32, overlay: u8, px: u32) -> bool {
     runtime().pixels.view(index, overlay, px).unwrap_or(false)
 }
 
+/// Whether the cached base glyph is a small glyph centred in the `px` box.
+/// `None` when the pixels are missing or the raster failed.
+pub(crate) fn glyph_is_small(index: i32, overlay: u8, px: u32) -> Option<bool> {
+    runtime().pixels.small(index, overlay, px)
+}
+
 pub(crate) fn drain(hwnd: isize, gen: u64) -> Vec<Arrival> {
     let mut rt = runtime();
     rt.posted.remove(&hwnd);
@@ -952,7 +967,7 @@ fn run_job(job: Job) {
                 return;
             }
             match pixels {
-                Some(buf) => rt.pixels.insert_ready(index, overlay, job.px, buf),
+                Some((buf, small)) => rt.pixels.insert_ready(index, overlay, job.px, buf, small),
                 None => rt.pixels.insert_failed(index, overlay, job.px),
             }
             rt.resolved += 1;
@@ -1104,7 +1119,7 @@ struct Glyph {
     h: u32,
 }
 
-fn raster(index: i32, overlay: u8, target: u32) -> Option<Vec<u8>> {
+fn raster(index: i32, overlay: u8, target: u32) -> Option<(Vec<u8>, bool)> {
     assert_not_ui_thread();
     if target == 0 || index < 0 {
         return None;
@@ -1115,7 +1130,14 @@ fn raster(index: i32, overlay: u8, target: u32) -> Option<Vec<u8>> {
         let over = if overlay > 0 { best_overlay(overlay, target) } else { None };
         (base, over)
     };
-    Some(compose(&base, over.as_ref(), target))
+    let small = is_small(&base, target);
+    Some((compose(&base, over.as_ref(), target), small))
+}
+
+/// A small glyph is the real cropped base size, before `fit_down`, strictly
+/// smaller than the target box. It is drawn unscaled and centred.
+fn is_small(glyph: &Glyph, target: u32) -> bool {
+    glyph.w.max(glyph.h) < target
 }
 
 /// Largest real frame. A jumbo slot that only holds a small glyph in the corner loses to that glyph's true size.
@@ -1467,11 +1489,19 @@ mod tests {
     }
 
     #[test]
+    fn small_is_strictly_smaller_than_the_target_box() {
+        let glyph = |w: u32, h: u32| Glyph { pixels: Vec::new(), w, h };
+        assert!(is_small(&glyph(40, 40), 96));
+        assert!(!is_small(&glyph(200, 180), 96));
+        assert!(!is_small(&glyph(40, 40), 40), "equal is not small");
+    }
+
+    #[test]
     fn the_pixel_cache_keeps_a_separate_entry_per_size() {
         let mut index = IndexCache::new();
         let mut pixels = PixelCache::new();
         index.insert_ext(".txt".into(), Slot::Icon(IconId { index: 5, overlay: 0 }));
-        pixels.insert_ready(5, 0, 16, vec![1, 2, 3, 4]);
+        pixels.insert_ready(5, 0, 16, vec![1, 2, 3, 4], true);
         let small = decide(&index, &mut pixels, "a.txt", FILE, false, r"C:\box", 16);
         assert!(small.hit && small.work.is_empty());
         let large = decide(&index, &mut pixels, "a.txt", FILE, false, r"C:\box", 96);
@@ -1479,7 +1509,9 @@ mod tests {
         assert_eq!(large.work, vec![Work::Raster { index: 5, overlay: 0, shared: true }]);
         let raster = Work::Raster { index: 5, overlay: 0, shared: true };
         assert_ne!(raster.dedup(16), raster.dedup(96));
-        pixels.insert_ready(5, 0, 96, vec![9, 9, 9, 9]);
+        pixels.insert_ready(5, 0, 96, vec![9, 9, 9, 9], false);
+        assert_eq!(pixels.small(5, 0, 16), Some(true));
+        assert_eq!(pixels.small(5, 0, 96), Some(false));
         assert_eq!(pixels.len(), 2);
         assert_eq!(pixels.copy(5, 0, 16).as_deref(), Some(&[1, 2, 3, 4][..]));
         assert_eq!(pixels.copy(5, 0, 96).as_deref(), Some(&[9, 9, 9, 9][..]));
@@ -1488,11 +1520,11 @@ mod tests {
     #[test]
     fn the_byte_cap_drops_a_jumbo_sized_older_generation() {
         let mut cache = PixelCache::new();
-        cache.insert_ready(1, 0, 256, vec![7u8; BYTE_CAP]);
+        cache.insert_ready(1, 0, 256, vec![7u8; BYTE_CAP], false);
         assert!(cache.bytes() >= BYTE_CAP);
         assert_eq!(cache.len(), 1);
         cache.bump();
-        cache.insert_ready(2, 0, 16, vec![1, 2, 3, 4]);
+        cache.insert_ready(2, 0, 16, vec![1, 2, 3, 4], true);
         assert_eq!(cache.len(), 1);
         assert!(cache.copy(1, 0, 256).is_none());
         assert_eq!(cache.copy(2, 0, 16).as_deref(), Some(&[1, 2, 3, 4][..]));
@@ -1563,7 +1595,7 @@ mod tests {
         let mut index = IndexCache::new();
         let mut pixels = PixelCache::new();
         index.insert_ext(".txt".into(), Slot::Icon(IconId { index: 5, overlay: 0 }));
-        pixels.insert_ready(5, 0, 16, vec![1, 2, 3, 255]);
+        pixels.insert_ready(5, 0, 16, vec![1, 2, 3, 255], true);
         let hit = decide(&index, &mut pixels, "a.txt", FILE, false, r"C:\box", 16);
         assert!(hit.hit);
         assert!(hit.work.is_empty());
@@ -1635,14 +1667,14 @@ mod tests {
     fn the_pixel_cache_drops_the_older_generation_when_the_cap_is_hit() {
         let mut cache = PixelCache::new();
         for i in 0..ITEM_CAP + 40 {
-            cache.insert_ready(i as i32, 0, 16, vec![1, 2, 3, 4]);
+            cache.insert_ready(i as i32, 0, 16, vec![1, 2, 3, 4], true);
         }
         assert!(cache.len() > ITEM_CAP, "the current generation is kept even past the cap");
         cache.bump();
         for i in 0..10 {
             assert_eq!(cache.view(i, 0, 16), Some(true));
         }
-        cache.insert_ready(9_999, 0, 16, vec![9, 9, 9, 9]);
+        cache.insert_ready(9_999, 0, 16, vec![9, 9, 9, 9], true);
         assert_eq!(cache.len(), 11);
         assert_eq!(cache.hot(), 11);
         assert_eq!(cache.cold(), 0);
@@ -1686,7 +1718,7 @@ mod tests {
         if let (Some(ext_id), Some(file_id)) = (msc_ext, msc_file) {
             assert_ne!(ext_id.index, file_id.index, "Explorer uses a per-file icon for .msc");
         }
-        let pixels = raster(ext.index, 0, 16).expect("txt pixels");
+        let (pixels, _small) = raster(ext.index, 0, 16).expect("txt pixels");
         assert_eq!(pixels.len(), 16 * 16 * 4);
         assert!(pixels.chunks(4).any(|p| p[3] > 0), "the icon has coverage");
         for p in pixels.chunks(4) {
