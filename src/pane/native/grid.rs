@@ -201,11 +201,12 @@ pub(crate) fn label_lines(mode: Mode) -> u8 {
 
 /// Large-icon tile plate. Explorer draws the 96 px white tile for a file icon
 /// such as `.txt`. A folder has no plate. A photographic thumbnail is the
-/// picture itself, so it has no plate either.
+/// picture itself, so it has no plate either. A big glyph that fills the 96 px
+/// box (a `noext` generic page, an `.exe`'s own icon) is not a centred small
+/// glyph, so [`draw_plate`] leaves it without a plate too.
 ///
-/// `noext` and `tool.exe` on the hosted list also had no 96 px plate (the
-/// glyph sits inside a white margin). They still take the file-icon plate:
-/// the paint does not have a separate kind for those glyphs.
+/// This is the folder/thumbnail half of the rule; [`draw_plate`] adds the
+/// glyph size.
 pub(crate) fn large_tile_has_frame(is_folder: bool, has_thumbnail: bool) -> bool {
     !is_folder && !has_thumbnail
 }
@@ -213,8 +214,10 @@ pub(crate) fn large_tile_has_frame(is_folder: bool, has_thumbnail: bool) -> bool
 /// Whether the large-icon white plate is drawn. Explorer paints it behind an
 /// unselected file icon only: a selected tile is filled with the selection
 /// colour and the icon sits directly on it, with no plate and no edge.
-pub(crate) fn draw_plate(shell_icon: i32, dir: bool, has_thumb: bool, look: RowLook) -> bool {
-    shell_icon == 96 && large_tile_has_frame(dir, has_thumb) && !row_selected(look)
+/// A large glyph (a 256 px picture scaled to fill the box) gets no plate; a
+/// small glyph centred in the box does.
+pub(crate) fn draw_plate(shell_icon: i32, dir: bool, has_thumb: bool, look: RowLook, small_glyph: bool) -> bool {
+    shell_icon == 96 && small_glyph && large_tile_has_frame(dir, has_thumb) && !row_selected(look)
 }
 
 /// Top-left of the square icon box. The box is `icon` px on a side and starts `pad` below the cell.
@@ -1265,11 +1268,13 @@ mod tests {
 
     #[test]
     fn draw_plate_is_for_an_unselected_large_file_tile_only() {
-        assert!(draw_plate(96, false, false, RowLook::Normal), "unselected file");
-        assert!(!draw_plate(96, false, false, RowLook::SelectedFocus), "selected file");
-        assert!(!draw_plate(96, true, false, RowLook::Normal), "folder");
-        assert!(!draw_plate(96, false, true, RowLook::Normal), "thumbnail");
-        assert!(!draw_plate(48, false, false, RowLook::Normal), "non-96 shell icon");
+        assert!(draw_plate(96, false, false, RowLook::Normal, true), "unselected small glyph");
+        assert!(draw_plate(96, false, false, RowLook::Normal, true), "unknown counts as small");
+        assert!(!draw_plate(96, false, false, RowLook::Normal, false), "large glyph");
+        assert!(!draw_plate(96, false, false, RowLook::SelectedFocus, true), "selected file");
+        assert!(!draw_plate(96, true, false, RowLook::Normal, true), "folder");
+        assert!(!draw_plate(96, false, true, RowLook::Normal, true), "thumbnail");
+        assert!(!draw_plate(48, false, false, RowLook::Normal, true), "non-96 shell icon");
     }
 
     #[test]
