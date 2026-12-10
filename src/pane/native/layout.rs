@@ -435,6 +435,11 @@ pub(crate) fn default_widths(dpi: i32) -> [i32; 4] {
     WIDTH_96.map(|w| px(dpi, w).max(1))
 }
 
+/// Top of a row icon centred in its row, on a whole pixel. A half-pixel top blurs the crisp 16 px bitmap.
+pub(crate) fn row_icon_top(top: i32, row_h: i32, icon: i32) -> i32 {
+    top + (row_h - icon) / 2
+}
+
 /// Explorer's Details view draws the name icon 6 DIP right of the row padding, and the label keeps its place.
 /// `pad_x` is 12 DIP, so half of it is the indent at every DPI.
 pub(crate) fn name_icon_indent(pad_x: i32) -> i32 {
@@ -942,6 +947,13 @@ mod tests {
         assert_eq!(b.radius, crate::px(144, RADIUS_DIP));
         assert_ne!(a.row_h, b.row_h);
         assert_eq!(metrics(80).dpi, 96);
+    }
+
+    #[test]
+    fn row_icons_sit_on_whole_pixels() {
+        assert_eq!(row_icon_top(100, 21, 16), 102);
+        assert_eq!(row_icon_top(0, 26, 20), 3);
+        assert_eq!(row_icon_top(7, 20, 16), 9);
     }
 
     #[test]

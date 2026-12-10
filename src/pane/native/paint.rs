@@ -970,7 +970,8 @@ impl Renderer {
             let px = frame.icon.max(1) as u32;
             let shell = if row.icon_ready { self.shell_bitmap(row.icon_index, row.icon_overlay, px) } else { None };
             let icon = shell.or_else(|| if row.dir { self.folder.clone() } else { self.file.clone() });
-            let icon_y = top as f32 + (frame.row_h - frame.icon) as f32 / 2.0;
+            // Whole pixels, as in Explorer: a half-pixel y blurs the 16 px bitmap.
+            let icon_y = super::layout::row_icon_top(top, frame.row_h, frame.icon) as f32;
             let icon_x = text_left + super::layout::name_icon_indent(frame.pad_x);
             if let Some(bitmap) = icon {
                 let dest = d2rect(icon_x as f32, icon_y, (icon_x + frame.icon) as f32, icon_y + frame.icon as f32);
@@ -1168,7 +1169,8 @@ impl Renderer {
         let pad = px(frame.dpi, 4);
         let gap = px(frame.dpi, 2);
         let left = x + pad;
-        self.draw_glyph(frame, row, left as f32, y as f32 + (h - icon) as f32 / 2.0, icon);
+        // Whole pixels: a half-pixel y blurs the 16 px bitmap, which Explorer draws crisp.
+        self.draw_glyph(frame, row, left as f32, super::layout::row_icon_top(y, h, icon) as f32, icon);
         let text_left = left + icon + gap;
         let text_right = x + frame.content_w.max(1).min(frame.cell_w) - pad;
         let rect = d2rect(text_left as f32, y as f32, text_right as f32, (y + h) as f32);
