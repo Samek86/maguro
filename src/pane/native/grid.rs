@@ -252,18 +252,25 @@ pub(crate) struct Grid {
 
 /// Columns from the client width. A window narrower than one cell still has one column.
 /// `rows` is `ceil(count / columns)`. Resize uses this again; the folder is not re-read.
+/// Pixels between the native client edge and Explorer's DirectUI list (left/top; the right edge matches).
+pub(crate) const DUI_INSET_PX: i32 = 1;
+
 pub(crate) fn layout(mode: Mode, dpi: i32, client_w: i32, count: usize) -> Grid {
     let (w_dip, h_dip) = cell_dip(mode);
     let cell_h = px(dpi, h_dip).max(1);
     let icon_view = mode.is_icon();
-    let origin_x = if icon_view { px(dpi, GRID_ORIGIN_X_DIP) } else { 0 };
-    let origin_y = if icon_view { px(dpi, GRID_ORIGIN_Y_DIP) } else { 0 };
+    // Explorer's DirectUI list sits one pixel inside the shell view: the first tile starts one
+    // pixel further in and the usable width is two pixels narrower than the native client.
+    let inset = if icon_view { DUI_INSET_PX } else { 0 };
+    let origin_x = if icon_view { px(dpi, GRID_ORIGIN_X_DIP) + inset } else { 0 };
+    let origin_y = if icon_view { px(dpi, GRID_ORIGIN_Y_DIP) + inset } else { 0 };
+    let usable_w = client_w - inset;
     let (columns, cell_w) = if matches!(mode, Mode::Medium | Mode::Large) {
-        icon_columns(client_w, origin_x, px(dpi, w_dip).max(1))
+        icon_columns(usable_w, origin_x, px(dpi, w_dip).max(1))
     } else {
         let cell_w = px(dpi, w_dip).max(1);
-        let inner = client_w.saturating_sub(origin_x);
-        let columns = if client_w <= 0 || inner <= 0 { 1 } else { (inner / cell_w).max(1) as usize };
+        let inner = usable_w.saturating_sub(origin_x);
+        let columns = if usable_w <= 0 || inner <= 0 { 1 } else { (inner / cell_w).max(1) as usize };
         (columns, cell_w)
     };
     let rows = if count == 0 { 0 } else { count.div_ceil(columns) };
@@ -1112,8 +1119,8 @@ mod tests {
     fn columns_and_rows_follow_width_and_dpi() {
         let small = layout(Mode::Small, 96, 800, 10);
         assert_eq!((small.cell_w, small.cell_h, small.icon), (308, 21, 16));
-        assert_eq!(small.origin_x, 14);
-        assert_eq!((800 - 14) / 308, 2);
+        assert_eq!(small.origin_x, 15);
+        assert_eq!((800 - 1 - 15) / 308, 2);
         assert_eq!(small.columns, 2);
         assert_eq!(small.rows, 5);
         assert_eq!(layout(Mode::Small, 96, 179, 10).columns, 1);
@@ -1128,7 +1135,7 @@ mod tests {
 
         let large = layout(Mode::Large, 96, 800, 11);
         // Usable 786, minimum 107 → 7 columns, pitch 112.
-        assert_eq!((large.cell_w, large.cell_h, large.icon, large.content_w), (112, 147, 96, 105));
+        assert_eq!((large.cell_w, large.cell_h, large.icon, large.content_w), (112, 162, 96, 105));
         assert_eq!(large.columns, 7);
         assert_eq!(large.rows, 2);
 
@@ -1136,25 +1143,25 @@ mod tests {
         assert_eq!((extra.cell_w, extra.cell_h, extra.icon), (271, 277, 256));
         assert_eq!(extra.columns, 2);
         assert_eq!(extra.rows, 3);
-        assert_eq!(layout(Mode::ExtraLarge, 96, 1200, 5).columns, (1200 - 14) / 271);
+        assert_eq!(layout(Mode::ExtraLarge, 96, 1200, 5).columns, (1200 - 1 - 15) / 271);
 
         // 461 px client, no scrollbar in the width: usable 447, five columns at 89.
         let hosted = layout(Mode::Medium, 96, 461, 30);
         assert_eq!(hosted.columns, 5);
         assert_eq!(hosted.cell_w, 89);
-        assert_eq!(cell_rect(0, 0, &hosted, 461, 400).map(|r| (r.left, r.top)), Some((14, 6)));
-        assert_eq!(cell_rect(1, 0, &hosted, 461, 400).map(|r| r.left), Some(14 + 89));
-        assert_eq!(hit_cell(14, 6, 0, &hosted), Some(0));
-        assert_eq!(hit_cell(13, 6, 0, &hosted), None);
+        assert_eq!(cell_rect(0, 0, &hosted, 461, 400).map(|r| (r.left, r.top)), Some((15, 7)));
+        assert_eq!(cell_rect(1, 0, &hosted, 461, 400).map(|r| r.left), Some(15 + 89));
+        assert_eq!(hit_cell(15, 7, 0, &hosted), Some(0));
+        assert_eq!(hit_cell(14, 7, 0, &hosted), None);
         assert_eq!(layout(Mode::ExtraLarge, 96, 461, 8).columns, 1);
 
         // 144 DPI. 308*144/96 = 462, 21*144/96 = 31, origin 21. One column in 800 px.
         let hidpi = layout(Mode::Small, 144, 800, 10);
-        assert_eq!((hidpi.cell_w, hidpi.cell_h, hidpi.icon, hidpi.origin_x), (462, 31, 24, 21));
+        assert_eq!((hidpi.cell_w, hidpi.cell_h, hidpi.icon, hidpi.origin_x), (462, 31, 24, 22));
         assert_eq!(hidpi.columns, 1);
         let med_hi = layout(Mode::Medium, 144, 900, 4);
         // 75 DIP is 112 px. Usable 879 → 7 columns, pitch 125.
-        assert_eq!((med_hi.cell_w, med_hi.cell_h, med_hi.content_w, med_hi.origin_y), (125, 171, 111, 9));
+        assert_eq!((med_hi.cell_w, med_hi.cell_h, med_hi.content_w, med_hi.origin_y), (125, 171, 111, 10));
         assert_eq!(med_hi.columns, 7);
         assert_eq!(layout(Mode::Large, 144, 800, 4).icon, 144);
         assert_eq!(layout(Mode::ExtraLarge, 120, 2000, 3).icon, 320);
@@ -1435,7 +1442,7 @@ mod tests {
         assert!(hi.fits(exact));
         assert_eq!(hi.max_top(exact - 1), 1);
         let short = rows_from_grid(&layout(Mode::Medium, 144, 900, 30), Mode::Medium, 144, |_| 1);
-        assert_eq!((short.short_h, short.tall_h, short.origin_y), (px(144, 69), cell_hi, origin_hi));
+        assert_eq!((short.short_h, short.tall_h, short.origin_y), (px(144, 69), cell_hi, origin_hi + DUI_INSET_PX));
     }
 
     #[test]
