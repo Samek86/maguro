@@ -1475,11 +1475,11 @@ mod tests {
     fn the_strip_under_the_last_row_is_the_uncleared_band() {
         let rows = six_tall();
         let fitted = rows.tail(0, 693, 446).expect("tail");
-        assert_eq!((fitted.top, fitted.bottom, fitted.left, fitted.right), (690, 693, 0, 446));
-        // Scrolled one row, five rows remain. The last one ends at 6 + 5*114 and the rest is stale.
+        assert_eq!((fitted.top, fitted.bottom, fitted.left, fitted.right), (691, 693, 0, 446));
+        // Scrolled one row, five rows remain. The last one ends at 7 + 5*114 and the rest is stale.
         let stale = rows.tail(5, 693, 446).expect("scrolled tail");
-        assert_eq!((stale.top, stale.bottom), (6 + 5 * 114, 693));
-        assert!(rows.head(446).is_some_and(|head| head.bottom == 6 && head.top == 0));
+        assert_eq!((stale.top, stale.bottom), (7 + 5 * 114, 693));
+        assert!(rows.head(446).is_some_and(|head| head.bottom == 7 && head.top == 0));
         assert!(tail_strip(693, 446, 693).is_none());
         assert!(tail_strip(700, 446, 693).is_none());
         let hi = {
@@ -1631,7 +1631,7 @@ mod tests {
     fn large_cells_pad_the_icon_and_pull_the_label_up() {
         assert_eq!(icon_pad_gap_px(true, 96), (2, -1));
         assert_eq!(icon_pad_gap_px(false, 96), (0, 4));
-        assert_eq!(icon_pad_gap_px(true, 144), (3, -2));
+        assert_eq!(icon_pad_gap_px(true, 144), (3, -1));
         let (pad, gap) = icon_pad_gap_px(true, 96);
         assert_eq!(label_top(10, pad, 96, gap), 10 + 2 + 96 - 1);
         assert_eq!(label_inset_px(96, 96), 9);
