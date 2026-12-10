@@ -435,6 +435,12 @@ pub(crate) fn default_widths(dpi: i32) -> [i32; 4] {
     WIDTH_96.map(|w| px(dpi, w).max(1))
 }
 
+/// Explorer's Details view draws the name icon 6 DIP right of the row padding, and the label keeps its place.
+/// `pad_x` is 12 DIP, so half of it is the indent at every DPI.
+pub(crate) fn name_icon_indent(pad_x: i32) -> i32 {
+    pad_x.max(0) / 2
+}
+
 pub(crate) fn col_index(column: Column) -> usize {
     COLUMNS.iter().position(|c| *c == column).unwrap_or(0)
 }
@@ -936,6 +942,13 @@ mod tests {
         assert_eq!(b.radius, crate::px(144, RADIUS_DIP));
         assert_ne!(a.row_h, b.row_h);
         assert_eq!(metrics(80).dpi, 96);
+    }
+
+    #[test]
+    fn details_icon_sits_six_dip_right_of_the_row_padding() {
+        assert_eq!(name_icon_indent(px(96, LIST_PAD_X_DIP)), 6);
+        assert_eq!(name_icon_indent(px(144, LIST_PAD_X_DIP)), 9);
+        assert_eq!(name_icon_indent(-4), 0);
     }
 
     #[test]

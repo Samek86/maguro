@@ -971,13 +971,14 @@ impl Renderer {
             let shell = if row.icon_ready { self.shell_bitmap(row.icon_index, row.icon_overlay, px) } else { None };
             let icon = shell.or_else(|| if row.dir { self.folder.clone() } else { self.file.clone() });
             let icon_y = top as f32 + (frame.row_h - frame.icon) as f32 / 2.0;
+            let icon_x = text_left + super::layout::name_icon_indent(frame.pad_x);
             if let Some(bitmap) = icon {
-                let dest = d2rect(text_left as f32, icon_y, (text_left + frame.icon) as f32, icon_y + frame.icon as f32);
+                let dest = d2rect(icon_x as f32, icon_y, (icon_x + frame.icon) as f32, icon_y + frame.icon as f32);
                 let opacity = super::icons::icon_opacity(row.hidden, row.cut);
                 unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
             }
             if row.marked {
-                self.draw_mark(frame, text_left as f32, icon_y, frame.icon);
+                self.draw_mark(frame, icon_x as f32, icon_y, frame.icon);
             }
             text_left += frame.icon + frame.icon_gap;
         }
