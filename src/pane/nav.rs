@@ -5745,9 +5745,9 @@ mod missing_tests {
     fn share_failure_keeps_the_path_and_says_why() {
         let prev = UI.load(Ordering::Relaxed);
         let path = r"\\server\share";
-        assert_eq!(net_wait_secs(), 8);
+        assert_eq!(net_wait_secs(), 12);
         UI.store(1, Ordering::Relaxed);
-        assert_eq!(net_fail_message(path, Some(8)), r"\\server\share에 연결하지 못했습니다 (시간 초과 8초)");
+        assert_eq!(net_fail_message(path, Some(12)), r"\\server\share에 연결하지 못했습니다 (시간 초과 12초)");
         assert_eq!(net_fail_message(path, None), r"\\server\share에 연결하지 못했습니다");
         assert_eq!(net_fail_buttons(), ("다시 시도", "이전 폴더로"));
         UI.store(2, Ordering::Relaxed);
