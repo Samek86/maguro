@@ -1181,7 +1181,9 @@ impl Renderer {
         self.draw_glyph(frame, row, glyph_x as f32, glyph_y as f32, icon);
         let text_top = super::grid::label_top(y, pad, icon, gap) as f32;
         let text_bottom = (y + h) as f32;
-        let rect = d2rect(x as f32, text_top, (x + content) as f32, text_bottom);
+        // Explorer's label wraps narrower than its selection box, by the slack `name_lines` assumes.
+        let inset = super::grid::label_inset_px(frame.shell_icon, frame.dpi).min((content - 1) / 2);
+        let rect = d2rect((x + inset) as f32, text_top, (x + content - inset) as f32, text_bottom);
         let brush = self.name_brush(row);
         let text = String::from_utf16_lossy(&row.name);
         if lines <= 1 {

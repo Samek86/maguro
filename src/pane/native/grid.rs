@@ -249,6 +249,12 @@ pub(crate) fn icon_pad_gap_px(large: bool, dpi: i32) -> (i32, i32) {
     }
 }
 
+/// Horizontal inset of the label layout on each side, so DirectWrite wraps where `name_lines`
+/// (and Explorer) do. Only Medium (48) and Large (96) wrap their labels.
+pub(crate) fn label_inset_px(shell_icon: i32, dpi: i32) -> i32 {
+    if matches!(shell_icon, 48 | 96) { px(dpi, WRAP_SLACK_DIP) / 2 } else { 0 }
+}
+
 /// Height of the selection/hover rectangle of an icon cell: Explorer's item is one pixel
 /// shorter than the row step.
 pub(crate) fn cell_box_h(pitch: i32) -> i32 {
@@ -1628,6 +1634,9 @@ mod tests {
         assert_eq!(icon_pad_gap_px(true, 144), (3, -2));
         let (pad, gap) = icon_pad_gap_px(true, 96);
         assert_eq!(label_top(10, pad, 96, gap), 10 + 2 + 96 - 1);
+        assert_eq!(label_inset_px(96, 96), 9);
+        assert_eq!(label_inset_px(48, 96), 9);
+        assert_eq!(label_inset_px(256, 96), 0);
         assert_eq!(cell_box_h(117), 116);
         assert_eq!(cell_box_h(0), 1);
     }
