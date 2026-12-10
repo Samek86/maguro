@@ -501,7 +501,8 @@ fn plan_key(path: &str) -> String {
 }
 
 fn share_archive_path(path: &str) -> bool {
-    unsafe { share_path(path) } && super::native::kind::path_has_archive(path)
+    let share = unsafe { share_path(path) };
+    share && super::native::kind::path_has_archive(path)
 }
 
 fn plan_allow(path: &str) {
