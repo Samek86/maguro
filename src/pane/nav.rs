@@ -1294,6 +1294,9 @@ pub(crate) unsafe fn net_done(h: HWND, id: usize) {
     if ok {
         focus_view(i);
     } else {
+        // The browse failed, so the pass went unused. Drop it, or a later share
+        // browse of this pane would skip the background probe.
+        let _ = take_share_pass(i);
         show_link_fail(i, h, id, &done.path, false);
     }
 }
