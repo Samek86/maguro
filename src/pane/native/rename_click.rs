@@ -177,12 +177,12 @@ pub(crate) fn detail_x_part(content_x: i32, pad_x: i32, icon: i32, icon_gap: i32
 
 fn name_column_part(x: i32, left: i32, right: i32, pad_x: i32, icon: i32, icon_gap: i32, text_w: i32) -> Part {
     let pad = pad_x.max(0);
-    let icon_left = left.saturating_add(pad);
+    let icon_left = left.saturating_add(pad).saturating_add(super::layout::name_icon_indent(pad));
     let icon_right = icon_left.saturating_add(icon.max(0));
     if x >= icon_left && x < icon_right {
         return Part::Icon;
     }
-    let text_left = icon_right.saturating_add(icon_gap.max(0));
+    let text_left = left.saturating_add(pad).saturating_add(icon.max(0)).saturating_add(icon_gap.max(0));
     let room = right.saturating_sub(pad);
     let text_right = text_left.saturating_add(text_w.max(0)).min(room);
     if text_w > 0 && text_right > text_left && x >= text_left && x < text_right {
@@ -394,7 +394,10 @@ mod tests {
         assert_eq!(detail(75, 38, 40), Part::NameText);
         assert_eq!(detail(76, 38, 40), Part::Blank, "the empty tail of the name column");
         assert_eq!(detail(20, 38, 40), Part::Icon);
-        assert_eq!(detail(12, 38, 40), Part::Icon);
+        // Explorer draws the icon 6 px right of the padding: it spans 18..34.
+        assert_eq!(detail(18, 38, 40), Part::Icon);
+        assert_eq!(detail(33, 38, 40), Part::Icon);
+        assert_eq!(detail(12, 38, 40), Part::Blank, "padding and indent before the icon");
         assert_eq!(detail(4, 38, 40), Part::Blank, "padding before the icon");
         assert_eq!(detail(300, 38, 40), Part::OtherColumn, "date");
         assert_eq!(detail(280 + 160 + 20, 38, 40), Part::OtherColumn, "type");
@@ -423,7 +426,7 @@ mod tests {
         ];
         assert_eq!(detail_x_part(20, 12, 16, 8, 40, &shown), Part::OtherColumn);
         assert_eq!(detail_x_part(90 + 40, 12, 16, 8, 40, &shown), Part::NameText);
-        assert_eq!(detail_x_part(90 + 16, 12, 16, 8, 40, &shown), Part::Icon);
+        assert_eq!(detail_x_part(90 + 22, 12, 16, 8, 40, &shown), Part::Icon);
     }
 
     #[test]

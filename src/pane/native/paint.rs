@@ -970,14 +970,16 @@ impl Renderer {
             let px = frame.icon.max(1) as u32;
             let shell = if row.icon_ready { self.shell_bitmap(row.icon_index, row.icon_overlay, px) } else { None };
             let icon = shell.or_else(|| if row.dir { self.folder.clone() } else { self.file.clone() });
-            let icon_y = top as f32 + (frame.row_h - frame.icon) as f32 / 2.0;
+            // Whole pixels, as in Explorer: a half-pixel y blurs the 16 px bitmap.
+            let icon_y = super::layout::row_icon_top(top, frame.row_h, frame.icon) as f32;
+            let icon_x = text_left + super::layout::name_icon_indent(frame.pad_x);
             if let Some(bitmap) = icon {
-                let dest = d2rect(text_left as f32, icon_y, (text_left + frame.icon) as f32, icon_y + frame.icon as f32);
+                let dest = d2rect(icon_x as f32, icon_y, (icon_x + frame.icon) as f32, icon_y + frame.icon as f32);
                 let opacity = super::icons::icon_opacity(row.hidden, row.cut);
                 unsafe { let _ = self.target.DrawBitmap(&bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None); }
             }
             if row.marked {
-                self.draw_mark(frame, text_left as f32, icon_y, frame.icon);
+                self.draw_mark(frame, icon_x as f32, icon_y, frame.icon);
             }
             text_left += frame.icon + frame.icon_gap;
         }
@@ -1167,7 +1169,8 @@ impl Renderer {
         let pad = px(frame.dpi, 4);
         let gap = px(frame.dpi, 2);
         let left = x + pad;
-        self.draw_glyph(frame, row, left as f32, y as f32 + (h - icon) as f32 / 2.0, icon);
+        // Whole pixels: a half-pixel y blurs the 16 px bitmap, which Explorer draws crisp.
+        self.draw_glyph(frame, row, left as f32, super::layout::row_icon_top(y, h, icon) as f32, icon);
         let text_left = left + icon + gap;
         let text_right = x + frame.content_w.max(1).min(frame.cell_w) - pad;
         let rect = d2rect(text_left as f32, y as f32, text_right as f32, (y + h) as f32);
@@ -1179,7 +1182,7 @@ impl Renderer {
     fn grid_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32, h: i32, lines: u8) {
         let icon = frame.icon.max(1);
         let content = frame.content_w.max(1).min(frame.cell_w);
-        let (pad, gap) = super::grid::icon_pad_gap_px(frame.shell_icon == 96, frame.dpi);
+        let (pad, gap) = super::grid::icon_pad_gap_px(frame.shell_icon, frame.dpi);
         let (glyph_x, glyph_y) = super::grid::icon_box_origin(x, y, content, pad, icon);
         self.draw_glyph(frame, row, glyph_x as f32, glyph_y as f32, icon);
         let text_top = super::grid::label_top(y, pad, icon, gap) as f32;

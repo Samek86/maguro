@@ -1117,6 +1117,44 @@ struct Glyph {
     pixels: Vec<u8>,
     w: u32,
     h: u32,
+    /// Edge of the square image-list canvas the crop came from.
+    edge: u32,
+    /// Where the crop sat inside that canvas.
+    ox: u32,
+    oy: u32,
+}
+
+impl Glyph {
+    /// A glyph that is its own canvas, nothing cropped away.
+    #[cfg(test)]
+    fn plain(pixels: Vec<u8>, w: u32, h: u32) -> Self {
+        Glyph { pixels, w, h, edge: w.max(h), ox: 0, oy: 0 }
+    }
+
+    fn real(&self) -> u32 {
+        self.w.max(self.h)
+    }
+}
+
+/// Where the cropped art lands inside the square `target` box: `(x, y, w, h)`.
+///
+/// Explorer scales the whole list canvas, so the transparent margin of a 256 px
+/// jumbo icon shrinks with it. A canvas that already fits is centred at its real
+/// size, margin included. Art that is smaller than the box inside a larger canvas
+/// is a small glyph parked in a corner: only the art is centred, unscaled.
+fn art_rect(glyph: &Glyph, target: u32) -> (u32, u32, u32, u32) {
+    let edge = glyph.edge.max(1);
+    if edge <= target {
+        let off = (target - edge) / 2;
+        return (off + glyph.ox, off + glyph.oy, glyph.w, glyph.h);
+    }
+    if glyph.real() < target {
+        return ((target - glyph.w) / 2, (target - glyph.h) / 2, glyph.w, glyph.h);
+    }
+    let scale = |v: u32| (v * target + edge / 2) / edge;
+    let (x0, y0) = (scale(glyph.ox), scale(glyph.oy));
+    let (x1, y1) = (scale(glyph.ox + glyph.w), scale(glyph.oy + glyph.h));
+    (x0, y0, (x1 - x0).max(1), (y1 - y0).max(1))
 }
 
 fn raster(index: i32, overlay: u8, target: u32) -> Option<(Vec<u8>, bool)> {
@@ -1140,17 +1178,34 @@ fn is_small(glyph: &Glyph, target: u32) -> bool {
     glyph.w.max(glyph.h) < target
 }
 
-/// Largest real frame. A jumbo slot that only holds a small glyph in the corner loses to that glyph's true size.
+/// Which glyph a `target` box draws from.
+///
+/// Up to the extra-large list the exact list wins, so a 16 px row icon is the
+/// hand-drawn 16 px bitmap, not a blurred jumbo. Above that the largest real frame
+/// wins. A jumbo slot that only holds a small glyph in the corner loses to the
+/// smaller list that holds the same art on a tight canvas.
 fn best_glyph(index: i32, target: u32) -> Option<Glyph> {
+    let by_size = [ImageListKind::Small, ImageListKind::Large, ImageListKind::Extra];
+    for kind in by_size {
+        let Some(edge) = list_edge(kind) else { continue };
+        if edge < target {
+            continue;
+        }
+        if let Some(glyph) = glyph_from_list(kind, index) {
+            if glyph.real() > 0 {
+                return Some(glyph);
+            }
+        }
+    }
     let order = [ImageListKind::Jumbo, ImageListKind::Extra, ImageListKind::Large, ImageListKind::Small];
     let mut best: Option<Glyph> = None;
     for kind in order {
         let Some(glyph) = glyph_from_list(kind, index) else { continue };
-        let real = glyph.w.max(glyph.h);
+        let real = glyph.real();
         if real == 0 {
             continue;
         }
-        let better = best.as_ref().is_none_or(|prev| real > prev.w.max(prev.h));
+        let better = best.as_ref().is_none_or(|prev| real > prev.real() || (real == prev.real() && glyph.edge < prev.edge));
         if better {
             let enough = real >= target;
             best = Some(glyph);
@@ -1236,23 +1291,22 @@ fn crop_glyph(pixels: &[u8], width: u32, height: u32) -> Option<Glyph> {
             out[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
         }
     }
-    Some(Glyph { pixels: out, w, h })
+    Some(Glyph { pixels: out, w, h, edge: width.max(height), ox: x0, oy: y0 })
 }
 
-/// Square `target` canvas. The glyph is centred at its real size, or area-averaged down when it is larger.
-/// It is never scaled up. The shortcut overlay sits inside that box, bottom-left.
+/// Square `target` canvas. A glyph that fits is placed at its real size, a larger one is area-averaged down
+/// with its canvas margin (`art_rect`). It is never scaled up. The shortcut overlay sits inside that box, bottom-left.
 /// Small icons keep a badge near half the icon. Larger icons stay near a quarter, which is how Explorer draws them.
 fn compose(base: &Glyph, overlay: Option<&Glyph>, target: u32) -> Vec<u8> {
     let mut canvas = vec![0u8; (target.max(1) * target.max(1) * 4) as usize];
     if target == 0 {
         return canvas;
     }
-    let (bw, bh, base_px) = fit_down(base, target);
+    let (x, y, bw, bh) = art_rect(base, target);
     if bw == 0 || bh == 0 {
         return canvas;
     }
-    let x = (target - bw) / 2;
-    let y = (target - bh) / 2;
+    let base_px = if (bw, bh) == (base.w, base.h) { base.pixels.clone() } else { downscale_bgra(&base.pixels, base.w, base.h, bw, bh) };
     blit_over(&mut canvas, target, &base_px, bw, bh, x as i32, y as i32);
     if let Some(overlay) = overlay {
         let max_edge = overlay_cap(bw.min(bh));
@@ -1444,7 +1498,7 @@ mod tests {
 
     #[test]
     fn a_small_glyph_stays_its_real_size_and_a_larger_one_scales_down() {
-        let glyph = Glyph { pixels: vec![10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255], w: 2, h: 2 };
+        let glyph = Glyph::plain(vec![10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255], 2, 2);
         let placed = compose(&glyph, None, 8);
         assert_eq!(placed.len(), 8 * 8 * 4);
         let opaque = placed.chunks(4).filter(|p| p[3] > 16).count();
@@ -1455,14 +1509,14 @@ mod tests {
         for px in big_px.chunks_exact_mut(4) {
             px.copy_from_slice(&[9, 8, 7, 255]);
         }
-        let big = Glyph { pixels: big_px, w: 4, h: 4 };
+        let big = Glyph::plain(big_px, 4, 4);
         let down = compose(&big, None, 2);
         assert_eq!(down.chunks(4).filter(|p| p[3] > 16).count(), 4);
         let mut arrow = vec![0u8; 6 * 6 * 4];
         for px in arrow.chunks_exact_mut(4) {
             px.copy_from_slice(&[1, 2, 3, 255]);
         }
-        let overlay = Glyph { pixels: arrow, w: 6, h: 6 };
+        let overlay = Glyph::plain(arrow, 6, 6);
         let with_badge = compose(&big, Some(&overlay), 8);
         // Icon is 4 px centred at (2, 2). A small icon's badge is half of that (2 px), inside the icon.
         let badge = (4 * 8 + 2) * 4;
@@ -1473,12 +1527,12 @@ mod tests {
         for px in huge_px.chunks_exact_mut(4) {
             px.copy_from_slice(&[9, 8, 7, 255]);
         }
-        let huge = Glyph { pixels: huge_px, w: 64, h: 64 };
+        let huge = Glyph::plain(huge_px, 64, 64);
         let mut plate = vec![0u8; 40 * 40 * 4];
         for px in plate.chunks_exact_mut(4) {
             px.copy_from_slice(&[1, 2, 3, 255]);
         }
-        let plate = Glyph { pixels: plate, w: 40, h: 40 };
+        let plate = Glyph::plain(plate, 40, 40);
         let large = compose(&huge, Some(&plate), 64);
         assert_eq!(large[(63 * 64) * 4], 1, "the badge reaches the icon's bottom-left");
         assert_eq!(large[(48 * 64) * 4], 1, "a large icon's badge is a quarter of the icon");
@@ -1488,9 +1542,39 @@ mod tests {
         assert_eq!(overlay_cap(256), 64);
     }
 
+    fn crop(w: u32, h: u32, edge: u32, ox: u32, oy: u32) -> Glyph {
+        Glyph { pixels: Vec::new(), w, h, edge, ox, oy }
+    }
+
+    #[test]
+    fn a_jumbo_canvas_shrinks_with_its_margin_like_explorer() {
+        // Folder art 219 px tall inside a 256 canvas: Explorer's 96 box shows it 82 px tall, not 96.
+        let folder = crop(160, 219, 256, 48, 18);
+        let (x, y, w, h) = art_rect(&folder, 96);
+        assert_eq!((w, h), (60, 82));
+        assert_eq!((x, y), (18, 7));
+    }
+
+    #[test]
+    fn a_tight_canvas_keeps_its_margin_centred_at_real_size() {
+        // A 48 px canvas with a 40 x 48 art at x 3: Explorer centres the canvas in the 96 box.
+        let txt = crop(40, 48, 48, 3, 0);
+        assert_eq!(art_rect(&txt, 96), (27, 24, 40, 48));
+        // The same canvas in its own 48 box is not moved or scaled.
+        assert_eq!(art_rect(&txt, 48), (3, 0, 40, 48));
+        // A 16 px bitmap in a 16 px box is untouched.
+        assert_eq!(art_rect(&crop(14, 15, 16, 1, 0), 16), (1, 0, 14, 15));
+    }
+
+    #[test]
+    fn art_smaller_than_the_box_in_a_big_canvas_is_centred_unscaled() {
+        let corner = crop(40, 40, 256, 0, 0);
+        assert_eq!(art_rect(&corner, 96), (28, 28, 40, 40));
+    }
+
     #[test]
     fn small_is_strictly_smaller_than_the_target_box() {
-        let glyph = |w: u32, h: u32| Glyph { pixels: Vec::new(), w, h };
+        let glyph = |w: u32, h: u32| Glyph::plain(Vec::new(), w, h);
         assert!(is_small(&glyph(40, 40), 96));
         assert!(!is_small(&glyph(200, 180), 96));
         assert!(!is_small(&glyph(40, 40), 40), "equal is not small");
