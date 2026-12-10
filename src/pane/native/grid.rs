@@ -666,9 +666,10 @@ const ASCII_ADVANCE_64: [u16; 95] = [
     206, 391, 451, 355, 452, 402, 240, 452, 435, 186, 186, 382, 186, 662, 435, 450,
     451, 452, 267, 326, 260, 435, 368, 555, 352, 372, 347, 232, 184, 232, 525,
 ];
-/// The hosted label wraps inside the selection box. "한글 문서.txt" is 67.5 px and
-/// still two lines in the 74 px medium content box.
-const WRAP_SLACK_DIP: i32 = 8;
+/// The hosted label wraps narrower than its selection box. Fitted to Explorer on
+/// "wd wd ...txt" names: Large (105 px) fits 4 words per line, Medium (74 px) fits 3.
+/// "한글 문서.txt" is 67.5 px and still two lines in the 74 px medium content box.
+const WRAP_SLACK_DIP: i32 = 18;
 const CJK_ADVANCE_DIP: i32 = 12;
 
 /// Estimated label width in physical pixels. `units` is the name paint draws.
@@ -696,14 +697,61 @@ pub(crate) fn text_width_px(units: &[u16], dpi: i32) -> i32 {
     (acc.saturating_add(32)) / 64
 }
 
-/// 1 when the name fits the content box, 2 when it wraps. Clamped at two lines.
+/// Advance of one UTF-16 unit in 1/64 px, as `text_width_px` counts it.
+fn unit_advance_64(unit: u16, scale: i32) -> i32 {
+    if (32..127).contains(&unit) {
+        ASCII_ADVANCE_64[(unit - 32) as usize] as i32 * scale / 96
+    } else if unit >= 128 {
+        CJK_ADVANCE_DIP * 64 * scale / 96
+    } else {
+        0
+    }
+}
+
+/// Wrapped label lines, `1..=LABEL_LINES_MAX`, by a greedy word wrap. A line may break
+/// after a space or '-' and around any non-ASCII character; a word wider than a whole
+/// line is split at the character that overflows. Names past four lines stay at four.
 pub(crate) fn name_lines(units: &[u16], content_w: i32, dpi: i32) -> u8 {
     if content_w <= 0 {
         return 1;
     }
-    let slack = px(dpi, WRAP_SLACK_DIP);
-    let limit = content_w.saturating_sub(slack).max(1);
-    if text_width_px(units, dpi) > limit { 2 } else { 1 }
+    let scale = dpi.max(96);
+    // `text_width_px` rounds half up, so a line fits while its 1/64 px width is <= limit.
+    let limit = content_w.saturating_sub(px(dpi, WRAP_SLACK_DIP)).max(1).saturating_mul(64).saturating_add(31);
+    let (mut lines, mut line_w, mut word_w) = (1u8, 0i32, 0i32);
+    let mut i = 0;
+    while i < units.len() {
+        let unit = units[i];
+        i += 1;
+        if (0xD800..=0xDBFF).contains(&unit) && i < units.len() && (0xDC00..=0xDFFF).contains(&units[i]) {
+            i += 1;
+        }
+        let wide = unit >= 128;
+        let advance = unit_advance_64(unit, scale);
+        if unit == 32 {
+            line_w = line_w.saturating_add(advance);
+            word_w = 0;
+            continue;
+        }
+        if wide {
+            word_w = 0;
+        }
+        if line_w.saturating_add(advance) > limit {
+            line_w = if line_w > word_w { word_w.saturating_add(advance) } else { advance };
+            word_w = line_w;
+            lines += 1;
+            if lines >= LABEL_LINES_MAX {
+                return LABEL_LINES_MAX;
+            }
+        } else {
+            line_w = line_w.saturating_add(advance);
+            word_w = word_w.saturating_add(advance);
+        }
+        if wide || unit == u16::from(b'-') {
+            word_w = 0;
+        }
+    }
+    lines
 }
 
 /// Variable-height icon grid. `top_of[row]` is the y of that row under the origin.
@@ -1467,7 +1515,7 @@ mod tests {
     #[test]
     fn sample_names_wrap_only_when_explorer_wraps_them() {
         let grid = layout(Mode::Medium, 96, 461, 8);
-        let wrap = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), grid.content_w, 96) == 2;
+        let wrap = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), grid.content_w, 96) >= 2;
         assert!(wrap("Long Folder Name With Spaces"));
         assert!(wrap("SupercalifragilisticFolder"));
         assert!(wrap("quarterly report draft version two.txt"));
@@ -1480,11 +1528,35 @@ mod tests {
         assert!(!wrap("photo.png"));
         assert!(!wrap("写真.jpg"));
         let large = layout(Mode::Large, 96, 800, 4);
-        let wrap_l = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), large.content_w, 96) == 2;
+        let wrap_l = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), large.content_w, 96) >= 2;
         assert!(wrap_l("Long Folder Name With Spaces"));
         assert!(!wrap_l("docs"));
         assert!(!wrap_l("한글폴더"));
         let wide = text_width_px(&"notes.md".encode_utf16().collect::<Vec<_>>(), 144);
         assert!(wide > text_width_px(&"notes.md".encode_utf16().collect::<Vec<_>>(), 96));
+    }
+
+    #[test]
+    fn name_lines_follow_explorer_word_counts() {
+        let lines = |mode: Mode, words: usize| {
+            let grid = layout(mode, 96, 391, 8);
+            let name = format!("{}.txt", vec!["wd"; words].join(" "));
+            name_lines(&name.encode_utf16().collect::<Vec<_>>(), grid.content_w, 96)
+        };
+        let large: Vec<u8> = [1, 3, 5, 7, 9, 12].iter().map(|&n| lines(Mode::Large, n)).collect();
+        let medium: Vec<u8> = [1, 3, 5, 7, 9, 12].iter().map(|&n| lines(Mode::Medium, n)).collect();
+        assert_eq!(large, [1, 1, 2, 2, 3, 4]);
+        assert_eq!(medium, [1, 2, 2, 3, 4, 4]);
+    }
+
+    #[test]
+    fn name_lines_cap_and_split_long_words() {
+        let grid = layout(Mode::Large, 96, 391, 8);
+        let lines = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), grid.content_w, 96);
+        assert_eq!(lines(&"x".repeat(400)), LABEL_LINES_MAX);
+        assert_eq!(lines("a-b"), 1);
+        assert_eq!(lines(""), 1);
+        assert_eq!(name_lines(&[0x61], 0, 96), 1);
+        assert!(lines(&"한".repeat(30)) >= 3);
     }
 }
