@@ -329,6 +329,8 @@ pub(crate) struct NetOpen {
     pub(crate) run: Option<(String, String)>,
     pub(crate) dir: Option<String>,
     pub(crate) dir_share: bool,
+    /// `SBSP_NAVIGATEBACK` or `SBSP_NAVIGATEFORWARD` when this resolve replays a history step, else 0.
+    pub(crate) travel: u32,
     pub(crate) at: Instant,
 }
 
@@ -355,6 +357,7 @@ pub(crate) struct NetDone {
     pub(crate) dir: Option<String>,
     pub(crate) pidl: usize,
     pub(crate) sfgao: u32,
+    pub(crate) travel: u32,
 }
 
 pub(crate) enum NetWait {
@@ -409,7 +412,7 @@ impl NetBook {
     pub(crate) fn take(&mut self, hwnd: isize, id: usize) -> Option<NetDone> {
         let i = self.slots.iter().position(|s| s.open.hwnd == hwnd && s.open.id == id && s.ready)?;
         let s = self.slots.remove(i);
-        Some(NetDone { path: s.open.path, edit: s.open.edit, run: s.open.run, dir: s.open.dir, pidl: s.pidl, sfgao: s.sfgao })
+        Some(NetDone { path: s.open.path, edit: s.open.edit, run: s.open.run, dir: s.open.dir, pidl: s.pidl, sfgao: s.sfgao, travel: s.open.travel })
     }
 
     pub(crate) fn poll(&mut self, hwnd: isize, id: usize, now: Instant, wait: std::time::Duration) -> NetWait {
@@ -1065,18 +1068,18 @@ fn spawn_share(owner: isize, hwnd: isize, id: usize, path: String) -> bool {
 /// An unreachable path shows this pane's network error view (Retry / Previous folder).
 /// False only when the pane is not open. The favourite itself is left in place.
 pub(crate) unsafe fn open_share(i: usize, path: &str, file: bool) -> bool {
-    start_share(i, path, file, None, None, false, None)
+    start_share(i, path, file, None, None, false, None, 0)
 }
 
 /// F5 on a share. One background probe, then a PIDL re-browse or the existing error view.
 /// `IShellView::Refresh` is not called: on a dead UNC it blocks the UI thread.
 pub(crate) unsafe fn refresh_share(i: usize, path: &str) -> bool {
-    start_share(i, path, false, None, None, false, None)
+    start_share(i, path, false, None, None, false, None, 0)
 }
 
 /// Start a share resolve. True when the pane is showing the wait (or the immediate error).
 /// `resume_left` is `Some` only for a wake-from-sleep cycle. `Some(n)` still has `n` automatic retries.
-unsafe fn start_share(i: usize, path: &str, edit: bool, run: Option<(String, String)>, dir: Option<String>, dir_share: bool, resume_left: Option<u8>) -> bool {
+unsafe fn start_share(i: usize, path: &str, edit: bool, run: Option<(String, String)>, dir: Option<String>, dir_share: bool, resume_left: Option<u8>, travel: u32) -> bool {
     let Some(h) = pane_hwnd(i) else { return false };
     // Taken before any Win32 that can re-enter. The worker, not this thread, calls WNet.
     let owner = app(|a| a.main.0 as isize);
@@ -1089,6 +1092,7 @@ unsafe fn start_share(i: usize, path: &str, edit: bool, run: Option<(String, Str
         run,
         dir,
         dir_share,
+        travel,
         at: Instant::now(),
     });
     free_pidl(old.unwrap_or(0));
@@ -1145,7 +1149,7 @@ pub(crate) unsafe fn resume_shares(main: HWND) {
         jobs
     });
     for (i, path) in jobs {
-        let _ = start_share(i, &path, false, None, None, false, Some(RESUME_RETRIES));
+        let _ = start_share(i, &path, false, None, None, false, Some(RESUME_RETRIES), 0);
     }
 }
 
@@ -1165,7 +1169,7 @@ pub(crate) unsafe fn resume_tick(h: HWND) {
     if path.is_empty() {
         return;
     }
-    let _ = start_share(i, &path, false, None, None, false, left);
+    let _ = start_share(i, &path, false, None, None, false, left, 0);
 }
 
 /// `WM_NET_HOLD`. Drop the short timer; the result still arrives on `WM_NET`.
@@ -1247,7 +1251,13 @@ pub(crate) unsafe fn net_done(h: HWND, id: usize) {
         return;
     }
     super::native::yield_shell(i);
-    let ok = eb_of(i).is_some_and(|eb| browse_id(&eb, pidl, SBSP_ABSOLUTE).is_ok());
+    let ok = eb_of(i).is_some_and(|eb| {
+        if done.travel != 0 {
+            browse_id(&eb, std::ptr::null_mut(), done.travel).is_ok()
+        } else {
+            browse_id(&eb, pidl, SBSP_ABSOLUTE).is_ok()
+        }
+    });
     free_pidl(done.pidl);
     if ok {
         focus_view(i);
@@ -1368,7 +1378,7 @@ pub(crate) unsafe fn try_nav(i: usize, path: &str) -> Result<()> {
     super::native::yield_shell(i);
     if share_path(path) {
         // Accepted: BrowseToIDList runs on WM_NET, after the worker has a PIDL or the wait ends.
-        return if start_share(i, path, false, None, None, false, None) { Ok(()) } else { Err(Error::from(E_FAIL)) };
+        return if start_share(i, path, false, None, None, false, None, 0) { Ok(()) } else { Err(Error::from(E_FAIL)) };
     }
     if let Some(h) = pane_hwnd(i) {
         end_share(i, h);
@@ -2056,7 +2066,7 @@ pub(crate) unsafe fn go_edit(i: usize) {
                     (prog.to_string(), args.to_string())
                 });
                 let cwd = cur.clone();
-                if start_share(i, &target, true, run, cwd, cur_share || full_share, None) {
+                if start_share(i, &target, true, run, cwd, cur_share || full_share, None, 0) {
                     resolved = true;
                     break 'go Some(true);
                 }
@@ -5535,6 +5545,7 @@ mod missing_tests {
             run: run.map(|(p, a)| (p.to_string(), a.to_string())),
             dir: dir.map(str::to_string),
             dir_share,
+            travel: 0,
             at,
         }
     }
