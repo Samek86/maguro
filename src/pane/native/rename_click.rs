@@ -394,7 +394,10 @@ mod tests {
         assert_eq!(detail(75, 38, 40), Part::NameText);
         assert_eq!(detail(76, 38, 40), Part::Blank, "the empty tail of the name column");
         assert_eq!(detail(20, 38, 40), Part::Icon);
-        assert_eq!(detail(12, 38, 40), Part::Icon);
+        // Explorer draws the icon 6 px right of the padding: it spans 18..34.
+        assert_eq!(detail(18, 38, 40), Part::Icon);
+        assert_eq!(detail(33, 38, 40), Part::Icon);
+        assert_eq!(detail(12, 38, 40), Part::Blank, "padding and indent before the icon");
         assert_eq!(detail(4, 38, 40), Part::Blank, "padding before the icon");
         assert_eq!(detail(300, 38, 40), Part::OtherColumn, "date");
         assert_eq!(detail(280 + 160 + 20, 38, 40), Part::OtherColumn, "type");
