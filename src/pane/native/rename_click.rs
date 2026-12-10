@@ -217,7 +217,7 @@ pub(crate) fn icon_part(local_x: i32, local_y: i32, cell_w: i32, cell_h: i32, pa
     if local_x >= glyph_x && local_x < glyph_x.saturating_add(icon) && local_y >= glyph_y && local_y < glyph_y.saturating_add(icon) {
         return Part::Icon;
     }
-    let label_top = grid::label_top(0, pad, icon, gap.max(0));
+    let label_top = grid::label_top(0, pad, icon, gap);
     let label_bottom = cell_h.saturating_sub(pad);
     if local_y < label_top || local_y >= label_bottom {
         return Part::Blank;

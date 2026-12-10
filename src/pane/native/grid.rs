@@ -232,7 +232,27 @@ pub(crate) fn icon_box_origin(cell_x: i32, cell_y: i32, cell_w: i32, pad: i32, i
 /// Where the name starts. The icon box has a fixed height, so this does not
 /// depend on the bitmap that is centred inside the box.
 pub(crate) fn label_top(cell_y: i32, pad: i32, icon: i32, gap: i32) -> i32 {
-    cell_y.saturating_add(pad.max(0)).saturating_add(icon.max(0)).saturating_add(gap.max(0))
+    cell_y.saturating_add(pad.max(0)).saturating_add(icon.max(0)).saturating_add(gap)
+}
+
+/// Large view: Explorer's 96 px icon box starts 2 px below the selection top and the label
+/// box starts 1 px above the bottom of that box (measured at 96 DPI).
+pub(crate) const LARGE_ICON_TOP_PAD_DIP: i32 = 2;
+pub(crate) const LARGE_LABEL_GAP_DIP: i32 = -1;
+
+/// `(top pad, icon-to-label gap)` in px for a grid cell that stacks icon over label.
+pub(crate) fn icon_pad_gap_px(large: bool, dpi: i32) -> (i32, i32) {
+    if large {
+        (px(dpi, LARGE_ICON_TOP_PAD_DIP), -px(dpi, -LARGE_LABEL_GAP_DIP))
+    } else {
+        (0, px(dpi, ICON_LABEL_GAP_DIP).max(1))
+    }
+}
+
+/// Height of the selection/hover rectangle of an icon cell: Explorer's item is one pixel
+/// shorter than the row step.
+pub(crate) fn cell_box_h(pitch: i32) -> i32 {
+    (pitch - 1).max(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1599,5 +1619,16 @@ mod tests {
         let rows = build_rows(2, 6, 14, 6, 100, 80, 48, 117, 162, |index| [1u8, 2, 3, 1, 1, 1][index]);
         assert_eq!(rows.top_of, vec![0, 132, 279, 396]);
         assert_eq!((rows.row_lines(0), rows.row_lines(1), rows.row_lines(2)), (2, 3, 1));
+    }
+
+    #[test]
+    fn large_cells_pad_the_icon_and_pull_the_label_up() {
+        assert_eq!(icon_pad_gap_px(true, 96), (2, -1));
+        assert_eq!(icon_pad_gap_px(false, 96), (0, 4));
+        assert_eq!(icon_pad_gap_px(true, 144), (3, -2));
+        let (pad, gap) = icon_pad_gap_px(true, 96);
+        assert_eq!(label_top(10, pad, 96, gap), 10 + 2 + 96 - 1);
+        assert_eq!(cell_box_h(117), 116);
+        assert_eq!(cell_box_h(0), 1);
     }
 }

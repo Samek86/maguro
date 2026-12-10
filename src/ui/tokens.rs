@@ -174,6 +174,8 @@ pub(crate) const LIST_COLUMN_DARK: u32 = 0xDEDEDE;
 /// Large-icon tile edge. A `.txt` tile on the hosted list is about `#E2E2E2`
 /// along the top and left; the right edge measured `#DFDFDF`.
 pub(crate) const LIST_TILE_EDGE: u32 = 0xE2E2E2;
+/// Edge of a selected large-icon tile, `#B5CCDF` (the fill is dropped on selection).
+pub(crate) const LIST_TILE_EDGE_SEL: u32 = 0xB5CCDF;
 /// Large-icon tile fill, `#FFFFFF`.
 pub(crate) const LIST_TILE_FILL: u32 = 0xFFFFFF;
 /// Row hover, light `#E5F3FF`. Measured on the embedded Explorer list.
@@ -404,6 +406,7 @@ mod tests {
         assert_eq!(LIST_COLUMN_DARK, 0xDEDEDE);
         assert_eq!(LIST_TILE_EDGE, 0xE2E2E2);
         assert_eq!(LIST_TILE_FILL, 0xFFFFFF);
+        assert_eq!(LIST_TILE_EDGE_SEL, 0xB5CCDF);
         assert_eq!(LIST_HOVER_LIGHT, 0xE5F3FF);
         assert_eq!(LIST_HOVER_DARK, 0x202020);
         assert_eq!(LIST_HEADER_HOVER_LIGHT, 0xF3F1EC);
