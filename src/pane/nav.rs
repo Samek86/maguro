@@ -20,7 +20,7 @@ use super::reconnect::{cached_kind, drawn_after_reconnect, folder_is_share, need
 /// How long a UNC or mapped drive may block a worker before the pane gives up.
 /// A dead share's redirector timeout is ~45s; the UI thread never waits that out.
 /// The breadcrumb `›` list uses the same wait.
-pub(crate) const NET_WAIT_MS: u32 = 8000;
+pub(crate) const NET_WAIT_MS: u32 = 12000;
 const NET_CAP: usize = 4;
 
 fn slash(c: u8) -> bool {
@@ -453,7 +453,7 @@ impl NetBook {
 static NET: Mutex<NetBook> = Mutex::new(NetBook { slots: Vec::new() });
 static NET_ID: AtomicUsize = AtomicUsize::new(1);
 static NET_BUSY: AtomicUsize = AtomicUsize::new(0);
-/// Pane index whose next shell browse was resolved by the net worker. One use, 10 s.
+/// Pane index whose next shell browse was resolved by the net worker. One use, 15 s.
 static SHARE_PASS: Mutex<Vec<(usize, Instant)>> = Mutex::new(Vec::new());
 /// Share roots (or drive roots) the net worker reached. Lowercase key, 30 min.
 static SHARE_WARM: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
@@ -494,7 +494,7 @@ fn take_share_pass(i: usize) -> bool {
     let mut q = SHARE_PASS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(at) = q.iter().position(|(p, _)| *p == i) else { return false };
     let (_, at) = q.remove(at);
-    at.elapsed() < std::time::Duration::from_secs(10)
+    at.elapsed() < std::time::Duration::from_secs(15)
 }
 fn plan_key(path: &str) -> String {
     path.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
@@ -5727,7 +5727,7 @@ mod missing_tests {
     fn net_text_follows_the_language() {
         let prev = UI.load(Ordering::Relaxed);
         UI.store(0, Ordering::Relaxed);
-        assert_eq!(NET_WAIT_MS, 8000);
+        assert_eq!(NET_WAIT_MS, 12000);
         assert_eq!(net_wait_text(), "Connecting…");
         assert_eq!(net_fail_text(), "Unreachable");
         assert_eq!(net_bar_text(false), net_wait_text());
