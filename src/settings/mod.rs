@@ -2097,21 +2097,21 @@ mod tests {
             assert!(shown.len() == 1 && shown[0] == Ctl::Toggle(TG_NATIVE), "{q}");
         };
 
-        assert_eq!(tx(crate::Key::NativeList), "New file list (experimental)");
+        assert_eq!(tx(crate::Key::NativeList), "New file list (Beta)");
         assert_eq!(
             tx(crate::Key::NativeListHint),
             "A faster file list drawn by Maguro for ordinary folders. Special folders still use the Explorer list."
         );
-        check("New file list (experimental)");
+        check("New file list (Beta)");
         check(tx(crate::Key::NativeListHint));
 
         crate::UI.store(1, Ordering::Relaxed);
-        assert_eq!(tx(crate::Key::NativeList), "새 파일 목록 (시험)");
+        assert_eq!(tx(crate::Key::NativeList), "새 파일 목록 (베타)");
         assert_eq!(
             tx(crate::Key::NativeListHint),
             "일반 폴더는 Maguro가 직접 그리는 빠른 목록으로 보여요. 특수 폴더는 계속 탐색기 목록을 써요."
         );
-        check("새 파일 목록 (시험)");
+        check("새 파일 목록 (베타)");
         check(tx(crate::Key::NativeListHint));
 
         crate::UI.store(2, Ordering::Relaxed);
