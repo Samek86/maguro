@@ -453,6 +453,37 @@ impl NetBook {
 static NET: Mutex<NetBook> = Mutex::new(NetBook { slots: Vec::new() });
 static NET_ID: AtomicUsize = AtomicUsize::new(1);
 static NET_BUSY: AtomicUsize = AtomicUsize::new(0);
+/// Pane index whose next shell browse was resolved by the net worker. One use, 10 s.
+static SHARE_PASS: Mutex<Vec<(usize, Instant)>> = Mutex::new(Vec::new());
+
+fn grant_share_pass(i: usize) {
+    let mut q = SHARE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+    q.retain(|(p, _)| *p != i);
+    q.push((i, Instant::now()));
+}
+
+fn take_share_pass(i: usize) -> bool {
+    let mut q = SHARE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = q.iter().position(|(p, _)| *p == i) else { return false };
+    let (_, at) = q.remove(at);
+    at.elapsed() < std::time::Duration::from_secs(10)
+}
+
+thread_local! {
+    /// Back/Forward flags while `browse` is inside `BrowseToIDList`.
+    static TRAVEL_NOW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A share browse the worker did not resolve. Cancelled here and restarted through
+/// `start_share`: the probe runs off this thread, the pane shows Connecting…, and
+/// Back/Forward replay their step after it.
+unsafe fn share_gate(i: usize, path: &str) -> bool {
+    if path.is_empty() || !share_path(path) || take_share_pass(i) {
+        return false;
+    }
+    let travel = TRAVEL_NOW.with(|c| c.get());
+    start_share(i, path, false, None, None, false, None, travel)
+}
 
 fn net_book() -> std::sync::MutexGuard<'static, NetBook> {
     NET.lock().unwrap_or_else(|e| e.into_inner())
@@ -1251,6 +1282,7 @@ pub(crate) unsafe fn net_done(h: HWND, id: usize) {
         return;
     }
     super::native::yield_shell(i);
+    grant_share_pass(i);
     let ok = eb_of(i).is_some_and(|eb| {
         if done.travel != 0 {
             browse_id(&eb, std::ptr::null_mut(), done.travel).is_ok()
@@ -1611,7 +1643,10 @@ pub(crate) unsafe fn browse(i: usize, flags: u32) {
         end_share(i, h);
     }
     if let Some(eb) = eb_of(i) {
+        let travel = if flags == SBSP_NAVIGATEBACK || flags == SBSP_NAVIGATEFORWARD { flags } else { 0 };
+        TRAVEL_NOW.with(|c| c.set(travel));
         _ = browse_id(&eb, std::ptr::null_mut(), flags);
+        TRAVEL_NOW.with(|c| c.set(0));
     }
 }
 
@@ -4067,6 +4102,10 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
         if refreshing {
             return Ok(());
         }
+        // A share the worker did not resolve would bind the shell view on this thread.
+        if unsafe { share_gate(i, &path) } {
+            return Err(Error::from(HRESULT::from_win32(ERROR_CANCELLED.0)));
+        }
         mark_nav_busy(i, NavBusyStep::Start);
         unsafe { super::marks_overlay::on_leaving(i) };
         unsafe { super::dark_sel::on_leaving(i) };
@@ -5760,6 +5799,19 @@ mod missing_tests {
         assert!(pidl_browse_ok(true, SBSP_PARENT));
         assert!(pidl_browse_ok(false, SBSP_ABSOLUTE));
         assert!(pidl_browse_ok(false, 0));
+    }
+}
+
+#[cfg(test)]
+mod share_pass_tests {
+    use super::{grant_share_pass, take_share_pass};
+
+    #[test]
+    fn a_share_pass_is_one_use() {
+        grant_share_pass(7);
+        assert!(take_share_pass(7));
+        assert!(!take_share_pass(7));
+        assert!(!take_share_pass(8));
     }
 }
 
