@@ -457,6 +457,10 @@ static NET_BUSY: AtomicUsize = AtomicUsize::new(0);
 static SHARE_PASS: Mutex<Vec<(usize, Instant)>> = Mutex::new(Vec::new());
 /// Share roots (or drive roots) the net worker reached. Lowercase key, 30 min.
 static SHARE_WARM: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+/// Share paths with an archive in them. bool false = the net worker reached it and
+/// `plan` may run once; true = `plan` already ran, so the next worker result browses
+/// the shell. 20 s.
+static PLAN_STEP: Mutex<Vec<(String, Instant, bool)>> = Mutex::new(Vec::new());
 
 fn warm_key(path: &str) -> Option<String> {
     share_root_of(path).or_else(|| drive_root(path)).map(|s| s.to_lowercase())
@@ -491,6 +495,56 @@ fn take_share_pass(i: usize) -> bool {
     let Some(at) = q.iter().position(|(p, _)| *p == i) else { return false };
     let (_, at) = q.remove(at);
     at.elapsed() < std::time::Duration::from_secs(10)
+}
+fn plan_key(path: &str) -> String {
+    path.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn share_archive_path(path: &str) -> bool {
+    unsafe { share_path(path) } && super::native::kind::path_has_archive(path)
+}
+
+fn plan_allow(path: &str) {
+    let key = plan_key(path);
+    let mut q = PLAN_STEP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = q.iter().position(|(k, _, _)| *k == key) {
+        q.remove(at);
+    }
+    q.push((key, Instant::now(), false));
+    if q.len() > 16 {
+        q.remove(0);
+    }
+}
+
+fn plan_take(path: &str) -> Option<bool> {
+    let key = plan_key(path);
+    let mut q = PLAN_STEP.lock().unwrap_or_else(|e| e.into_inner());
+    let at = q.iter().position(|(k, _, _)| *k == key)?;
+    let (_, at, tried) = q.remove(at);
+    (at.elapsed() < std::time::Duration::from_secs(20)).then_some(tried)
+}
+
+fn plan_mark_tried(path: &str) {
+    let key = plan_key(path);
+    let mut q = PLAN_STEP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = q.iter().position(|(k, _, _)| *k == key) {
+        q.remove(at);
+    }
+    q.push((key, Instant::now(), true));
+}
+
+/// `archive::plan` for a path. A share path with an archive in it is not stat'd on this thread:
+/// the net worker runs first (`start_share`) and `net_done` calls back through `plan_allow`.
+unsafe fn plan_gate(i: usize, path: &str) -> Option<crate::archive::Plan> {
+    if !share_archive_path(path) {
+        return Some(crate::archive::plan(path));
+    }
+    if plan_take(path) == Some(false) {
+        plan_mark_tried(path);
+        return Some(crate::archive::plan(path));
+    }
+    start_share(i, path, false, None, None, false, None, 0);
+    None
 }
 
 thread_local! {
@@ -1281,6 +1335,18 @@ pub(crate) unsafe fn net_done(h: HWND, id: usize) {
     let pidl = done.pidl as *mut ITEMIDLIST;
     clear_link(i, h, id, &done.path);
     note_share_warm(&done.path);
+    // An archive on a share: plan it now that the server answered. A repeat (`plan_take`
+    // is Some) means plan found nothing to extract, so the shell browse below runs.
+    if share_archive_path(&done.path) && plan_take(&done.path).is_none() {
+        free_pidl(done.pidl);
+        plan_allow(&done.path);
+        if navigate(i, &done.path) {
+            focus_view(i);
+        } else {
+            show_link_fail(i, h, id, &done.path, false);
+        }
+        return;
+    }
     if done.edit && done.sfgao & SFGAO_FOLDER.0 == 0 {
         let ok = open_idlist(pidl);
         free_pidl(done.pidl);
@@ -1414,7 +1480,8 @@ pub(crate) unsafe fn try_nav(i: usize, path: &str) -> Result<()> {
     }
     // A virtual archive path (`D:\x\foo.7z\sub`) is not a directory. Browse the
     // extracted cache, or start the extract and leave this pane where it is.
-    match crate::archive::plan(path) {
+    let Some(planned) = plan_gate(i, path) else { return Ok(()) };
+    match planned {
         crate::archive::Plan::Normal => {}
         crate::archive::Plan::Browse(dest) => {
             crate::pane::native::timing::mark("plan_done");
@@ -2101,7 +2168,8 @@ pub(crate) unsafe fn go_edit(i: usize) {
                 }
             }
             // A typed archive path, or `D:\x\foo.7z\sub`, opens the cache folder.
-            match crate::archive::plan(&target) {
+            // A share archive path takes the worker route below; `net_done` then plans it.
+            match (if share_archive_path(&target) { crate::archive::Plan::Normal } else { crate::archive::plan(&target) }) {
                 crate::archive::Plan::Normal => {}
                 _ => {
                     let ok = navigate(i, &target);
@@ -5832,7 +5900,7 @@ mod missing_tests {
 
 #[cfg(test)]
 mod share_pass_tests {
-    use super::{grant_share_pass, note_share_warm, share_warm, take_share_pass};
+    use super::{grant_share_pass, note_share_warm, plan_allow, plan_mark_tried, plan_take, share_warm, take_share_pass};
 
     #[test]
     fn a_share_pass_is_one_use() {
@@ -5847,6 +5915,15 @@ mod share_pass_tests {
         note_share_warm(r"\\srv\Share\a\b");
         assert!(share_warm(r"\\SRV\share"));
         assert!(!share_warm(r"\\srv\other"));
+    }
+
+    #[test]
+    fn a_share_archive_plan_runs_once_then_browses() {
+        plan_allow(r"\\srv\s\a.zip\x");
+        assert_eq!(plan_take(r"\\SRV\s\A.ZIP\x/"), Some(false));
+        assert_eq!(plan_take(r"\\srv\s\a.zip\x"), None);
+        plan_mark_tried(r"\\srv\s\a.zip\x");
+        assert_eq!(plan_take(r"\\srv\s\a.zip\x"), Some(true));
     }
 }
 

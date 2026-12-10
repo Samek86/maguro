@@ -109,7 +109,7 @@ fn unc_path(path: &str) -> bool {
     parts.next().is_some() && parts.next().is_some()
 }
 
-fn path_has_archive(path: &str) -> bool {
+pub(crate) fn path_has_archive(path: &str) -> bool {
     path.split(['\\', '/']).filter(|seg| !seg.is_empty()).any(archive_segment)
 }
 
