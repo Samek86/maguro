@@ -4400,6 +4400,12 @@ fn icon_rename_part(hwnd: HWND, st: &mut State, view: usize, x: i32, y: i32, tex
     super::rename_click::icon_part(x - cell_x, y - cell_y, box_w, cell_h, pad, icon, gap, lines, text_w)
 }
 
+/// Label lines for a grouped icon cell: one when its row is the short step, else `full`.
+fn grouped_label_lines(st: &State, h: i32, full: u8) -> u8 {
+    let (short_dip, _) = grid::row_pitch_dip(st.view);
+    if h < st.flow.cell_h && h <= crate::px(st.dpi, short_dip) { 1 } else { full }
+}
+
 fn icon_content_w(hwnd: HWND, st: &State) -> Option<i32> {
     Some(icon_geom(hwnd, st).grid.content_w)
 }
@@ -4420,7 +4426,7 @@ fn icon_cell_box(hwnd: HWND, st: &mut State, view: usize) -> Option<(i32, i32, i
     let (cell_x, cell_y, cell_h, lines) = if st.grouped() {
         let (ox, oy) = st.flow.item_origin(view)?;
         let h = st.flow.item_h(view);
-        let lines = if h < st.flow.cell_h { 1 } else { g.grid.lines };
+        let lines = grouped_label_lines(st, h, g.grid.lines);
         (ox, oy.saturating_sub(st.scroll_y), h, lines)
     } else {
         let (w, h) = client_size(hwnd);
@@ -5142,7 +5148,7 @@ fn name_edit_rect(hwnd: HWND, st: &State, view: usize, text_w: i32) -> Option<(i
         let (cell_x, cell_y, cell_h, lines) = if st.grouped() {
             let (x, y) = st.flow.item_origin(view)?;
             let h = st.flow.item_h(view);
-            let lines = if h < st.flow.cell_h { 1 } else { g.grid.lines };
+            let lines = grouped_label_lines(st, h, g.grid.lines);
             (x, y.saturating_sub(st.scroll_y), h, lines)
         } else {
             let rect = g.rows.cell_rect(view, st.top, client_w, client_size(hwnd).1)?;
@@ -7401,7 +7407,7 @@ fn build_frame(hwnd: HWND, st: &State, width: i32, _height: i32, rows_to_draw: &
                 let Some((x, y)) = st.flow.item_origin(row) else { continue };
                 let h = st.flow.item_h(row);
                 let full = geom.as_ref().map(|g| g.grid.lines).unwrap_or(2);
-                let lines = if h < st.flow.cell_h { 1 } else { full };
+                let lines = grouped_label_lines(st, h, full);
                 (row, row, true, x, y.saturating_sub(st.scroll_y), h, lines)
             } else if st.grouped() {
                 match st.flow.place_details(row) {

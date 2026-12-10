@@ -1030,18 +1030,16 @@ pub(crate) fn assign_icon_rows(flow: &mut Flow, short_h: i32, tall_h: i32, lines
             let rows = (band.item_len as usize).div_ceil(columns);
             let mut at = 0i32;
             for row in 0..rows {
-                let mut wrap = false;
+                let mut row_lines = 1u8;
                 for col in 0..columns {
                     let off = row * columns + col;
                     if off >= band.item_len as usize {
                         break;
                     }
                     let index = band.item_start as usize + off;
-                    if lines.get(index).copied().unwrap_or(1) > 1 {
-                        wrap = true;
-                    }
+                    row_lines = row_lines.max(lines.get(index).copied().unwrap_or(1));
                 }
-                at = at.saturating_add(if wrap { tall_h } else { short_h });
+                at = at.saturating_add(super::grid::row_height_for(short_h, tall_h, row_lines));
                 tops.push(at);
             }
             y = y.saturating_add(at);
@@ -1476,7 +1474,7 @@ mod tests {
         let bands = vec![Band { id: "a".into(), name: "A".into(), count: 6, item_start: 0, item_len: 6, collapsed: false, rank: 0 }];
         let mut flow = layout(spec(GroupKey::Name, GroupDir::Asc), bands, &HashSet::new(), 3, 86, 114, 28);
         // Row 0 fits. Item 3 wraps, so row 1 is the tall step.
-        assign_icon_rows(&mut flow, 69, 114, &[1, 1, 1, 2, 1, 1]);
+        assign_icon_rows(&mut flow, 69, 114, &[1, 1, 1, 4, 1, 1]);
         assert_eq!(flow.item_origin(0), Some((0, 28)));
         assert_eq!(flow.item_h(0), 69);
         assert_eq!(flow.item_origin(3), Some((0, 28 + 69)));

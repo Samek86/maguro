@@ -799,7 +799,7 @@ impl Rows {
         if self.uniform() {
             return 1;
         }
-        if self.row_h(row) > self.short_h { 2 } else { 1 }
+        lines_for_height(self.short_h, self.tall_h, self.row_h(row))
     }
 
     /// Client y of `row` when `top_row` is the first row on screen.
@@ -1031,7 +1031,26 @@ impl Rows {
     }
 }
 
-/// One icon grid. `line_of` is 2 when that item's name wraps. A fixed pitch ignores it.
+/// Height of a row whose longest label has `lines` lines: `short_h` for one line,
+/// `tall_h` for [`LABEL_LINES_MAX`], an equal step per line between.
+pub(crate) fn row_height_for(short_h: i32, tall_h: i32, lines: u8) -> i32 {
+    let extra = i32::from(lines.clamp(1, LABEL_LINES_MAX)) - 1;
+    let span = i32::from(LABEL_LINES_MAX) - 1;
+    short_h.saturating_add(tall_h.saturating_sub(short_h).saturating_mul(extra) / span)
+}
+
+/// Inverse of [`row_height_for`], rounded to the nearest line count.
+pub(crate) fn lines_for_height(short_h: i32, tall_h: i32, h: i32) -> u8 {
+    let span = tall_h - short_h;
+    if span <= 0 || h <= short_h {
+        return 1;
+    }
+    let steps = i32::from(LABEL_LINES_MAX) - 1;
+    let extra = ((h - short_h) * steps + span / 2) / span;
+    (extra + 1).clamp(1, i32::from(LABEL_LINES_MAX)) as u8
+}
+
+/// One icon grid. `line_of` is the wrapped line count of that item's name (1..=4). A fixed pitch ignores it.
 /// The scan is a width estimate, not a text layout, so it stays cheap for a large folder.
 pub(crate) fn build_rows(columns: usize, count: usize, origin_x: i32, origin_y: i32, cell_w: i32, content_w: i32, icon: i32, short_h: i32, tall_h: i32, mut line_of: impl FnMut(usize) -> u8) -> Rows {
     let columns = columns.max(1);
@@ -1044,16 +1063,16 @@ pub(crate) fn build_rows(columns: usize, count: usize, origin_x: i32, origin_y: 
     for row in 0..rows_n {
         let start = row * columns;
         let end = (start + columns).min(count);
-        let mut wrap = false;
+        let mut lines = 1u8;
         if short_h != tall_h {
             for index in start..end {
-                if line_of(index) >= 2 {
-                    wrap = true;
+                lines = lines.max(line_of(index));
+                if lines >= LABEL_LINES_MAX {
                     break;
                 }
             }
         }
-        y = y.saturating_add(if wrap { tall_h } else { short_h });
+        y = y.saturating_add(row_height_for(short_h, tall_h, lines));
         top_of.push(y);
     }
     Rows { columns, count, origin_x, origin_y, cell_w, content_w, icon, short_h, tall_h, top_of }
@@ -1442,7 +1461,7 @@ mod tests {
 
     fn mixed() -> Rows {
         // 4 columns. Row 0 wraps, row 1 does not, row 2 wraps.
-        let lines = [1u8, 1, 2, 1, 1, 1, 1, 1, 1, 2, 1, 1];
+        let lines = [1u8, 1, 4, 1, 1, 1, 1, 1, 1, 4, 1, 1];
         build_rows(4, 12, 14, 6, 86, 74, 48, 69, 114, |index| lines[index])
     }
 
@@ -1458,11 +1477,11 @@ mod tests {
         assert_eq!(rows.content_h(), 6 + 114 + 69 + 114);
         let flat = build_rows(4, 12, 14, 6, 86, 74, 48, 69, 114, |_| 1);
         assert_eq!(flat.row_h(2), 69);
-        let grown = build_rows(4, 12, 14, 6, 86, 74, 48, 69, 114, |index| if index == 9 { 2 } else { 1 });
+        let grown = build_rows(4, 12, 14, 6, 86, 74, 48, 69, 114, |index| if index == 9 { 4 } else { 1 });
         assert_eq!(grown.row_h(2), 114);
         assert_eq!(grown.row_h(1), 69);
         assert!(grown.content_h() > flat.content_h());
-        let hi = build_rows(4, 12, px(144, 14), px(144, 6), px(144, 86), px(144, 74), px(144, 48), px(144, 69), px(144, 114), |index| if index == 2 { 2 } else { 1 });
+        let hi = build_rows(4, 12, px(144, 14), px(144, 6), px(144, 86), px(144, 74), px(144, 48), px(144, 69), px(144, 114), |index| if index == 2 { 4 } else { 1 });
         assert_eq!(hi.row_h(0), px(144, 114));
         assert_eq!(hi.row_h(1), px(144, 69));
         assert_eq!(hi.screen_y(1, 0), px(144, 6) + px(144, 114));
@@ -1506,7 +1525,7 @@ mod tests {
         assert_eq!(rows.max_top(page_body), 1);
         assert_eq!(rows.full_from(1, page_body), 2);
         // 144 DPI keeps the same row counts for the scaled pitches.
-        let hi = build_rows(4, 12, px(144, 14), px(144, 6), 100, 80, 48, px(144, 69), px(144, 114), |index| if index == 2 { 2 } else { 1 });
+        let hi = build_rows(4, 12, px(144, 14), px(144, 6), 100, 80, 48, px(144, 69), px(144, 114), |index| if index == 2 { 4 } else { 1 });
         let hi_body = hi.origin_y + hi.row_h(0) + hi.row_h(1);
         assert_eq!(hi.full_from(0, hi_body), 2);
         assert_eq!(hi.page_item(0, 0, hi_body, true), 4);
@@ -1558,5 +1577,20 @@ mod tests {
         assert_eq!(lines(""), 1);
         assert_eq!(name_lines(&[0x61], 0, 96), 1);
         assert!(lines(&"한".repeat(30)) >= 3);
+    }
+
+    #[test]
+    fn row_height_grows_by_equal_steps_per_label_line() {
+        let heights: Vec<i32> = (1..=5u8).map(|n| row_height_for(117, 162, n)).collect();
+        assert_eq!(heights, [117, 132, 147, 162, 162]);
+        let medium: Vec<i32> = (1..=4u8).map(|n| row_height_for(69, 114, n)).collect();
+        assert_eq!(medium, [69, 84, 99, 114]);
+        for n in 1..=4u8 {
+            assert_eq!(lines_for_height(117, 162, row_height_for(117, 162, n)), n);
+        }
+        assert_eq!(lines_for_height(69, 69, 69), 1);
+        let rows = build_rows(2, 6, 14, 6, 100, 80, 48, 117, 162, |index| [1u8, 2, 3, 1, 1, 1][index]);
+        assert_eq!(rows.top_of, vec![0, 132, 279, 396]);
+        assert_eq!((rows.row_lines(0), rows.row_lines(1), rows.row_lines(2)), (2, 3, 1));
     }
 }
