@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_TEXT_ANTIALIAS_MODE, D2D1_TEXT_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontFace, IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_GLYPH_METRICS, DWRITE_GLYPH_RUN,
@@ -390,16 +390,19 @@ fn read_smooth() -> TextSmooth {
     }
 }
 
-fn apply_text_mode(target: &ID2D1HwndRenderTarget, hwnd: HWND, dark: bool) {
-    // ClearType fringes on a dark fill stay coloured. The embedded list's dark
-    // text is grayscale, so a dark list drops to grayscale even when the system
-    // ClearType switch is on.
-    let mode = match read_smooth() {
+/// D2D antialias mode for the system smoothing choice. The embedded list draws ClearType
+/// with coloured fringes on the dark theme too (measured, details and icon labels), so the
+/// theme does not change the mode.
+fn aa_mode(smooth: TextSmooth) -> D2D1_TEXT_ANTIALIAS_MODE {
+    match smooth {
         TextSmooth::Off => D2D1_TEXT_ANTIALIAS_MODE_ALIASED,
         TextSmooth::Gray => D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-        TextSmooth::ClearType if dark => D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
         TextSmooth::ClearType => D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-    };
+    }
+}
+
+fn apply_text_mode(target: &ID2D1HwndRenderTarget, hwnd: HWND) {
+    let mode = aa_mode(read_smooth());
     unsafe { target.SetTextAntialiasMode(mode) };
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     if monitor.is_invalid() {
@@ -485,7 +488,7 @@ impl Renderer {
         super::timing::mark("hwnd_target_end");
         // 96 DPI makes one unit one physical pixel, the same space as InvalidateRect.
         unsafe { target.SetDpi(96.0, 96.0) };
-        apply_text_mode(&target, hwnd, colors.bg == crate::LIST_BG_DARK);
+        apply_text_mode(&target, hwnd);
         super::timing::mark("text_formats_begin");
         let formats = text_formats(dpi.max(96))?;
         super::timing::mark("text_formats_end");
@@ -712,7 +715,7 @@ impl Renderer {
             if self.recolor(colors).is_err() {
                 return false;
             }
-            apply_text_mode(&self.target, hwnd, colors.bg == crate::LIST_BG_DARK);
+            apply_text_mode(&self.target, hwnd);
         }
         if w != self.w || h != self.h {
             let size = D2D_SIZE_U { width: w.max(1), height: h.max(1) };
@@ -1584,7 +1587,14 @@ fn premultiply(pixels: *mut u32, n: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::name_uses_sub;
+    use super::{aa_mode, name_uses_sub, TextSmooth, D2D1_TEXT_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE};
+
+    #[test]
+    fn antialias_mode_follows_the_system_smoothing_only() {
+        assert_eq!(aa_mode(TextSmooth::Off), D2D1_TEXT_ANTIALIAS_MODE_ALIASED);
+        assert_eq!(aa_mode(TextSmooth::Gray), D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        assert_eq!(aa_mode(TextSmooth::ClearType), D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    }
 
     #[test]
     fn cut_and_hidden_names_stay_on_the_text_brush() {
