@@ -1180,7 +1180,7 @@ impl Renderer {
     fn grid_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32, h: i32, lines: u8) {
         let icon = frame.icon.max(1);
         let content = frame.content_w.max(1).min(frame.cell_w);
-        let (pad, gap) = super::grid::icon_pad_gap_px(frame.shell_icon == 96, frame.dpi);
+        let (pad, gap) = super::grid::icon_pad_gap_px(frame.shell_icon, frame.dpi);
         let (glyph_x, glyph_y) = super::grid::icon_box_origin(x, y, content, pad, icon);
         self.draw_glyph(frame, row, glyph_x as f32, glyph_y as f32, icon);
         let text_top = super::grid::label_top(y, pad, icon, gap) as f32;

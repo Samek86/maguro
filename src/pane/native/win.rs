@@ -4398,7 +4398,7 @@ fn icon_rename_part(hwnd: HWND, st: &mut State, view: usize, x: i32, y: i32, tex
     let (pad, gap) = if lines <= 1 {
         (crate::px(st.dpi, 4), crate::px(st.dpi, 2))
     } else {
-        grid::icon_pad_gap_px(st.view == Mode::Large, st.dpi)
+        grid::icon_pad_gap_px(st.view.icon_dip(), st.dpi)
     };
     super::rename_click::icon_part(x - cell_x, y - cell_y, box_w, cell_h, pad, icon, gap, lines, text_w)
 }
@@ -5165,7 +5165,7 @@ fn name_edit_rect(hwnd: HWND, st: &State, view: usize, text_w: i32) -> Option<(i
             let text_right = cell_x + content - pad;
             return Some(select::detail_edit_box(cell_y, cell_h, text_x, text_right));
         }
-        let (pad, gap) = grid::icon_pad_gap_px(st.view == Mode::Large, st.dpi);
+        let (pad, gap) = grid::icon_pad_gap_px(st.view.icon_dip(), st.dpi);
         let label_y = grid::label_top(cell_y, pad, g.grid.icon, gap);
         let (mut x, y, mut w, h) = select::icon_edit_box(cell_x, content, label_y, text_w, font_px, 8);
         if x < 0 {

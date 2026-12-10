@@ -241,9 +241,13 @@ pub(crate) const LARGE_ICON_TOP_PAD_DIP: i32 = 2;
 pub(crate) const LARGE_LABEL_GAP_DIP: i32 = -1;
 
 /// `(top pad, icon-to-label gap)` in px for a grid cell that stacks icon over label.
-pub(crate) fn icon_pad_gap_px(large: bool, dpi: i32) -> (i32, i32) {
-    if large {
+/// `shell_icon` is the icon edge at 96 DPI. Explorer drops the Large and Medium icon box 2 DIP below the
+/// selection top and keeps the label line where it was: 1 DIP inside the Large box, flush under the Medium one.
+pub(crate) fn icon_pad_gap_px(shell_icon: i32, dpi: i32) -> (i32, i32) {
+    if shell_icon == 96 {
         (px(dpi, LARGE_ICON_TOP_PAD_DIP), -px(dpi, -LARGE_LABEL_GAP_DIP))
+    } else if shell_icon == 48 {
+        (px(dpi, LARGE_ICON_TOP_PAD_DIP), 0)
     } else {
         (0, px(dpi, ICON_LABEL_GAP_DIP).max(1))
     }
@@ -1629,10 +1633,13 @@ mod tests {
 
     #[test]
     fn large_cells_pad_the_icon_and_pull_the_label_up() {
-        assert_eq!(icon_pad_gap_px(true, 96), (2, -1));
-        assert_eq!(icon_pad_gap_px(false, 96), (0, 4));
-        assert_eq!(icon_pad_gap_px(true, 144), (3, -1));
-        let (pad, gap) = icon_pad_gap_px(true, 96);
+        assert_eq!(icon_pad_gap_px(96, 96), (2, -1));
+        assert_eq!(icon_pad_gap_px(256, 96), (0, 4));
+        assert_eq!(icon_pad_gap_px(96, 144), (3, -1));
+        // Medium: icon box 2 down, label line unchanged (it was 4 under a box at 0, now flush under a box at 2).
+        assert_eq!(icon_pad_gap_px(48, 96), (2, 0));
+        assert_eq!(label_top(10, 2, 48, 0), 10 + 48 + 4 - 2);
+        let (pad, gap) = icon_pad_gap_px(96, 96);
         assert_eq!(label_top(10, pad, 96, gap), 10 + 2 + 96 - 1);
         assert_eq!(label_inset_px(96, 96), 9);
         assert_eq!(label_inset_px(48, 96), 9);
