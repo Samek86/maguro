@@ -171,7 +171,10 @@ pub(crate) fn cell_dip(mode: Mode) -> (i32, i32) {
 pub(crate) const MEDIUM_SHORT_DIP: i32 = 69;
 pub(crate) const MEDIUM_TALL_DIP: i32 = 114;
 pub(crate) const LARGE_SHORT_DIP: i32 = 117;
-pub(crate) const LARGE_TALL_DIP: i32 = 147;
+pub(crate) const LARGE_TALL_DIP: i32 = 162;
+/// Extra height per wrapped label line, in DIP (Explorer: 15).
+pub(crate) const LABEL_LINE_STEP_DIP: i32 = 15;
+pub(crate) const LABEL_LINES_MAX: u8 = 4;
 
 pub(crate) fn row_pitch_dip(mode: Mode) -> (i32, i32) {
     match mode {
