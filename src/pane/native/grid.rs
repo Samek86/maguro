@@ -171,7 +171,10 @@ pub(crate) fn cell_dip(mode: Mode) -> (i32, i32) {
 pub(crate) const MEDIUM_SHORT_DIP: i32 = 69;
 pub(crate) const MEDIUM_TALL_DIP: i32 = 114;
 pub(crate) const LARGE_SHORT_DIP: i32 = 117;
-pub(crate) const LARGE_TALL_DIP: i32 = 147;
+pub(crate) const LARGE_TALL_DIP: i32 = 162;
+/// Extra height per wrapped label line, in DIP (Explorer: 15).
+pub(crate) const LABEL_LINE_STEP_DIP: i32 = 15;
+pub(crate) const LABEL_LINES_MAX: u8 = 4;
 
 pub(crate) fn row_pitch_dip(mode: Mode) -> (i32, i32) {
     match mode {
@@ -229,7 +232,33 @@ pub(crate) fn icon_box_origin(cell_x: i32, cell_y: i32, cell_w: i32, pad: i32, i
 /// Where the name starts. The icon box has a fixed height, so this does not
 /// depend on the bitmap that is centred inside the box.
 pub(crate) fn label_top(cell_y: i32, pad: i32, icon: i32, gap: i32) -> i32 {
-    cell_y.saturating_add(pad.max(0)).saturating_add(icon.max(0)).saturating_add(gap.max(0))
+    cell_y.saturating_add(pad.max(0)).saturating_add(icon.max(0)).saturating_add(gap)
+}
+
+/// Large view: Explorer's 96 px icon box starts 2 px below the selection top and the label
+/// box starts 1 px above the bottom of that box (measured at 96 DPI).
+pub(crate) const LARGE_ICON_TOP_PAD_DIP: i32 = 2;
+pub(crate) const LARGE_LABEL_GAP_DIP: i32 = -1;
+
+/// `(top pad, icon-to-label gap)` in px for a grid cell that stacks icon over label.
+pub(crate) fn icon_pad_gap_px(large: bool, dpi: i32) -> (i32, i32) {
+    if large {
+        (px(dpi, LARGE_ICON_TOP_PAD_DIP), -px(dpi, -LARGE_LABEL_GAP_DIP))
+    } else {
+        (0, px(dpi, ICON_LABEL_GAP_DIP).max(1))
+    }
+}
+
+/// Horizontal inset of the label layout on each side, so DirectWrite wraps where `name_lines`
+/// (and Explorer) do. Only Medium (48) and Large (96) wrap their labels.
+pub(crate) fn label_inset_px(shell_icon: i32, dpi: i32) -> i32 {
+    if matches!(shell_icon, 48 | 96) { px(dpi, WRAP_SLACK_DIP) / 2 } else { 0 }
+}
+
+/// Height of the selection/hover rectangle of an icon cell: Explorer's item is one pixel
+/// shorter than the row step.
+pub(crate) fn cell_box_h(pitch: i32) -> i32 {
+    (pitch - 1).max(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,18 +278,25 @@ pub(crate) struct Grid {
 
 /// Columns from the client width. A window narrower than one cell still has one column.
 /// `rows` is `ceil(count / columns)`. Resize uses this again; the folder is not re-read.
+/// Pixels between the native client edge and Explorer's DirectUI list (left/top; the right edge matches).
+pub(crate) const DUI_INSET_PX: i32 = 1;
+
 pub(crate) fn layout(mode: Mode, dpi: i32, client_w: i32, count: usize) -> Grid {
     let (w_dip, h_dip) = cell_dip(mode);
     let cell_h = px(dpi, h_dip).max(1);
     let icon_view = mode.is_icon();
-    let origin_x = if icon_view { px(dpi, GRID_ORIGIN_X_DIP) } else { 0 };
-    let origin_y = if icon_view { px(dpi, GRID_ORIGIN_Y_DIP) } else { 0 };
+    // Explorer's DirectUI list sits one pixel inside the shell view: the first tile starts one
+    // pixel further in and the usable width is two pixels narrower than the native client.
+    let inset = if icon_view { DUI_INSET_PX } else { 0 };
+    let origin_x = if icon_view { px(dpi, GRID_ORIGIN_X_DIP) + inset } else { 0 };
+    let origin_y = if icon_view { px(dpi, GRID_ORIGIN_Y_DIP) + inset } else { 0 };
+    let usable_w = client_w - inset;
     let (columns, cell_w) = if matches!(mode, Mode::Medium | Mode::Large) {
-        icon_columns(client_w, origin_x, px(dpi, w_dip).max(1))
+        icon_columns(usable_w, origin_x, px(dpi, w_dip).max(1))
     } else {
         let cell_w = px(dpi, w_dip).max(1);
-        let inner = client_w.saturating_sub(origin_x);
-        let columns = if client_w <= 0 || inner <= 0 { 1 } else { (inner / cell_w).max(1) as usize };
+        let inner = usable_w.saturating_sub(origin_x);
+        let columns = if usable_w <= 0 || inner <= 0 { 1 } else { (inner / cell_w).max(1) as usize };
         (columns, cell_w)
     };
     let rows = if count == 0 { 0 } else { count.div_ceil(columns) };
@@ -663,9 +699,10 @@ const ASCII_ADVANCE_64: [u16; 95] = [
     206, 391, 451, 355, 452, 402, 240, 452, 435, 186, 186, 382, 186, 662, 435, 450,
     451, 452, 267, 326, 260, 435, 368, 555, 352, 372, 347, 232, 184, 232, 525,
 ];
-/// The hosted label wraps inside the selection box. "한글 문서.txt" is 67.5 px and
-/// still two lines in the 74 px medium content box.
-const WRAP_SLACK_DIP: i32 = 8;
+/// The hosted label wraps narrower than its selection box. Fitted to Explorer on
+/// "wd wd ...txt" names: Large (105 px) fits 4 words per line, Medium (74 px) fits 3.
+/// "한글 문서.txt" is 67.5 px and still two lines in the 74 px medium content box.
+const WRAP_SLACK_DIP: i32 = 18;
 const CJK_ADVANCE_DIP: i32 = 12;
 
 /// Estimated label width in physical pixels. `units` is the name paint draws.
@@ -693,14 +730,61 @@ pub(crate) fn text_width_px(units: &[u16], dpi: i32) -> i32 {
     (acc.saturating_add(32)) / 64
 }
 
-/// 1 when the name fits the content box, 2 when it wraps. Clamped at two lines.
+/// Advance of one UTF-16 unit in 1/64 px, as `text_width_px` counts it.
+fn unit_advance_64(unit: u16, scale: i32) -> i32 {
+    if (32..127).contains(&unit) {
+        ASCII_ADVANCE_64[(unit - 32) as usize] as i32 * scale / 96
+    } else if unit >= 128 {
+        CJK_ADVANCE_DIP * 64 * scale / 96
+    } else {
+        0
+    }
+}
+
+/// Wrapped label lines, `1..=LABEL_LINES_MAX`, by a greedy word wrap. A line may break
+/// after a space or '-' and around any non-ASCII character; a word wider than a whole
+/// line is split at the character that overflows. Names past four lines stay at four.
 pub(crate) fn name_lines(units: &[u16], content_w: i32, dpi: i32) -> u8 {
     if content_w <= 0 {
         return 1;
     }
-    let slack = px(dpi, WRAP_SLACK_DIP);
-    let limit = content_w.saturating_sub(slack).max(1);
-    if text_width_px(units, dpi) > limit { 2 } else { 1 }
+    let scale = dpi.max(96);
+    // `text_width_px` rounds half up, so a line fits while its 1/64 px width is <= limit.
+    let limit = content_w.saturating_sub(px(dpi, WRAP_SLACK_DIP)).max(1).saturating_mul(64).saturating_add(31);
+    let (mut lines, mut line_w, mut word_w) = (1u8, 0i32, 0i32);
+    let mut i = 0;
+    while i < units.len() {
+        let unit = units[i];
+        i += 1;
+        if (0xD800..=0xDBFF).contains(&unit) && i < units.len() && (0xDC00..=0xDFFF).contains(&units[i]) {
+            i += 1;
+        }
+        let wide = unit >= 128;
+        let advance = unit_advance_64(unit, scale);
+        if unit == 32 {
+            line_w = line_w.saturating_add(advance);
+            word_w = 0;
+            continue;
+        }
+        if wide {
+            word_w = 0;
+        }
+        if line_w.saturating_add(advance) > limit {
+            line_w = if line_w > word_w { word_w.saturating_add(advance) } else { advance };
+            word_w = line_w;
+            lines += 1;
+            if lines >= LABEL_LINES_MAX {
+                return LABEL_LINES_MAX;
+            }
+        } else {
+            line_w = line_w.saturating_add(advance);
+            word_w = word_w.saturating_add(advance);
+        }
+        if wide || unit == u16::from(b'-') {
+            word_w = 0;
+        }
+    }
+    lines
 }
 
 /// Variable-height icon grid. `top_of[row]` is the y of that row under the origin.
@@ -748,7 +832,7 @@ impl Rows {
         if self.uniform() {
             return 1;
         }
-        if self.row_h(row) > self.short_h { 2 } else { 1 }
+        lines_for_height(self.short_h, self.tall_h, self.row_h(row))
     }
 
     /// Client y of `row` when `top_row` is the first row on screen.
@@ -980,7 +1064,26 @@ impl Rows {
     }
 }
 
-/// One icon grid. `line_of` is 2 when that item's name wraps. A fixed pitch ignores it.
+/// Height of a row whose longest label has `lines` lines: `short_h` for one line,
+/// `tall_h` for [`LABEL_LINES_MAX`], an equal step per line between.
+pub(crate) fn row_height_for(short_h: i32, tall_h: i32, lines: u8) -> i32 {
+    let extra = i32::from(lines.clamp(1, LABEL_LINES_MAX)) - 1;
+    let span = i32::from(LABEL_LINES_MAX) - 1;
+    short_h.saturating_add(tall_h.saturating_sub(short_h).saturating_mul(extra) / span)
+}
+
+/// Inverse of [`row_height_for`], rounded to the nearest line count.
+pub(crate) fn lines_for_height(short_h: i32, tall_h: i32, h: i32) -> u8 {
+    let span = tall_h - short_h;
+    if span <= 0 || h <= short_h {
+        return 1;
+    }
+    let steps = i32::from(LABEL_LINES_MAX) - 1;
+    let extra = ((h - short_h) * steps + span / 2) / span;
+    (extra + 1).clamp(1, i32::from(LABEL_LINES_MAX)) as u8
+}
+
+/// One icon grid. `line_of` is the wrapped line count of that item's name (1..=4). A fixed pitch ignores it.
 /// The scan is a width estimate, not a text layout, so it stays cheap for a large folder.
 pub(crate) fn build_rows(columns: usize, count: usize, origin_x: i32, origin_y: i32, cell_w: i32, content_w: i32, icon: i32, short_h: i32, tall_h: i32, mut line_of: impl FnMut(usize) -> u8) -> Rows {
     let columns = columns.max(1);
@@ -993,16 +1096,16 @@ pub(crate) fn build_rows(columns: usize, count: usize, origin_x: i32, origin_y: 
     for row in 0..rows_n {
         let start = row * columns;
         let end = (start + columns).min(count);
-        let mut wrap = false;
+        let mut lines = 1u8;
         if short_h != tall_h {
             for index in start..end {
-                if line_of(index) >= 2 {
-                    wrap = true;
+                lines = lines.max(line_of(index));
+                if lines >= LABEL_LINES_MAX {
                     break;
                 }
             }
         }
-        y = y.saturating_add(if wrap { tall_h } else { short_h });
+        y = y.saturating_add(row_height_for(short_h, tall_h, lines));
         top_of.push(y);
     }
     Rows { columns, count, origin_x, origin_y, cell_w, content_w, icon, short_h, tall_h, top_of }
@@ -1042,8 +1145,8 @@ mod tests {
     fn columns_and_rows_follow_width_and_dpi() {
         let small = layout(Mode::Small, 96, 800, 10);
         assert_eq!((small.cell_w, small.cell_h, small.icon), (308, 21, 16));
-        assert_eq!(small.origin_x, 14);
-        assert_eq!((800 - 14) / 308, 2);
+        assert_eq!(small.origin_x, 15);
+        assert_eq!((800 - 1 - 15) / 308, 2);
         assert_eq!(small.columns, 2);
         assert_eq!(small.rows, 5);
         assert_eq!(layout(Mode::Small, 96, 179, 10).columns, 1);
@@ -1058,7 +1161,7 @@ mod tests {
 
         let large = layout(Mode::Large, 96, 800, 11);
         // Usable 786, minimum 107 → 7 columns, pitch 112.
-        assert_eq!((large.cell_w, large.cell_h, large.icon, large.content_w), (112, 147, 96, 105));
+        assert_eq!((large.cell_w, large.cell_h, large.icon, large.content_w), (112, 162, 96, 105));
         assert_eq!(large.columns, 7);
         assert_eq!(large.rows, 2);
 
@@ -1066,25 +1169,25 @@ mod tests {
         assert_eq!((extra.cell_w, extra.cell_h, extra.icon), (271, 277, 256));
         assert_eq!(extra.columns, 2);
         assert_eq!(extra.rows, 3);
-        assert_eq!(layout(Mode::ExtraLarge, 96, 1200, 5).columns, (1200 - 14) / 271);
+        assert_eq!(layout(Mode::ExtraLarge, 96, 1200, 5).columns, (1200 - 1 - 15) / 271);
 
         // 461 px client, no scrollbar in the width: usable 447, five columns at 89.
         let hosted = layout(Mode::Medium, 96, 461, 30);
         assert_eq!(hosted.columns, 5);
         assert_eq!(hosted.cell_w, 89);
-        assert_eq!(cell_rect(0, 0, &hosted, 461, 400).map(|r| (r.left, r.top)), Some((14, 6)));
-        assert_eq!(cell_rect(1, 0, &hosted, 461, 400).map(|r| r.left), Some(14 + 89));
-        assert_eq!(hit_cell(14, 6, 0, &hosted), Some(0));
-        assert_eq!(hit_cell(13, 6, 0, &hosted), None);
+        assert_eq!(cell_rect(0, 0, &hosted, 461, 400).map(|r| (r.left, r.top)), Some((15, 7)));
+        assert_eq!(cell_rect(1, 0, &hosted, 461, 400).map(|r| r.left), Some(15 + 89));
+        assert_eq!(hit_cell(15, 7, 0, &hosted), Some(0));
+        assert_eq!(hit_cell(14, 7, 0, &hosted), None);
         assert_eq!(layout(Mode::ExtraLarge, 96, 461, 8).columns, 1);
 
         // 144 DPI. 308*144/96 = 462, 21*144/96 = 31, origin 21. One column in 800 px.
         let hidpi = layout(Mode::Small, 144, 800, 10);
-        assert_eq!((hidpi.cell_w, hidpi.cell_h, hidpi.icon, hidpi.origin_x), (462, 31, 24, 21));
+        assert_eq!((hidpi.cell_w, hidpi.cell_h, hidpi.icon, hidpi.origin_x), (462, 31, 24, 22));
         assert_eq!(hidpi.columns, 1);
         let med_hi = layout(Mode::Medium, 144, 900, 4);
         // 75 DIP is 112 px. Usable 879 → 7 columns, pitch 125.
-        assert_eq!((med_hi.cell_w, med_hi.cell_h, med_hi.content_w, med_hi.origin_y), (125, 171, 111, 9));
+        assert_eq!((med_hi.cell_w, med_hi.cell_h, med_hi.content_w, med_hi.origin_y), (125, 171, 111, 10));
         assert_eq!(med_hi.columns, 7);
         assert_eq!(layout(Mode::Large, 144, 800, 4).icon, 144);
         assert_eq!(layout(Mode::ExtraLarge, 120, 2000, 3).icon, 320);
@@ -1365,18 +1468,18 @@ mod tests {
         assert!(hi.fits(exact));
         assert_eq!(hi.max_top(exact - 1), 1);
         let short = rows_from_grid(&layout(Mode::Medium, 144, 900, 30), Mode::Medium, 144, |_| 1);
-        assert_eq!((short.short_h, short.tall_h, short.origin_y), (px(144, 69), cell_hi, origin_hi));
+        assert_eq!((short.short_h, short.tall_h, short.origin_y), (px(144, 69), cell_hi, origin_hi + DUI_INSET_PX));
     }
 
     #[test]
     fn the_strip_under_the_last_row_is_the_uncleared_band() {
         let rows = six_tall();
         let fitted = rows.tail(0, 693, 446).expect("tail");
-        assert_eq!((fitted.top, fitted.bottom, fitted.left, fitted.right), (690, 693, 0, 446));
-        // Scrolled one row, five rows remain. The last one ends at 6 + 5*114 and the rest is stale.
+        assert_eq!((fitted.top, fitted.bottom, fitted.left, fitted.right), (691, 693, 0, 446));
+        // Scrolled one row, five rows remain. The last one ends at 7 + 5*114 and the rest is stale.
         let stale = rows.tail(5, 693, 446).expect("scrolled tail");
-        assert_eq!((stale.top, stale.bottom), (6 + 5 * 114, 693));
-        assert!(rows.head(446).is_some_and(|head| head.bottom == 6 && head.top == 0));
+        assert_eq!((stale.top, stale.bottom), (7 + 5 * 114, 693));
+        assert!(rows.head(446).is_some_and(|head| head.bottom == 7 && head.top == 0));
         assert!(tail_strip(693, 446, 693).is_none());
         assert!(tail_strip(700, 446, 693).is_none());
         let hi = {
@@ -1391,7 +1494,7 @@ mod tests {
 
     fn mixed() -> Rows {
         // 4 columns. Row 0 wraps, row 1 does not, row 2 wraps.
-        let lines = [1u8, 1, 2, 1, 1, 1, 1, 1, 1, 2, 1, 1];
+        let lines = [1u8, 1, 4, 1, 1, 1, 1, 1, 1, 4, 1, 1];
         build_rows(4, 12, 14, 6, 86, 74, 48, 69, 114, |index| lines[index])
     }
 
@@ -1407,11 +1510,11 @@ mod tests {
         assert_eq!(rows.content_h(), 6 + 114 + 69 + 114);
         let flat = build_rows(4, 12, 14, 6, 86, 74, 48, 69, 114, |_| 1);
         assert_eq!(flat.row_h(2), 69);
-        let grown = build_rows(4, 12, 14, 6, 86, 74, 48, 69, 114, |index| if index == 9 { 2 } else { 1 });
+        let grown = build_rows(4, 12, 14, 6, 86, 74, 48, 69, 114, |index| if index == 9 { 4 } else { 1 });
         assert_eq!(grown.row_h(2), 114);
         assert_eq!(grown.row_h(1), 69);
         assert!(grown.content_h() > flat.content_h());
-        let hi = build_rows(4, 12, px(144, 14), px(144, 6), px(144, 86), px(144, 74), px(144, 48), px(144, 69), px(144, 114), |index| if index == 2 { 2 } else { 1 });
+        let hi = build_rows(4, 12, px(144, 14), px(144, 6), px(144, 86), px(144, 74), px(144, 48), px(144, 69), px(144, 114), |index| if index == 2 { 4 } else { 1 });
         assert_eq!(hi.row_h(0), px(144, 114));
         assert_eq!(hi.row_h(1), px(144, 69));
         assert_eq!(hi.screen_y(1, 0), px(144, 6) + px(144, 114));
@@ -1455,7 +1558,7 @@ mod tests {
         assert_eq!(rows.max_top(page_body), 1);
         assert_eq!(rows.full_from(1, page_body), 2);
         // 144 DPI keeps the same row counts for the scaled pitches.
-        let hi = build_rows(4, 12, px(144, 14), px(144, 6), 100, 80, 48, px(144, 69), px(144, 114), |index| if index == 2 { 2 } else { 1 });
+        let hi = build_rows(4, 12, px(144, 14), px(144, 6), 100, 80, 48, px(144, 69), px(144, 114), |index| if index == 2 { 4 } else { 1 });
         let hi_body = hi.origin_y + hi.row_h(0) + hi.row_h(1);
         assert_eq!(hi.full_from(0, hi_body), 2);
         assert_eq!(hi.page_item(0, 0, hi_body, true), 4);
@@ -1464,7 +1567,7 @@ mod tests {
     #[test]
     fn sample_names_wrap_only_when_explorer_wraps_them() {
         let grid = layout(Mode::Medium, 96, 461, 8);
-        let wrap = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), grid.content_w, 96) == 2;
+        let wrap = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), grid.content_w, 96) >= 2;
         assert!(wrap("Long Folder Name With Spaces"));
         assert!(wrap("SupercalifragilisticFolder"));
         assert!(wrap("quarterly report draft version two.txt"));
@@ -1477,11 +1580,64 @@ mod tests {
         assert!(!wrap("photo.png"));
         assert!(!wrap("写真.jpg"));
         let large = layout(Mode::Large, 96, 800, 4);
-        let wrap_l = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), large.content_w, 96) == 2;
+        let wrap_l = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), large.content_w, 96) >= 2;
         assert!(wrap_l("Long Folder Name With Spaces"));
         assert!(!wrap_l("docs"));
         assert!(!wrap_l("한글폴더"));
         let wide = text_width_px(&"notes.md".encode_utf16().collect::<Vec<_>>(), 144);
         assert!(wide > text_width_px(&"notes.md".encode_utf16().collect::<Vec<_>>(), 96));
+    }
+
+    #[test]
+    fn name_lines_follow_explorer_word_counts() {
+        let lines = |mode: Mode, words: usize| {
+            let grid = layout(mode, 96, 391, 8);
+            let name = format!("{}.txt", vec!["wd"; words].join(" "));
+            name_lines(&name.encode_utf16().collect::<Vec<_>>(), grid.content_w, 96)
+        };
+        let large: Vec<u8> = [1, 3, 5, 7, 9, 12].iter().map(|&n| lines(Mode::Large, n)).collect();
+        let medium: Vec<u8> = [1, 3, 5, 7, 9, 12].iter().map(|&n| lines(Mode::Medium, n)).collect();
+        assert_eq!(large, [1, 1, 2, 2, 3, 4]);
+        assert_eq!(medium, [1, 2, 2, 3, 4, 4]);
+    }
+
+    #[test]
+    fn name_lines_cap_and_split_long_words() {
+        let grid = layout(Mode::Large, 96, 391, 8);
+        let lines = |name: &str| name_lines(&name.encode_utf16().collect::<Vec<_>>(), grid.content_w, 96);
+        assert_eq!(lines(&"x".repeat(400)), LABEL_LINES_MAX);
+        assert_eq!(lines("a-b"), 1);
+        assert_eq!(lines(""), 1);
+        assert_eq!(name_lines(&[0x61], 0, 96), 1);
+        assert!(lines(&"한".repeat(30)) >= 3);
+    }
+
+    #[test]
+    fn row_height_grows_by_equal_steps_per_label_line() {
+        let heights: Vec<i32> = (1..=5u8).map(|n| row_height_for(117, 162, n)).collect();
+        assert_eq!(heights, [117, 132, 147, 162, 162]);
+        let medium: Vec<i32> = (1..=4u8).map(|n| row_height_for(69, 114, n)).collect();
+        assert_eq!(medium, [69, 84, 99, 114]);
+        for n in 1..=4u8 {
+            assert_eq!(lines_for_height(117, 162, row_height_for(117, 162, n)), n);
+        }
+        assert_eq!(lines_for_height(69, 69, 69), 1);
+        let rows = build_rows(2, 6, 14, 6, 100, 80, 48, 117, 162, |index| [1u8, 2, 3, 1, 1, 1][index]);
+        assert_eq!(rows.top_of, vec![0, 132, 279, 396]);
+        assert_eq!((rows.row_lines(0), rows.row_lines(1), rows.row_lines(2)), (2, 3, 1));
+    }
+
+    #[test]
+    fn large_cells_pad_the_icon_and_pull_the_label_up() {
+        assert_eq!(icon_pad_gap_px(true, 96), (2, -1));
+        assert_eq!(icon_pad_gap_px(false, 96), (0, 4));
+        assert_eq!(icon_pad_gap_px(true, 144), (3, -1));
+        let (pad, gap) = icon_pad_gap_px(true, 96);
+        assert_eq!(label_top(10, pad, 96, gap), 10 + 2 + 96 - 1);
+        assert_eq!(label_inset_px(96, 96), 9);
+        assert_eq!(label_inset_px(48, 96), 9);
+        assert_eq!(label_inset_px(256, 96), 0);
+        assert_eq!(cell_box_h(117), 116);
+        assert_eq!(cell_box_h(0), 1);
     }
 }

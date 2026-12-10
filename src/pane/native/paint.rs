@@ -172,6 +172,7 @@ pub(crate) struct Renderer {
     /// White back plate and its 1 px edge. Large icons only.
     plate: ID2D1SolidColorBrush,
     plate_edge: ID2D1SolidColorBrush,
+    plate_edge_sel: ID2D1SolidColorBrush,
     folder: Option<ID2D1Bitmap>,
     file: Option<ID2D1Bitmap>,
     /// Generic shell placeholders at the icon-view size. Keyed by (folder, px).
@@ -509,6 +510,7 @@ impl Renderer {
         let header_rule = solid(&target, colors.header_rule)?;
         let plate = solid(&target, crate::LIST_TILE_FILL)?;
         let plate_edge = solid(&target, crate::LIST_TILE_EDGE)?;
+        let plate_edge_sel = solid(&target, crate::LIST_TILE_EDGE_SEL)?;
         let icon_px = crate::ui::px(dpi, 16).max(1) as u32;
         super::timing::mark("stock_icons_begin");
         let folder = stock_bitmap(&target, SIID_FOLDER, icon_px);
@@ -545,6 +547,7 @@ impl Renderer {
             header_rule,
             plate,
             plate_edge,
+            plate_edge_sel,
             folder,
             file,
             stocks: std::collections::HashMap::new(),
@@ -1122,7 +1125,8 @@ impl Renderer {
             if y >= self.h as i32 || y.saturating_add(h) <= 0 {
                 continue;
             }
-            self.cell_back(frame, row.look, row.focused, row.focus_live, x, y, h);
+            let back_h = if frame.shell_icon >= 48 { super::grid::cell_box_h(h) } else { h };
+            self.cell_back(frame, row.look, row.focused, row.focus_live, x, y, back_h);
             let lines = if row.lines > 0 { row.lines } else { frame.label_lines };
             if lines <= 1 && frame.label_lines <= 1 {
                 self.tile_cell(frame, row, x, y, h);
@@ -1172,12 +1176,14 @@ impl Renderer {
     fn grid_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32, h: i32, lines: u8) {
         let icon = frame.icon.max(1);
         let content = frame.content_w.max(1).min(frame.cell_w);
-        let gap = px(frame.dpi, super::grid::ICON_LABEL_GAP_DIP).max(1);
-        let (glyph_x, glyph_y) = super::grid::icon_box_origin(x, y, content, 0, icon);
+        let (pad, gap) = super::grid::icon_pad_gap_px(frame.shell_icon == 96, frame.dpi);
+        let (glyph_x, glyph_y) = super::grid::icon_box_origin(x, y, content, pad, icon);
         self.draw_glyph(frame, row, glyph_x as f32, glyph_y as f32, icon);
-        let text_top = super::grid::label_top(y, 0, icon, gap) as f32;
+        let text_top = super::grid::label_top(y, pad, icon, gap) as f32;
         let text_bottom = (y + h) as f32;
-        let rect = d2rect(x as f32, text_top, (x + content) as f32, text_bottom);
+        // Explorer's label wraps narrower than its selection box, by the slack `name_lines` assumes.
+        let inset = super::grid::label_inset_px(frame.shell_icon, frame.dpi).min((content - 1) / 2);
+        let rect = d2rect((x + inset) as f32, text_top, (x + content - inset) as f32, text_bottom);
         let brush = self.name_brush(row);
         let text = String::from_utf16_lossy(&row.name);
         if lines <= 1 {
@@ -1262,6 +1268,10 @@ impl Renderer {
             let rect = d2rect(x, y, x + icon as f32, y + icon as f32);
             fill(&self.target, &rect, &self.plate);
             hairline(&self.target, rect, &self.plate_edge);
+        } else if file_tile && small_glyph && super::layout::row_selected(row.look) && self.colors.bg != crate::LIST_BG_DARK {
+            // Explorer keeps the plate's 1 px edge on a selected tile but drops the white fill.
+            let rect = d2rect(x, y, x + icon as f32, y + icon as f32);
+            hairline(&self.target, rect, &self.plate_edge_sel);
         }
         let mut drew = false;
         if let Some(bitmap) = thumb {
