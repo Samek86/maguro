@@ -2079,7 +2079,7 @@ pub(crate) const EN: [&str; KEY_COUNT] = [
     "{count} folders could not be read",
     "About {size} of used space was not measured",
     "Protected system folders, the page file, and similar items may not be included.",
-    "New file list (experimental)",
+    "New file list (Beta)",
     "A faster file list drawn by Maguro for ordinary folders. Special folders still use the Explorer list.",
     "This folder is empty.",
     "Type",
