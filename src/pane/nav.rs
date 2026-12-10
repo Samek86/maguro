@@ -455,6 +455,30 @@ static NET_ID: AtomicUsize = AtomicUsize::new(1);
 static NET_BUSY: AtomicUsize = AtomicUsize::new(0);
 /// Pane index whose next shell browse was resolved by the net worker. One use, 10 s.
 static SHARE_PASS: Mutex<Vec<(usize, Instant)>> = Mutex::new(Vec::new());
+/// Share roots (or drive roots) the net worker reached. Lowercase key, 30 min.
+static SHARE_WARM: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+fn warm_key(path: &str) -> Option<String> {
+    share_root_of(path).or_else(|| drive_root(path)).map(|s| s.to_lowercase())
+}
+
+pub(crate) fn note_share_warm(path: &str) {
+    let Some(key) = warm_key(path) else { return };
+    let mut q = SHARE_WARM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = q.iter().position(|(k, _)| *k == key) {
+        q.remove(at);
+    }
+    q.push((key, Instant::now()));
+    if q.len() > 32 {
+        q.remove(0);
+    }
+}
+
+pub(crate) fn share_warm(path: &str) -> bool {
+    let Some(key) = warm_key(path) else { return false };
+    let q = SHARE_WARM.lock().unwrap_or_else(|e| e.into_inner());
+    q.iter().any(|(k, at)| *k == key && at.elapsed() < std::time::Duration::from_secs(30 * 60))
+}
 
 fn grant_share_pass(i: usize) {
     let mut q = SHARE_PASS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1256,6 +1280,7 @@ pub(crate) unsafe fn net_done(h: HWND, id: usize) {
     }
     let pidl = done.pidl as *mut ITEMIDLIST;
     clear_link(i, h, id, &done.path);
+    note_share_warm(&done.path);
     if done.edit && done.sfgao & SFGAO_FOLDER.0 == 0 {
         let ok = open_idlist(pidl);
         free_pidl(done.pidl);
@@ -5807,7 +5832,7 @@ mod missing_tests {
 
 #[cfg(test)]
 mod share_pass_tests {
-    use super::{grant_share_pass, take_share_pass};
+    use super::{grant_share_pass, note_share_warm, share_warm, take_share_pass};
 
     #[test]
     fn a_share_pass_is_one_use() {
@@ -5815,6 +5840,13 @@ mod share_pass_tests {
         assert!(take_share_pass(7));
         assert!(!take_share_pass(7));
         assert!(!take_share_pass(8));
+    }
+
+    #[test]
+    fn a_reached_share_is_warm_by_root() {
+        note_share_warm(r"\\srv\Share\a\b");
+        assert!(share_warm(r"\\SRV\share"));
+        assert!(!share_warm(r"\\srv\other"));
     }
 }
 
