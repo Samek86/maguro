@@ -1611,10 +1611,9 @@ pub(crate) unsafe fn apply_theme_desk() {
     // The address-bar path tip and the favourites location tip are tracking tools on this same window.
     theme_tip(tip, dark);
     theme_hwnd(side, dark); // favourites list scrollbar
-    let on = BOOL::from(dark);
-    _ = DwmSetWindowAttribute(main, DWMWINDOWATTRIBUTE(20), &on as *const _ as _, 4); // immersive dark title bar
-    let caption = cref(pal().bg);
-    _ = DwmSetWindowAttribute(main, DWMWA_CAPTION_COLOR, &caption as *const _ as _, 4);
+    // Windows 10 reads the caption's dark bit when the window is shown. Writing it
+    // on a window that is already up leaves the old black bar after a return to light.
+    restyle_dialog_caption(main);
     theme_tree(tree, dark);
     set_accent(accent);
     // Visible panes only. A hidden tab keeps its old view until it is shown (`attach_live`).

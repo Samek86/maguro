@@ -339,6 +339,38 @@ pub(crate) struct PxRect {
     pub bottom: i32,
 }
 
+/// Box a partial paint must fill to erase a rubber band.
+///
+/// The stroke is centered on the band's edge, so one pixel sits outside the
+/// selection rectangle. The retained bitmap keeps whatever a clip does not
+/// fill, and empty space below the files is not a row.
+pub(crate) fn band_clear_rect(band: PxRect) -> PxRect {
+    PxRect {
+        left: band.left.saturating_sub(1),
+        top: band.top.saturating_sub(1),
+        right: band.right.saturating_add(1),
+        bottom: band.bottom.saturating_add(1),
+    }
+}
+
+/// Clips for one partial paint of a rubber band. `retired` is the previous
+/// band (already expanded by [`band_clear_rect`]). Mouse-up has no live band,
+/// and a move's new band does not cover the rectangle it just left.
+pub(crate) fn partial_band_clips(rows: &[PxRect], live: Option<PxRect>, retired: &[PxRect]) -> Vec<PxRect> {
+    let mut clips = rows.to_vec();
+    if let Some(rect) = live {
+        if rect.right > rect.left && rect.bottom > rect.top && !clips.contains(&rect) {
+            clips.push(rect);
+        }
+    }
+    for rect in retired {
+        if rect.right > rect.left && rect.bottom > rect.top && !clips.contains(rect) {
+            clips.push(*rect);
+        }
+    }
+    clips
+}
+
 fn intersects(a: PxRect, b: PxRect) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
@@ -371,6 +403,48 @@ pub(crate) fn row_invalidate_rect(row: usize, top: usize, m: &Metrics, client_w:
 /// One rectangle per row whose hover changed. The same row yields nothing.
 pub(crate) fn hover_rows(prev: Option<usize>, next: Option<usize>) -> Option<[Option<usize>; 2]> {
     if prev == next { None } else { Some([prev, next]) }
+}
+
+/// Rows to repaint when the pointer moves. The row it left, the row it entered,
+/// and one neighbour each side. The neighbour owns the shared edge, so a paint
+/// of only the hot row leaves a line between selected files.
+pub(crate) fn hover_paint_rows(prev: Option<usize>, next: Option<usize>, count: usize) -> Vec<usize> {
+    if prev == next || count == 0 {
+        return Vec::new();
+    }
+    let last = count - 1;
+    let mut out = Vec::new();
+    for row in [prev, next].into_iter().flatten() {
+        let start = row.saturating_sub(1);
+        let end = row.saturating_add(1).min(last);
+        for index in start..=end {
+            if index < count && !out.contains(&index) {
+                out.push(index);
+            }
+        }
+    }
+    out
+}
+
+/// Rows a partial paint has to draw, not only the ones whose clip was invalidated.
+///
+/// The clip is inflated by 2 px into the neighbour and then filled with the
+/// window background. Without the neighbour in the frame, that fill stays as a
+/// white line under the row above.
+pub(crate) fn with_vertical_neighbours(rows: &[usize], count: usize) -> Vec<usize> {
+    let mut out = rows.to_vec();
+    if count == 0 {
+        return out;
+    }
+    let last = count - 1;
+    for &row in rows {
+        for index in [row.saturating_sub(1), row.saturating_add(1).min(last)] {
+            if index < count && index != row && !out.contains(&index) {
+                out.push(index);
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn invalidate_rects(rows: &[Option<usize>], top: usize, m: &Metrics, client_w: i32, client_h: i32) -> Vec<PxRect> {
@@ -950,6 +1024,25 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_rubber_band_is_filled_after_the_gesture_ends() {
+        let band = PxRect { left: 10, top: 20, right: 80, bottom: 60 };
+        let clear = band_clear_rect(band);
+        assert!(clear.left < band.left && clear.top < band.top);
+        assert!(clear.right > band.right && clear.bottom > band.bottom);
+        let clips = partial_band_clips(&[], None, &[clear]);
+        assert_eq!(clips, vec![clear]);
+    }
+
+    #[test]
+    fn a_moving_rubber_band_fills_the_live_rect_and_the_one_it_left() {
+        let live = band_clear_rect(PxRect { left: 40, top: 50, right: 120, bottom: 90 });
+        let retired = band_clear_rect(PxRect { left: 10, top: 20, right: 80, bottom: 60 });
+        let clips = partial_band_clips(&[], Some(live), &[retired]);
+        assert!(clips.contains(&live));
+        assert!(clips.contains(&retired));
+    }
+
+    #[test]
     fn row_icons_sit_on_whole_pixels() {
         assert_eq!(row_icon_top(100, 21, 16), 102);
         assert_eq!(row_icon_top(0, 26, 20), 3);
@@ -1389,6 +1482,11 @@ mod tests {
         assert_eq!(rects[1].top, m.header_h + 6 * m.row_h - m.inflate);
         let leave = hover_rows(Some(2), None).unwrap();
         assert_eq!(invalidate_rects(&leave, 0, &m, 400, 800).len(), 1);
+        // The shared edge belongs to the neighbour. Leaving it out keeps a pale line.
+        assert_eq!(hover_paint_rows(Some(4), Some(4), 10), Vec::<usize>::new());
+        assert_eq!(hover_paint_rows(Some(3), Some(4), 10), vec![2, 3, 4, 5]);
+        assert_eq!(hover_paint_rows(Some(0), None, 10), vec![0, 1]);
+        assert_eq!(with_vertical_neighbours(&[3, 4, 5], 6), vec![3, 4, 5, 2]);
     }
 
     #[test]

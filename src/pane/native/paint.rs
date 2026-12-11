@@ -819,7 +819,14 @@ impl Renderer {
             return;
         }
         if let Some(brush) = self.look_brush(look) {
-            fill(&self.target, &rect, brush);
+            // A soft edge blends into the next row. The retained target then
+            // presents that pale line after the pointer has moved on.
+            unsafe {
+                let previous = self.target.GetAntialiasMode();
+                self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                fill(&self.target, &rect, brush);
+                self.target.SetAntialiasMode(previous);
+            }
         }
         self.paint_bar(look, rect.left, rect.top, rect.right, rect.bottom, frame.dpi);
     }
@@ -886,11 +893,11 @@ impl Renderer {
             return;
         }
         unsafe {
+            let previous = self.target.GetAntialiasMode();
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
             self.sel_focus.SetOpacity(0.35);
             self.target.FillRoundedRectangle(&rr, &self.sel_focus);
             self.sel_focus.SetOpacity(1.0);
-            let previous = self.target.GetAntialiasMode();
-            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
             let _ = self.target.DrawRoundedRectangle(&rr, &self.accent, 1.0, None);
             self.target.SetAntialiasMode(previous);
         }
@@ -1154,7 +1161,12 @@ impl Renderer {
             return;
         }
         if let Some(fill) = self.look_brush(look) {
-            unsafe { self.target.FillRoundedRectangle(&rr, fill) };
+            unsafe {
+                let previous = self.target.GetAntialiasMode();
+                self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                self.target.FillRoundedRectangle(&rr, fill);
+                self.target.SetAntialiasMode(previous);
+            }
         }
         let bar_r = (x + frame.content_w.max(1).min(frame.cell_w)) as f32;
         self.paint_bar(look, x as f32, y as f32, bar_r, (y + h) as f32, frame.dpi);

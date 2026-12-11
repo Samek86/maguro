@@ -239,7 +239,9 @@ fn ensure_class() {
 }
 
 unsafe fn style_window(h: HWND) {
-    crate::style_dialog_caption(h);
+    // A theme change restyles a window that is already visible. The plain setter
+    // leaves the previous caption colour on Windows 10.
+    crate::restyle_dialog_caption(h);
 }
 
 /// Hints and column titles. The app meta face, or the body face before it exists.

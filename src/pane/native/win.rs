@@ -33,7 +33,7 @@ use crate::pane::native::kind::{self, list_kind, ListKind};
 use crate::pane::native::grid::{self, Mode};
 use crate::pane::native::group::{self, Flow, GroupKey, GroupSpec, Place, SlotKey};
 use crate::pane::native::layout::{
-    self, anchor_row, autofit_span, clamp_hscroll, clamp_top, hit_shown, hit_test, hover_rows, invalidate_rects, list_colors_accent, metrics, next_sort, page_rows, row_invalidate_rect, row_look, row_style,
+    self, anchor_row, autofit_span, band_clear_rect, clamp_hscroll, clamp_top, hit_shown, hit_test, hover_paint_rows, invalidate_rects, list_colors_accent, metrics, next_sort, page_rows, partial_band_clips, row_invalidate_rect, row_look, row_style,
     rows_touching, scroll_paint, shown_width, update_covers_most, visible_band, wheel_delta_rows, wheel_rows, BlitBand, FullReason, Hit, PxRect, ScrollBox, ScrollPaint,
 };
 use crate::pane::native::snap;
@@ -3891,9 +3891,24 @@ fn refresh_band(hwnd: HWND, st: &mut State) -> (Vec<Option<usize>>, Option<selec
     (diff_tokens(hwnd, st, &before), dirty_rect)
 }
 
+/// Paint the invalid region before the next input. The render target keeps its
+/// last frame and presents it whole, so a deferred paint puts the old band and
+/// the old hover edge back on screen.
+fn flush_paint(hwnd: HWND) {
+    unsafe { let _ = UpdateWindow(hwnd); }
+}
+
 fn invalidate_band(hwnd: HWND, rect: select::Rect) {
-    with_state(hwnd, |st| mark_paint(st, "band", false));
-    let band = RECT { left: rect.left, top: rect.top, right: rect.right.max(rect.left + 1), bottom: rect.bottom.max(rect.top + 1) };
+    // Empty space is not a row. The next partial paint fills only the clips it
+    // is given, so the band it just left has to be one of them or the fill stays.
+    let clear = band_clear_rect(PxRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom });
+    with_state(hwnd, |st| {
+        mark_paint(st, "band", false);
+        if clear.right > clear.left && clear.bottom > clear.top && !st.pending_clear.contains(&clear) {
+            st.pending_clear.push(clear);
+        }
+    });
+    let band = RECT { left: clear.left, top: clear.top, right: clear.right, bottom: clear.bottom };
     counters::note_invalidate();
     unsafe { let _ = InvalidateRect(Some(hwnd), Some(&band), false); }
 }
@@ -4503,6 +4518,7 @@ fn on_up(hwnd: HWND, (x, y): (i32, i32)) {
         if dragged {
             unsafe { crate::save_view(pane) };
         }
+        flush_paint(hwnd);
     }
     if let Some(down) = down {
         maybe_arm_rename(hwnd, down, x, y, pointer_drag);
@@ -4554,6 +4570,7 @@ fn on_capture_lost(hwnd: HWND) {
         if let Some(rect) = rect {
             invalidate_band(hwnd, rect);
         }
+        flush_paint(hwnd);
     }
     if dragged {
         unsafe { crate::save_view(pane) };
@@ -4595,6 +4612,7 @@ fn on_band_tick(hwnd: HWND) {
     if let Some(rect) = rect {
         invalidate_band(hwnd, rect);
     }
+    flush_paint(hwnd);
     if outside {
         arm_band_timer(hwnd);
     }
@@ -4786,9 +4804,10 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), left: bool, right: bool) {
             }
             st.hot_group = hot;
         }
-        if let Some(changed) = hover_rows(st.hover, hover) {
+        let changed = hover_paint_rows(st.hover, hover, st.rows.len());
+        if !changed.is_empty() {
             st.hover = hover;
-            rows.extend(changed);
+            rows.extend(changed.into_iter().map(Some));
             if hover.is_some() {
                 warm_path = Some(st.path.clone());
             }
@@ -4828,12 +4847,16 @@ fn on_move(hwnd: HWND, (x, y): (i32, i32), left: bool, right: bool) {
     if let Some(rect) = groups_band {
         invalidate_band(hwnd, rect);
     }
+    let groups_dirty = !groups.is_empty();
     for band in groups {
         invalidate_group(hwnd, band);
     }
     if let Some(path) = warm_path {
         // Background warm of this folder. The menu does not wait for it.
         crate::shell::warmup::note_list_folder(&path);
+    }
+    if resize || !rows.is_empty() || groups_band.is_some() || groups_dirty {
+        flush_paint(hwnd);
     }
 }
 
@@ -7274,14 +7297,9 @@ fn paint(hwnd: HWND) {
                     }
                 }
             }
-            if let Some(rect) = st.pointer.band_rect() {
-                clips.push(PxRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom });
-            }
-            for rect in std::mem::take(&mut st.pending_clear) {
-                if rect.right > rect.left && rect.bottom > rect.top && !clips.contains(&rect) {
-                    clips.push(rect);
-                }
-            }
+            let live = st.pointer.band_rect().map(|rect| band_clear_rect(PxRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }));
+            let retired = std::mem::take(&mut st.pending_clear);
+            clips = partial_band_clips(&clips, live, &retired);
             if icon {
                 if st.grouped() {
                     let bottom = st.flow.content_h().saturating_sub(st.scroll_y);
@@ -7300,7 +7318,15 @@ fn paint(hwnd: HWND) {
         } else {
             st.pending_clear.clear();
         }
-        let frame = build_frame(hwnd, st, rc.right, rc.bottom, &rows);
+        // The inflated clip is filled before the rows are drawn. The neighbour
+        // has to be in this frame or the fill leaves a white line on its edge.
+        let draw_rows = if icon || all {
+            rows.clone()
+        } else {
+            let count = if st.grouped() { st.flow.detail_len() } else { st.rows.len() };
+            layout::with_vertical_neighbours(&rows, count)
+        };
+        let frame = build_frame(hwnd, st, rc.right, rc.bottom, &draw_rows);
         (frame, clips, all, header, why, rows.len())
     });
     unsafe { let _ = DeleteObject(region.into()); }
