@@ -20,7 +20,7 @@ use super::reconnect::{cached_kind, drawn_after_reconnect, folder_is_share, need
 /// How long a UNC or mapped drive may block a worker before the pane gives up.
 /// A dead share's redirector timeout is ~45s; the UI thread never waits that out.
 /// The breadcrumb `›` list uses the same wait.
-pub(crate) const NET_WAIT_MS: u32 = 8000;
+pub(crate) const NET_WAIT_MS: u32 = 12000;
 const NET_CAP: usize = 4;
 
 fn slash(c: u8) -> bool {
@@ -329,6 +329,8 @@ pub(crate) struct NetOpen {
     pub(crate) run: Option<(String, String)>,
     pub(crate) dir: Option<String>,
     pub(crate) dir_share: bool,
+    /// `SBSP_NAVIGATEBACK` or `SBSP_NAVIGATEFORWARD` when this resolve replays a history step, else 0.
+    pub(crate) travel: u32,
     pub(crate) at: Instant,
 }
 
@@ -355,6 +357,7 @@ pub(crate) struct NetDone {
     pub(crate) dir: Option<String>,
     pub(crate) pidl: usize,
     pub(crate) sfgao: u32,
+    pub(crate) travel: u32,
 }
 
 pub(crate) enum NetWait {
@@ -409,7 +412,7 @@ impl NetBook {
     pub(crate) fn take(&mut self, hwnd: isize, id: usize) -> Option<NetDone> {
         let i = self.slots.iter().position(|s| s.open.hwnd == hwnd && s.open.id == id && s.ready)?;
         let s = self.slots.remove(i);
-        Some(NetDone { path: s.open.path, edit: s.open.edit, run: s.open.run, dir: s.open.dir, pidl: s.pidl, sfgao: s.sfgao })
+        Some(NetDone { path: s.open.path, edit: s.open.edit, run: s.open.run, dir: s.open.dir, pidl: s.pidl, sfgao: s.sfgao, travel: s.open.travel })
     }
 
     pub(crate) fn poll(&mut self, hwnd: isize, id: usize, now: Instant, wait: std::time::Duration) -> NetWait {
@@ -450,6 +453,116 @@ impl NetBook {
 static NET: Mutex<NetBook> = Mutex::new(NetBook { slots: Vec::new() });
 static NET_ID: AtomicUsize = AtomicUsize::new(1);
 static NET_BUSY: AtomicUsize = AtomicUsize::new(0);
+/// Pane index whose next shell browse was resolved by the net worker. One use, 15 s.
+static SHARE_PASS: Mutex<Vec<(usize, Instant)>> = Mutex::new(Vec::new());
+/// Share roots (or drive roots) the net worker reached. Lowercase key, 30 min.
+static SHARE_WARM: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+/// Share paths with an archive in them. bool false = the net worker reached it and
+/// `plan` may run once; true = `plan` already ran, so the next worker result browses
+/// the shell. 20 s.
+static PLAN_STEP: Mutex<Vec<(String, Instant, bool)>> = Mutex::new(Vec::new());
+
+fn warm_key(path: &str) -> Option<String> {
+    share_root_of(path).or_else(|| drive_root(path)).map(|s| s.to_lowercase())
+}
+
+pub(crate) fn note_share_warm(path: &str) {
+    let Some(key) = warm_key(path) else { return };
+    let mut q = SHARE_WARM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = q.iter().position(|(k, _)| *k == key) {
+        q.remove(at);
+    }
+    q.push((key, Instant::now()));
+    if q.len() > 32 {
+        q.remove(0);
+    }
+}
+
+pub(crate) fn share_warm(path: &str) -> bool {
+    let Some(key) = warm_key(path) else { return false };
+    let q = SHARE_WARM.lock().unwrap_or_else(|e| e.into_inner());
+    q.iter().any(|(k, at)| *k == key && at.elapsed() < std::time::Duration::from_secs(30 * 60))
+}
+
+fn grant_share_pass(i: usize) {
+    let mut q = SHARE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+    q.retain(|(p, _)| *p != i);
+    q.push((i, Instant::now()));
+}
+
+fn take_share_pass(i: usize) -> bool {
+    let mut q = SHARE_PASS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = q.iter().position(|(p, _)| *p == i) else { return false };
+    let (_, at) = q.remove(at);
+    at.elapsed() < std::time::Duration::from_secs(15)
+}
+fn plan_key(path: &str) -> String {
+    path.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn share_archive_path(path: &str) -> bool {
+    let share = unsafe { share_path(path) };
+    share && super::native::kind::path_has_archive(path)
+}
+
+fn plan_allow(path: &str) {
+    let key = plan_key(path);
+    let mut q = PLAN_STEP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = q.iter().position(|(k, _, _)| *k == key) {
+        q.remove(at);
+    }
+    q.push((key, Instant::now(), false));
+    if q.len() > 16 {
+        q.remove(0);
+    }
+}
+
+fn plan_take(path: &str) -> Option<bool> {
+    let key = plan_key(path);
+    let mut q = PLAN_STEP.lock().unwrap_or_else(|e| e.into_inner());
+    let at = q.iter().position(|(k, _, _)| *k == key)?;
+    let (_, at, tried) = q.remove(at);
+    (at.elapsed() < std::time::Duration::from_secs(20)).then_some(tried)
+}
+
+fn plan_mark_tried(path: &str) {
+    let key = plan_key(path);
+    let mut q = PLAN_STEP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = q.iter().position(|(k, _, _)| *k == key) {
+        q.remove(at);
+    }
+    q.push((key, Instant::now(), true));
+}
+
+/// `archive::plan` for a path. A share path with an archive in it is not stat'd on this thread:
+/// the net worker runs first (`start_share`) and `net_done` calls back through `plan_allow`.
+unsafe fn plan_gate(i: usize, path: &str) -> Option<crate::archive::Plan> {
+    if !share_archive_path(path) {
+        return Some(crate::archive::plan(path));
+    }
+    if plan_take(path) == Some(false) {
+        plan_mark_tried(path);
+        return Some(crate::archive::plan(path));
+    }
+    start_share(i, path, false, None, None, false, None, 0);
+    None
+}
+
+thread_local! {
+    /// Back/Forward flags while `browse` is inside `BrowseToIDList`.
+    static TRAVEL_NOW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A share browse the worker did not resolve. Cancelled here and restarted through
+/// `start_share`: the probe runs off this thread, the pane shows Connecting…, and
+/// Back/Forward replay their step after it.
+unsafe fn share_gate(i: usize, path: &str) -> bool {
+    if path.is_empty() || !share_path(path) || take_share_pass(i) {
+        return false;
+    }
+    let travel = TRAVEL_NOW.with(|c| c.get());
+    start_share(i, path, false, None, None, false, None, travel)
+}
 
 fn net_book() -> std::sync::MutexGuard<'static, NetBook> {
     NET.lock().unwrap_or_else(|e| e.into_inner())
@@ -1065,18 +1178,18 @@ fn spawn_share(owner: isize, hwnd: isize, id: usize, path: String) -> bool {
 /// An unreachable path shows this pane's network error view (Retry / Previous folder).
 /// False only when the pane is not open. The favourite itself is left in place.
 pub(crate) unsafe fn open_share(i: usize, path: &str, file: bool) -> bool {
-    start_share(i, path, file, None, None, false, None)
+    start_share(i, path, file, None, None, false, None, 0)
 }
 
 /// F5 on a share. One background probe, then a PIDL re-browse or the existing error view.
 /// `IShellView::Refresh` is not called: on a dead UNC it blocks the UI thread.
 pub(crate) unsafe fn refresh_share(i: usize, path: &str) -> bool {
-    start_share(i, path, false, None, None, false, None)
+    start_share(i, path, false, None, None, false, None, 0)
 }
 
 /// Start a share resolve. True when the pane is showing the wait (or the immediate error).
 /// `resume_left` is `Some` only for a wake-from-sleep cycle. `Some(n)` still has `n` automatic retries.
-unsafe fn start_share(i: usize, path: &str, edit: bool, run: Option<(String, String)>, dir: Option<String>, dir_share: bool, resume_left: Option<u8>) -> bool {
+unsafe fn start_share(i: usize, path: &str, edit: bool, run: Option<(String, String)>, dir: Option<String>, dir_share: bool, resume_left: Option<u8>, travel: u32) -> bool {
     let Some(h) = pane_hwnd(i) else { return false };
     // Taken before any Win32 that can re-enter. The worker, not this thread, calls WNet.
     let owner = app(|a| a.main.0 as isize);
@@ -1089,6 +1202,7 @@ unsafe fn start_share(i: usize, path: &str, edit: bool, run: Option<(String, Str
         run,
         dir,
         dir_share,
+        travel,
         at: Instant::now(),
     });
     free_pidl(old.unwrap_or(0));
@@ -1145,7 +1259,7 @@ pub(crate) unsafe fn resume_shares(main: HWND) {
         jobs
     });
     for (i, path) in jobs {
-        let _ = start_share(i, &path, false, None, None, false, Some(RESUME_RETRIES));
+        let _ = start_share(i, &path, false, None, None, false, Some(RESUME_RETRIES), 0);
     }
 }
 
@@ -1165,7 +1279,7 @@ pub(crate) unsafe fn resume_tick(h: HWND) {
     if path.is_empty() {
         return;
     }
-    let _ = start_share(i, &path, false, None, None, false, left);
+    let _ = start_share(i, &path, false, None, None, false, left, 0);
 }
 
 /// `WM_NET_HOLD`. Drop the short timer; the result still arrives on `WM_NET`.
@@ -1221,6 +1335,19 @@ pub(crate) unsafe fn net_done(h: HWND, id: usize) {
     }
     let pidl = done.pidl as *mut ITEMIDLIST;
     clear_link(i, h, id, &done.path);
+    note_share_warm(&done.path);
+    // An archive on a share: plan it now that the server answered. A repeat (`plan_take`
+    // is Some) means plan found nothing to extract, so the shell browse below runs.
+    if share_archive_path(&done.path) && plan_take(&done.path).is_none() {
+        free_pidl(done.pidl);
+        plan_allow(&done.path);
+        if navigate(i, &done.path) {
+            focus_view(i);
+        } else {
+            show_link_fail(i, h, id, &done.path, false);
+        }
+        return;
+    }
     if done.edit && done.sfgao & SFGAO_FOLDER.0 == 0 {
         let ok = open_idlist(pidl);
         free_pidl(done.pidl);
@@ -1247,11 +1374,21 @@ pub(crate) unsafe fn net_done(h: HWND, id: usize) {
         return;
     }
     super::native::yield_shell(i);
-    let ok = eb_of(i).is_some_and(|eb| browse_id(&eb, pidl, SBSP_ABSOLUTE).is_ok());
+    grant_share_pass(i);
+    let ok = eb_of(i).is_some_and(|eb| {
+        if done.travel != 0 {
+            browse_id(&eb, std::ptr::null_mut(), done.travel).is_ok()
+        } else {
+            browse_id(&eb, pidl, SBSP_ABSOLUTE).is_ok()
+        }
+    });
     free_pidl(done.pidl);
     if ok {
         focus_view(i);
     } else {
+        // The browse failed, so the pass went unused. Drop it, or a later share
+        // browse of this pane would skip the background probe.
+        let _ = take_share_pass(i);
         show_link_fail(i, h, id, &done.path, false);
     }
 }
@@ -1344,7 +1481,8 @@ pub(crate) unsafe fn try_nav(i: usize, path: &str) -> Result<()> {
     }
     // A virtual archive path (`D:\x\foo.7z\sub`) is not a directory. Browse the
     // extracted cache, or start the extract and leave this pane where it is.
-    match crate::archive::plan(path) {
+    let Some(planned) = plan_gate(i, path) else { return Ok(()) };
+    match planned {
         crate::archive::Plan::Normal => {}
         crate::archive::Plan::Browse(dest) => {
             crate::pane::native::timing::mark("plan_done");
@@ -1368,7 +1506,7 @@ pub(crate) unsafe fn try_nav(i: usize, path: &str) -> Result<()> {
     super::native::yield_shell(i);
     if share_path(path) {
         // Accepted: BrowseToIDList runs on WM_NET, after the worker has a PIDL or the wait ends.
-        return if start_share(i, path, false, None, None, false, None) { Ok(()) } else { Err(Error::from(E_FAIL)) };
+        return if start_share(i, path, false, None, None, false, None, 0) { Ok(()) } else { Err(Error::from(E_FAIL)) };
     }
     if let Some(h) = pane_hwnd(i) {
         end_share(i, h);
@@ -1601,7 +1739,10 @@ pub(crate) unsafe fn browse(i: usize, flags: u32) {
         end_share(i, h);
     }
     if let Some(eb) = eb_of(i) {
+        let travel = if flags == SBSP_NAVIGATEBACK || flags == SBSP_NAVIGATEFORWARD { flags } else { 0 };
+        TRAVEL_NOW.with(|c| c.set(travel));
         _ = browse_id(&eb, std::ptr::null_mut(), flags);
+        TRAVEL_NOW.with(|c| c.set(0));
     }
 }
 
@@ -2028,7 +2169,8 @@ pub(crate) unsafe fn go_edit(i: usize) {
                 }
             }
             // A typed archive path, or `D:\x\foo.7z\sub`, opens the cache folder.
-            match crate::archive::plan(&target) {
+            // A share archive path takes the worker route below; `net_done` then plans it.
+            match (if share_archive_path(&target) { crate::archive::Plan::Normal } else { crate::archive::plan(&target) }) {
                 crate::archive::Plan::Normal => {}
                 _ => {
                     let ok = navigate(i, &target);
@@ -2056,7 +2198,7 @@ pub(crate) unsafe fn go_edit(i: usize) {
                     (prog.to_string(), args.to_string())
                 });
                 let cwd = cur.clone();
-                if start_share(i, &target, true, run, cwd, cur_share || full_share, None) {
+                if start_share(i, &target, true, run, cwd, cur_share || full_share, None, 0) {
                     resolved = true;
                     break 'go Some(true);
                 }
@@ -4057,6 +4199,10 @@ impl IExplorerBrowserEvents_Impl for Events_Impl {
         if refreshing {
             return Ok(());
         }
+        // A share the worker did not resolve would bind the shell view on this thread.
+        if unsafe { share_gate(i, &path) } {
+            return Err(Error::from(HRESULT::from_win32(ERROR_CANCELLED.0)));
+        }
         mark_nav_busy(i, NavBusyStep::Start);
         unsafe { super::marks_overlay::on_leaving(i) };
         unsafe { super::dark_sel::on_leaving(i) };
@@ -5535,6 +5681,7 @@ mod missing_tests {
             run: run.map(|(p, a)| (p.to_string(), a.to_string())),
             dir: dir.map(str::to_string),
             dir_share,
+            travel: 0,
             at,
         }
     }
@@ -5580,7 +5727,7 @@ mod missing_tests {
     fn net_text_follows_the_language() {
         let prev = UI.load(Ordering::Relaxed);
         UI.store(0, Ordering::Relaxed);
-        assert_eq!(NET_WAIT_MS, 8000);
+        assert_eq!(NET_WAIT_MS, 12000);
         assert_eq!(net_wait_text(), "Connecting…");
         assert_eq!(net_fail_text(), "Unreachable");
         assert_eq!(net_bar_text(false), net_wait_text());
@@ -5598,17 +5745,17 @@ mod missing_tests {
     fn share_failure_keeps_the_path_and_says_why() {
         let prev = UI.load(Ordering::Relaxed);
         let path = r"\\server\share";
-        assert_eq!(net_wait_secs(), 8);
+        assert_eq!(net_wait_secs(), 12);
         UI.store(1, Ordering::Relaxed);
-        assert_eq!(net_fail_message(path, Some(8)), r"\\server\share에 연결하지 못했습니다 (시간 초과 8초)");
+        assert_eq!(net_fail_message(path, Some(12)), r"\\server\share에 연결하지 못했습니다 (시간 초과 12초)");
         assert_eq!(net_fail_message(path, None), r"\\server\share에 연결하지 못했습니다");
         assert_eq!(net_fail_buttons(), ("다시 시도", "이전 폴더로"));
         UI.store(2, Ordering::Relaxed);
-        assert_eq!(net_fail_message(path, Some(8)), "\\\\server\\share に接続できませんでした（タイムアウト 8秒）");
+        assert_eq!(net_fail_message(path, Some(12)), "\\\\server\\share に接続できませんでした（タイムアウト 12秒）");
         assert_eq!(net_fail_message(path, None), "\\\\server\\share に接続できませんでした");
         assert_eq!(net_fail_buttons(), ("再試行", "前のフォルダー"));
         UI.store(0, Ordering::Relaxed);
-        assert_eq!(net_fail_message(path, Some(net_wait_secs())), r"Couldn't connect to \\server\share (timed out after 8 seconds)");
+        assert_eq!(net_fail_message(path, Some(net_wait_secs())), r"Couldn't connect to \\server\share (timed out after 12 seconds)");
         assert_eq!(net_fail_message(path, None), r"Couldn't connect to \\server\share");
         assert_eq!(net_fail_buttons(), ("Retry", "Previous folder"));
         assert_eq!(retry_path(path, "  "), path);
@@ -5749,6 +5896,35 @@ mod missing_tests {
         assert!(pidl_browse_ok(true, SBSP_PARENT));
         assert!(pidl_browse_ok(false, SBSP_ABSOLUTE));
         assert!(pidl_browse_ok(false, 0));
+    }
+}
+
+#[cfg(test)]
+mod share_pass_tests {
+    use super::{grant_share_pass, note_share_warm, plan_allow, plan_mark_tried, plan_take, share_warm, take_share_pass};
+
+    #[test]
+    fn a_share_pass_is_one_use() {
+        grant_share_pass(7);
+        assert!(take_share_pass(7));
+        assert!(!take_share_pass(7));
+        assert!(!take_share_pass(8));
+    }
+
+    #[test]
+    fn a_reached_share_is_warm_by_root() {
+        note_share_warm(r"\\srv\Share\a\b");
+        assert!(share_warm(r"\\SRV\share"));
+        assert!(!share_warm(r"\\srv\other"));
+    }
+
+    #[test]
+    fn a_share_archive_plan_runs_once_then_browses() {
+        plan_allow(r"\\srv\s\a.zip\x");
+        assert_eq!(plan_take(r"\\SRV\s\A.ZIP\x/"), Some(false));
+        assert_eq!(plan_take(r"\\srv\s\a.zip\x"), None);
+        plan_mark_tried(r"\\srv\s\a.zip\x");
+        assert_eq!(plan_take(r"\\srv\s\a.zip\x"), Some(true));
     }
 }
 

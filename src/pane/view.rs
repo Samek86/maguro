@@ -1089,6 +1089,10 @@ fn same_tree_path(a: &str, b: &str) -> bool {
 
 pub(crate) unsafe fn sync_tree(item: &IShellItem) {
     let shown = item.GetDisplayName(SIGDN_FILESYSPATH).ok().map(|p| pwstr(p)).unwrap_or_default();
+    // A share the net worker has not reached yet: the tree would enumerate the server on this thread. The next sync after the worker succeeds does it.
+    if !shown.is_empty() && crate::share_path(&shown) && !crate::share_warm(&shown) {
+        return;
+    }
     let anchor = crate::archive::tree_folder(&shown);
     // Inside an archive the shell item is the cache folder. Point the tree at the
     // archive file's parent so the cache path is not expanded.

@@ -725,7 +725,13 @@ fn win32_code(err: &windows::core::Error) -> u32 {
 
 unsafe fn register_shell(hwnd: HWND, path: &str) -> Option<ShellReg> {
     let mut pidl = std::ptr::null_mut();
-    if windows::Win32::UI::Shell::SHParseDisplayName(&HSTRING::from(path), None, &mut pidl, 0, None).is_err() || pidl.is_null() {
+    // UNC/mapped shares: SHParseDisplayName touches the folder, which can freeze the UI thread.
+    if crate::unc_path(path) || unsafe { crate::share_path(path) } {
+        pidl = windows::Win32::UI::Shell::SHSimpleIDListFromPath(&HSTRING::from(path));
+        if pidl.is_null() {
+            return None;
+        }
+    } else if windows::Win32::UI::Shell::SHParseDisplayName(&HSTRING::from(path), None, &mut pidl, 0, None).is_err() || pidl.is_null() {
         return None;
     }
     let entry = SHChangeNotifyEntry { pidl, fRecursive: false.into() };
