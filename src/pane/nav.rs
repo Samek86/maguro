@@ -5751,11 +5751,11 @@ mod missing_tests {
         assert_eq!(net_fail_message(path, None), r"\\server\share에 연결하지 못했습니다");
         assert_eq!(net_fail_buttons(), ("다시 시도", "이전 폴더로"));
         UI.store(2, Ordering::Relaxed);
-        assert_eq!(net_fail_message(path, Some(8)), "\\\\server\\share に接続できませんでした（タイムアウト 8秒）");
+        assert_eq!(net_fail_message(path, Some(12)), "\\\\server\\share に接続できませんでした（タイムアウト 12秒）");
         assert_eq!(net_fail_message(path, None), "\\\\server\\share に接続できませんでした");
         assert_eq!(net_fail_buttons(), ("再試行", "前のフォルダー"));
         UI.store(0, Ordering::Relaxed);
-        assert_eq!(net_fail_message(path, Some(net_wait_secs())), r"Couldn't connect to \\server\share (timed out after 8 seconds)");
+        assert_eq!(net_fail_message(path, Some(net_wait_secs())), r"Couldn't connect to \\server\share (timed out after 12 seconds)");
         assert_eq!(net_fail_message(path, None), r"Couldn't connect to \\server\share");
         assert_eq!(net_fail_buttons(), ("Retry", "Previous folder"));
         assert_eq!(retry_path(path, "  "), path);
