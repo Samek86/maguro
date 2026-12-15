@@ -34,7 +34,7 @@ use super::layout::{
     col_index, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, shown_left, shown_width, sort_chevron, sort_chevron_stroke, text_smooth, ListColors, TextSmooth,
     PxRect, RowLook,
 };
-use crate::{px, LIST_FONT_BODY, LIST_FONT_META, LIST_SEL_BAR_DIP};
+use crate::{px, LIST_FONT_BODY, LIST_FONT_GROUP, LIST_FONT_META, LIST_SEL_BAR_DIP};
 use super::model::{Column, Direction, SortSpec};
 use crate::ui_face;
 
@@ -147,6 +147,7 @@ pub(crate) struct Renderer {
     head: IDWriteTextFormat,
     size_meta: IDWriteTextFormat,
     col_head: IDWriteTextFormat,
+    group: IDWriteTextFormat,
     tile: IDWriteTextFormat,
     label: IDWriteTextFormat,
     center: IDWriteTextFormat,
@@ -167,6 +168,8 @@ pub(crate) struct Renderer {
     bar_idle: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     header_text: ID2D1SolidColorBrush,
+    group_text: ID2D1SolidColorBrush,
+    group_line: ID2D1SolidColorBrush,
     sort_mark: ID2D1SolidColorBrush,
     header_rule: ID2D1SolidColorBrush,
     /// White back plate and its 1 px edge. Large icons only.
@@ -247,6 +250,8 @@ enum TextRole {
     Center = 8,
     /// Details file name. 9 pt, not the 13 DIP icon body.
     Name = 9,
+    /// Group header label. 12 pt regular, like Explorer.
+    Group = 10,
 }
 
 /// Natural width for auto-fit. Wrapping is off, so this only has to be wider than a name.
@@ -262,6 +267,7 @@ struct TextFormats {
     head: IDWriteTextFormat,
     size_meta: IDWriteTextFormat,
     col_head: IDWriteTextFormat,
+    group: IDWriteTextFormat,
     tile: IDWriteTextFormat,
     label: IDWriteTextFormat,
     center: IDWriteTextFormat,
@@ -279,6 +285,7 @@ impl Clone for TextFormats {
             head: self.head.clone(),
             size_meta: self.size_meta.clone(),
             col_head: self.col_head.clone(),
+            group: self.group.clone(),
             tile: self.tile.clone(),
             label: self.label.clone(),
             center: self.center.clone(),
@@ -317,6 +324,7 @@ fn build_formats(dpi: i32, face: &'static str, version: u64) -> windows::core::R
         head: text_format(DWRITE_FONT_WEIGHT_MEDIUM, false, body_px)?,
         size_meta: text_format(DWRITE_FONT_WEIGHT_NORMAL, true, meta_px)?,
         col_head: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, name_px)?,
+        group: text_format(DWRITE_FONT_WEIGHT_NORMAL, false, LIST_FONT_GROUP as f32 * scale)?,
         tile: name_format(name_px, false)?,
         label: name_format(name_px, true)?,
         center: centered_line(name_px)?,
@@ -509,6 +517,8 @@ impl Renderer {
         let bar_idle = solid(&target, colors.bar_idle.unwrap_or(colors.accent))?;
         let accent = solid(&target, colors.accent)?;
         let header_text = solid(&target, colors.header_text)?;
+        let group_text = solid(&target, colors.group_text)?;
+        let group_line = solid(&target, colors.group_line)?;
         let sort_mark = solid(&target, colors.sort_mark)?;
         let header_rule = solid(&target, colors.header_rule)?;
         let plate = solid(&target, crate::LIST_TILE_FILL)?;
@@ -527,6 +537,7 @@ impl Renderer {
             head: formats.head,
             size_meta: formats.size_meta,
             col_head: formats.col_head,
+            group: formats.group,
             tile: formats.tile,
             label: formats.label,
             center: formats.center,
@@ -546,6 +557,8 @@ impl Renderer {
             bar_idle,
             accent,
             header_text,
+            group_text,
+            group_line,
             sort_mark,
             header_rule,
             plate,
@@ -680,6 +693,7 @@ impl Renderer {
             self.head = formats.head;
             self.size_meta = formats.size_meta;
             self.col_head = formats.col_head;
+            self.group = formats.group;
             self.tile = formats.tile;
             self.label = formats.label;
             self.center = formats.center;
@@ -704,6 +718,8 @@ impl Renderer {
         self.bar_idle = solid(&self.target, colors.bar_idle.unwrap_or(colors.accent))?;
         self.accent = solid(&self.target, colors.accent)?;
         self.header_text = solid(&self.target, colors.header_text)?;
+        self.group_text = solid(&self.target, colors.group_text)?;
+        self.group_line = solid(&self.target, colors.group_line)?;
         self.sort_mark = solid(&self.target, colors.sort_mark)?;
         self.header_rule = solid(&self.target, colors.header_rule)?;
         self.colors = *colors;
@@ -1392,6 +1408,7 @@ impl Renderer {
             TextRole::Head => &self.head,
             TextRole::SizeMeta => &self.size_meta,
             TextRole::ColHead => &self.col_head,
+            TextRole::Group => &self.group,
             TextRole::Tile => &self.tile,
             TextRole::Label => &self.label,
             TextRole::Center => &self.center,
