@@ -1084,6 +1084,7 @@ impl Renderer {
     }
 
     fn group_chrome(&mut self, frame: &Frame) {
+        let scale = frame.dpi.max(96) as f32 / 96.0;
         for header in &frame.group_headers {
             if header.h <= 0 || header.y >= self.h as i32 {
                 continue;
@@ -1100,18 +1101,26 @@ impl Renderer {
                     unsafe { self.target.FillRoundedRectangle(&rr, fill) };
                 }
             }
-            let scale = frame.dpi.max(96) as f32 / 96.0;
+            // Explorer: in the tall icon-view header the label and its rule sit 17 DIP below the top.
+            // A one-row details header centres them.
+            let mid_y = if header.h as f32 >= 30.0 * scale { header.y as f32 + 17.0 * scale } else { header.y as f32 + header.h as f32 * 0.5 };
             let mark = 10.0 * scale;
-            let left = frame.pad_x as f32;
-            let mid_y = header.y as f32 + header.h as f32 * 0.5;
+            let left = frame.pad_x as f32 / 2.0;
             let brush = self.sub.clone();
             self.chevron(left, mid_y, mark, (1.6 * scale).max(1.25), header.collapsed, &brush);
             let text_left = left + mark + (6.0 * scale).max(4.0);
-            let rect = d2rect(text_left, header.y as f32, (frame.client_w - frame.pad_x).max(text_left as i32 + 1) as f32, bottom as f32);
-            let text = self.text.clone();
-            self.draw_cached(&header.text, TextRole::Head, rect, &text);
-            let y1 = bottom as f32 - 1.0;
-            line(&self.target, 0.0, y1, frame.client_w.max(1) as f32, y1, &self.line);
+            let right_edge = (frame.client_w as f32 - 8.0 * scale).max(text_left + 1.0);
+            let half = 12.0 * scale;
+            let rect = d2rect(text_left, mid_y - half, right_edge, mid_y + half);
+            let text = self.group_text.clone();
+            self.draw_cached(&header.text, TextRole::Group, rect, &text);
+            let max_w = (rect.right - rect.left).round().max(1.0) as i32;
+            let text_w = self.cache.width_of(&header.text, TextRole::Group as u8, max_w).unwrap_or(0);
+            let line_x = text_left + text_w as f32 + 8.0 * scale;
+            if line_x < right_edge {
+                let y1 = mid_y.floor() + 0.5;
+                line(&self.target, line_x, y1, right_edge, y1, &self.group_line);
+            }
         }
     }
 
