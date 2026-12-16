@@ -1754,13 +1754,15 @@ fn nudge(hwnd: HWND, step: super::keys::Step, mods: super::keys::Mods, times: u3
         ensure_flow(hwnd, st);
         let page = body_page(hwnd, st.dpi);
         let grouped = st.grouped();
-        let (columns, page_rows) = if st.icon() {
+        let (columns, page_rows, body_h, row_h) = if st.icon() {
             let g = icon_geom(hwnd, st);
             // Flat icons page by fully visible rows. Grouped icons keep the scrollbar page.
             let rows = if grouped { g.page_rows.max(1) } else { g.rows.full_from(st.top / g.grid.columns.max(1), g.body_h) };
-            (g.grid.columns.max(1), rows)
+            (g.grid.columns.max(1), rows, 0, 0)
+        } else if grouped {
+            (1, page.max(1), detail_body(hwnd, st), metrics(st.dpi).row_h)
         } else {
-            (1, page.max(1))
+            (1, page.max(1), 0, 0)
         };
         let geom = super::keys::Geom {
             count: st.rows.len(),
@@ -1769,6 +1771,8 @@ fn nudge(hwnd: HWND, step: super::keys::Step, mods: super::keys::Mods, times: u3
             icon: st.icon(),
             grouped,
             top: st.top,
+            body_h,
+            row_h,
         };
         let focus = st.focus;
         let paging = matches!(step, super::keys::Step::PageUp | super::keys::Step::PageDown);
@@ -3461,8 +3465,7 @@ fn apply_model(hwnd: HWND, st: &mut State, model: ListModel) {
             st.top = item;
         } else {
             let body = (rc.bottom - m.header_h).max(0);
-            let page = page_rows(body, m.row_h);
-            let item = anchor_row(&st.rows, st.anchor, page);
+            let item = anchor_row(&st.rows, st.anchor, 1);
             let visual = st.flow.detail_row_of_item(item).unwrap_or(0);
             let gh = st.flow.detail_group_h(m.row_h);
             st.top = st.flow.detail_reveal(visual, visual, body, m.row_h, gh);
@@ -3775,7 +3778,7 @@ fn visible_views(hwnd: HWND, st: &State) -> Vec<usize> {
     let body = (height - if st.grouped() { m.header_h } else { m.header_h }).max(0);
     let _ = width;
     if st.grouped() {
-        let (start, end) = visible_band(st.top, body, m.row_h, st.flow.detail_len());
+        let (start, end) = grouped_detail_band(st, body, m.row_h);
         let mut out = Vec::new();
         for visual in start..end {
             if let Place::Item(index) = st.flow.place_details(visual) {
@@ -3866,10 +3869,22 @@ fn band_ids(hwnd: HWND, st: &State, rect: select::Rect) -> Vec<u32> {
         grouped_icon_hits(hwnd, st, rect)
     } else if st.grouped() {
         let m = metrics(st.dpi);
-        select::visual_hits(st.top, st.flow.detail_len(), m.header_h, m.row_h, width, rect, |visual| match st.flow.place_details(visual) {
-            Place::Item(index) => Some(index),
-            _ => None,
-        })
+        let gh = st.flow.detail_group_h(m.row_h);
+        let top = st.top;
+        let header_h = m.header_h;
+        let row_h = m.row_h;
+        let flow = &st.flow;
+        select::visual_hits_var(
+            top,
+            flow.detail_len(),
+            width,
+            rect,
+            |visual| (flow.detail_screen_y(visual, top, header_h, row_h, gh), flow.detail_px_h(visual, row_h, gh)),
+            |visual| match flow.place_details(visual) {
+                Place::Item(index) => Some(index),
+                _ => None,
+            },
+        )
     } else if st.icon() {
         let g = icon_geom(hwnd, st);
         icon_band_hits(&g.rows, st.top, width, g.body_h, rect)
@@ -6118,7 +6133,24 @@ fn fit_column(hwnd: HWND, index: usize) {
         let mut rc = RECT::default();
         let _ = unsafe { GetClientRect(hwnd, &mut rc) };
         let page = page_rows((rc.bottom - m.header_h).max(0), m.row_h);
-        let span = autofit_span(st.top, page, st.rows.len());
+        let span = if st.grouped() && !st.icon() {
+            ensure_flow(hwnd, st);
+            let body = (rc.bottom - m.header_h).max(0);
+            let (start, end) = grouped_detail_band(st, body, m.row_h);
+            let mut first = None;
+            let mut count = 0usize;
+            for visual in start..end {
+                if let Place::Item(item) = st.flow.place_details(visual) {
+                    if first.is_none() {
+                        first = Some(item);
+                    }
+                    count += 1;
+                }
+            }
+            autofit_span(first.unwrap_or(0), count.max(1), st.rows.len())
+        } else {
+            autofit_span(st.top, page, st.rows.len())
+        };
         let texts = column_texts(st, index, span);
         let headers = header_texts();
         let header = headers[index].clone();
@@ -6513,6 +6545,12 @@ fn detail_body(hwnd: HWND, st: &State) -> i32 {
     let mut rc = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
     (rc.bottom - metrics(st.dpi).header_h).max(0)
+}
+
+/// Visual rows that meet the grouped-details body, plus one row below it.
+fn grouped_detail_band(st: &State, body: i32, row_h: i32) -> (usize, usize) {
+    let gh = st.flow.detail_group_h(row_h);
+    st.flow.detail_visible_band(st.top, body, row_h, gh)
 }
 
 fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
@@ -6975,7 +7013,8 @@ fn schedule_grouped(hwnd: HWND, st: &mut State) {
         (visible, prefetch, g.grid.icon.max(1) as u32)
     } else {
         let body = (rc.bottom - m.header_h).max(0);
-        let page = page_rows(body, m.row_h).max(1);
+        let (start, end) = grouped_detail_band(st, body, m.row_h);
+        let page = end.saturating_sub(start).max(1);
         let (visible, prefetch) = st.flow.detail_items(st.top, page);
         (visible, prefetch, icons::icon_px(st.dpi))
     };
@@ -7025,8 +7064,9 @@ fn icon_band(hwnd: HWND, st: &State) -> (usize, usize) {
             let mut rc = RECT::default();
             let _ = unsafe { GetClientRect(hwnd, &mut rc) };
             let m = metrics(st.dpi);
-            let page = page_rows((rc.bottom - m.header_h).max(0), m.row_h).max(1);
-            st.flow.detail_items(st.top, page).0
+            let body = (rc.bottom - m.header_h).max(0);
+            let (start, end) = grouped_detail_band(st, body, m.row_h);
+            st.flow.detail_items(st.top, end.saturating_sub(start).max(1)).0
         };
         return match (visible.first(), visible.last()) {
             (Some(&start), Some(&end)) => (start, end.saturating_add(1)),
@@ -7341,15 +7381,10 @@ fn paint(hwnd: HWND) {
                 }).collect()
             }
         } else if st.grouped() {
-            let count = st.flow.detail_len();
-            if all {
-                let (start, end) = visible_band(st.top, (rc.bottom - m.header_h).max(0), m.row_h, count);
-                (start..end).collect::<Vec<_>>()
-            } else if kind == COMPLEXREGION {
-                visible_rows_in_region(region, st.top, count, &m, rc.right, rc.bottom)
-            } else {
-                rows_touching(&[update], st.top, count, &m, rc.right, rc.bottom)
-            }
+            let body = (rc.bottom - m.header_h).max(0);
+            let (start, end) = grouped_detail_band(st, body, m.row_h);
+            // Uniform row maps skip 32 DIP headers. Any partial update paints the band.
+            (start..end).collect::<Vec<_>>()
         } else if all {
             if let Some(g) = g.as_ref() {
                 let range = g.rows.visible(st.top, g.body_h);
@@ -7381,6 +7416,8 @@ fn paint(hwnd: HWND) {
                     })
                 } else if let Some(g) = g.as_ref() {
                     icon_dirty(&g.rows, row, st.top, rc.right, rc.bottom, m.inflate)
+                } else if st.grouped() {
+                    detail_row_clip(&st.flow, row, st.top, &m, rc.right, rc.bottom)
                 } else {
                     row_invalidate_rect(row, st.top, &m, rc.right, rc.bottom)
                 };
@@ -7415,11 +7452,10 @@ fn paint(hwnd: HWND) {
         }
         // The inflated clip is filled before the rows are drawn. The neighbour
         // has to be in this frame or the fill leaves a white line on its edge.
-        let draw_rows = if icon || all {
+        let draw_rows = if icon || all || st.grouped() {
             rows.clone()
         } else {
-            let count = if st.grouped() { st.flow.detail_len() } else { st.rows.len() };
-            layout::with_vertical_neighbours(&rows, count)
+            layout::with_vertical_neighbours(&rows, st.rows.len())
         };
         let frame = build_frame(hwnd, st, rc.right, rc.bottom, &draw_rows);
         (frame, clips, all, header, why, rows.len())
@@ -7500,6 +7536,28 @@ fn icon_cells_in_region(region: HRGN, top: usize, rows: &grid::Rows, body_h: i32
         }
     }
     out
+}
+
+fn detail_row_clip(flow: &Flow, visual: usize, top: usize, m: &layout::Metrics, client_w: i32, client_h: i32) -> Option<PxRect> {
+    let gh = flow.detail_group_h(m.row_h);
+    let y = flow.detail_screen_y(visual, top, m.header_h, m.row_h, gh);
+    let h = flow.detail_px_h(visual, m.row_h, gh);
+    if client_w <= 0 || client_h <= 0 || h <= 0 || y >= client_h {
+        return None;
+    }
+    let inf = m.inflate;
+    let mut top_px = y.saturating_sub(inf);
+    let mut bot = y.saturating_add(h).saturating_add(inf);
+    if top_px < m.header_h {
+        top_px = m.header_h;
+    }
+    if bot > client_h {
+        bot = client_h;
+    }
+    if bot <= top_px {
+        return None;
+    }
+    Some(PxRect { left: inf.saturating_neg(), top: top_px, right: client_w.saturating_add(inf), bottom: bot })
 }
 
 fn visible_rows_in_region(region: HRGN, top: usize, count: usize, m: &layout::Metrics, client_w: i32, client_h: i32) -> Vec<usize> {
@@ -8146,7 +8204,7 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
             let m = metrics(st.dpi);
             let mut rc = RECT::default();
             let _ = unsafe { GetClientRect(hwnd, &mut rc) };
-            let (start, end) = on_screen(st.top, (rc.bottom - m.header_h).max(0), m.row_h, st.flow.detail_len());
+            let (start, end) = grouped_detail_band(st, (rc.bottom - m.header_h).max(0), m.row_h);
             for visual in start..end {
                 match st.flow.place_details(visual) {
                     Place::Header(band) => {
@@ -8182,7 +8240,13 @@ pub(crate) fn channel_state(hwnd: HWND) -> Option<serde_json::Value> {
         let groups: Vec<_> = st.flow.bands.iter().map(|band| serde_json::json!({"id": band.id, "name": band.name, "count": band.count, "collapsed": band.collapsed})).collect();
         let focused = view.total > 0 && !view.failed;
         let page = page_capacity(hwnd, st);
-        let fits = st.rows.len() <= page;
+        let fits = if st.grouped() && !st.icon() {
+            let m = metrics(st.dpi);
+            let gh = st.flow.detail_group_h(m.row_h);
+            st.flow.detail_content_px(m.row_h, gh) <= detail_body(hwnd, st)
+        } else {
+            st.rows.len() <= page
+        };
         let mut bar = scroll_info(st.top as i32, st.rows.len() as i32, page as u32);
         bar.fMask = SIF_POS | SIF_RANGE | SIF_PAGE;
         unsafe { let _ = GetScrollInfo(hwnd, SB_VERT, &mut bar); }
@@ -8464,7 +8528,7 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
     let icon = st.icon();
     let g = icon.then(|| icon_geom(hwnd, st));
-    let (start, end, cell_w, cell_h, icon_px, columns, header_h, row_h) = if let Some(g) = g.as_ref() {
+    let (mut start, mut end, cell_w, cell_h, icon_px, columns, header_h, row_h) = if let Some(g) = g.as_ref() {
         let range = g.rows.visible(st.top, g.body_h);
         (range.start, range.end, g.grid.cell_w, g.grid.cell_h, g.grid.icon, g.grid.columns, 0, g.grid.cell_h)
     } else {
@@ -8472,13 +8536,22 @@ fn view_of(hwnd: HWND, st: &State) -> ChannelView {
         let (start, end) = on_screen(st.top, body_h, m.row_h, st.rows.len());
         (start, end, rc.right.max(0), m.row_h, icons::icon_px(st.dpi) as i32, 1, m.header_h, m.row_h)
     };
+    if st.grouped() && !icon {
+        let body_h = (rc.bottom - m.header_h).max(0);
+        (start, end) = grouped_detail_band(st, body_h, m.row_h);
+    }
     let slots: Vec<usize> = if st.grouped() {
         if icon {
             let body = g.as_ref().map(|item| item.body_h).unwrap_or(rc.bottom.max(0));
             st.flow.items_in_y(st.scroll_y, st.scroll_y.saturating_add(body))
         } else {
-            let page = (end.saturating_sub(start)).max(1);
-            st.flow.detail_items(st.top, page).0
+            let mut items = Vec::new();
+            for visual in start..end {
+                if let Place::Item(index) = st.flow.place_details(visual) {
+                    items.push(index);
+                }
+            }
+            items
         }
     } else {
         (start..end).collect()
@@ -8825,8 +8898,11 @@ fn install_kept(hwnd: HWND, st: &mut State, model: ListModel, carried: Option<de
             let m = metrics(st.dpi);
             let gh = st.flow.detail_group_h(m.row_h);
             let visual = st.flow.detail_row_of_item(anchor).unwrap_or(0);
-            let top = delta::scroll_offset(st.flow.detail_len(), visual.saturating_sub(visual_off), page);
-            st.top = top.min(st.flow.detail_max_top(detail_body(hwnd, st), m.row_h, gh));
+            let body = detail_body(hwnd, st);
+            let content = st.flow.detail_content_px(m.row_h, gh);
+            let max_top = st.flow.detail_max_top(body, m.row_h, gh);
+            let want = visual.saturating_sub(visual_off);
+            st.top = if content <= body { 0 } else { want.min(max_top) };
         } else {
             // One offset for the rows and the scrollbar. A list that fits starts at 0.
             st.top = delta::scroll_offset(st.rows.len(), anchor, page);
