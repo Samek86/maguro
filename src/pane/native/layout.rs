@@ -330,20 +330,31 @@ pub(crate) fn empty_text_band(dpi: i32, header_h: i32) -> (i32, i32) {
     (header_h.saturating_add(gap), band)
 }
 
-/// Light details view, measured on the hosted Explorer list at 96 DPI.
-/// x 0..13 is the list background. The selection's 1 px border starts at x=14.
-/// Dark details start at x=0: the 3 px accent strip is the left edge, so the
-/// margin is zero there. Icon and label positions are not part of this inset.
+/// Details left strip, measured on the hosted Explorer list at 96 DPI.
+/// Light paints the selection from x=14; x 0..13 is the list background.
+/// Dark paints the selection from x=0, with the accent strip on the client edge.
+/// Both themes treat a press at x < 14 DIP on a row as empty space: the click
+/// clears, a drag starts a marquee, and a right-click is the background menu.
+/// Icon and label positions are not part of this inset.
 pub(crate) const DETAIL_MARGIN_DIP: i32 = 14;
 
-/// Physical pixels of [`DETAIL_MARGIN_DIP`]. Zero when `dark` is set.
+/// Paint inset of a details selection or hover. Light is [`DETAIL_MARGIN_DIP`].
+/// Dark is zero so the accent bar stays on the client edge. The pointer uses
+/// [`detail_hit_margin_px`], which stays 14 DIP in the dark theme.
 pub(crate) fn detail_margin_px(dark: bool, dpi: i32) -> i32 {
     if dark { 0 } else { px(dpi, DETAIL_MARGIN_DIP) }
 }
 
-/// A details row under the light strip is empty space. The column header,
+/// Pointer strip in details, both themes. Physical pixels of [`DETAIL_MARGIN_DIP`].
+/// Dark paints from x=0; a press in this strip is still empty space.
+pub(crate) fn detail_hit_margin_px(dpi: i32) -> i32 {
+    px(dpi, DETAIL_MARGIN_DIP)
+}
+
+/// A details row under the left strip is empty space. The column header,
 /// a divider, and a group band stay what they were: the group chevron sits
-/// inside the strip. `margin` is 0 in the dark theme, which leaves the hit alone.
+/// inside the strip. `margin` is [`detail_hit_margin_px`] in both themes.
+/// Zero leaves the hit alone.
 pub(crate) fn detail_margin_hit(hit: Hit, x: i32, margin: i32) -> Hit {
     if margin > 0 && x < margin && matches!(hit, Hit::Row(_)) {
         Hit::None
@@ -1200,6 +1211,12 @@ mod tests {
         assert_eq!(detail_margin_px(false, 144), 21);
         assert_eq!(detail_margin_px(true, 96), 0);
         assert_eq!(detail_margin_px(true, 192), 0);
+        // The pointer strip does not follow the paint inset. Dark still paints from x=0.
+        assert_eq!(detail_hit_margin_px(96), 14);
+        assert_eq!(detail_hit_margin_px(120), 14 * 120 / 96);
+        assert_eq!(detail_hit_margin_px(144), 21);
+        assert_eq!(detail_hit_margin_px(192), 28);
+        assert_ne!(detail_hit_margin_px(96), detail_margin_px(true, 96));
 
         let light = detail_row_fill(400, 28, 21, detail_margin_px(false, 96));
         assert_eq!((light.left, light.right, light.top, light.bottom, light.radius), (14, 400, 28, 49, 0));
@@ -1216,17 +1233,18 @@ mod tests {
             assert!(icon_x > plate, "dpi {dpi}: icon {icon_x} plate {plate}");
         }
 
-        let margin = detail_margin_px(false, 96);
+        let margin = detail_hit_margin_px(96);
         assert_eq!(detail_margin_hit(Hit::Header(Column::Name), 4, margin), Hit::Header(Column::Name));
         assert_eq!(detail_margin_hit(Hit::Divider(0), 8, margin), Hit::Divider(0));
         assert_eq!(detail_margin_hit(Hit::Group(1), 6, margin), Hit::Group(1), "the chevron lives in the strip");
         assert_eq!(detail_margin_hit(Hit::Row(3), 0, margin), Hit::None);
+        assert_eq!(detail_margin_hit(Hit::Row(3), 6, margin), Hit::None, "x=6 is empty space in both themes");
         assert_eq!(detail_margin_hit(Hit::Row(3), 13, margin), Hit::None);
         assert_eq!(detail_margin_hit(Hit::Row(3), 14, margin), Hit::Row(3));
         assert_eq!(detail_margin_hit(Hit::Row(0), 10, margin), Hit::None);
         assert_eq!(detail_margin_hit(Hit::None, 4, margin), Hit::None);
-        assert_eq!(detail_margin_hit(Hit::Row(3), 0, 0), Hit::Row(3), "dark has no strip");
-        let margin144 = detail_margin_px(false, 144);
+        let margin144 = detail_hit_margin_px(144);
+        assert_eq!(detail_margin_hit(Hit::Row(7), 6, margin144), Hit::None);
         assert_eq!(detail_margin_hit(Hit::Row(7), 20, margin144), Hit::None);
         assert_eq!(detail_margin_hit(Hit::Row(7), 21, margin144), Hit::Row(7));
     }

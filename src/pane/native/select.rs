@@ -473,9 +473,10 @@ fn range_ids(order: &[u32], anchor: u32, click: u32) -> Option<Vec<u32>> {
 
 /// View indexes whose cells meet `band`. `top` is the first visible view index.
 ///
-/// `row_left` is the light-theme details strip. Dark details and every icon
-/// view pass 0. A band that stays left of the plate does not meet the row.
-/// One that crosses `row_left` does, including a drag that started in the strip.
+/// `row_left` is the details pointer strip, 14 DIP in both themes. Icon views
+/// pass 0. A band that stays left of that edge does not meet the row. One that
+/// crosses it does, including a drag that started in the strip. Dark paints
+/// the selection from x=0; the marquee still uses this edge.
 pub(crate) fn details_hits(top: usize, count: usize, header: i32, row_h: i32, width: i32, row_left: i32, band: Rect) -> Vec<usize> {
     if row_h <= 0 || count == 0 || width <= 0 {
         return Vec::new();
@@ -841,8 +842,9 @@ mod tests {
 
     #[test]
     fn a_band_from_the_left_strip_crosses_grouped_detail_rows() {
-        let margin = super::super::layout::detail_margin_px(false, 96);
+        let margin = super::super::layout::detail_hit_margin_px(96);
         assert_eq!(margin, 14);
+        assert_eq!(super::super::layout::detail_margin_px(true, 96), 0, "dark paint still starts at x=0");
         // Column header 28, then a 32 px group header, two 21 px items, another
         // 32 px header, and one item. A uniform 21 px map would treat y=50 as
         // the first item; that y is still inside the tall header.
@@ -871,7 +873,8 @@ mod tests {
         assert_eq!(visual_hits_var(0, 5, 400, margin, Rect::norm(4, 110, 90, 150), spans, place), vec![2]);
         assert_eq!(details_hits(0, 3, 28, 21, 400, margin, Rect::norm(0, 28, 10, 80)), Vec::<usize>::new());
         assert_eq!(details_hits(0, 3, 28, 21, 400, margin, Rect::norm(0, 28, 20, 49)), vec![0]);
-        assert_eq!(details_hits(0, 3, 28, 21, 400, 0, Rect::norm(0, 28, 10, 49)), vec![0], "dark rows start at x=0");
+        assert_eq!(details_hits(0, 3, 28, 21, 400, margin, Rect::norm(6, 28, 13, 80)), Vec::<usize>::new(), "a band that stays in the strip misses in both themes");
+        assert_eq!(details_hits(0, 3, 28, 21, 400, 0, Rect::norm(0, 28, 10, 49)), vec![0], "icon views pass 0 and hit from the client edge");
     }
 
     #[test]

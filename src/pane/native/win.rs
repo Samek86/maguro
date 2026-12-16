@@ -6606,10 +6606,10 @@ fn grouped_detail_band(st: &State, body: i32, row_h: i32) -> (usize, usize) {
     st.flow.detail_visible_band(st.top, body, row_h, gh)
 }
 
-/// Light details plate inset. Dark is 0. Icon views do not use it.
+/// Details pointer strip, both themes. Painting uses [`layout::detail_margin_px`].
+/// Icon views do not call this.
 fn detail_strip(st: &State) -> i32 {
-    let dark = crate::DARK_ON.load(std::sync::atomic::Ordering::Relaxed);
-    layout::detail_margin_px(dark, st.dpi)
+    layout::detail_hit_margin_px(st.dpi)
 }
 
 fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
@@ -6641,8 +6641,9 @@ fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
     } else {
         hit_columns(st, x, y, st.rows.len())
     };
-    // The left strip is empty space: a press there starts a marquee instead of
-    // selecting the row. The column header and a group band are not the strip.
+    // Both themes: the left strip is empty space, so a press there clears and a
+    // drag starts a marquee. The column header and a group band are not the
+    // strip. Dark still paints the selection from x=0.
     layout::detail_margin_hit(hit, x, detail_strip(st))
 }
 
