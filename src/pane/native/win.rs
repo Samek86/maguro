@@ -6720,8 +6720,9 @@ pub(crate) fn on_activate() {
     }
 }
 
-/// Selected rows change between the live blue and the idle grey when keyboard
-/// focus or frame activation changes. The paint reads [`list_focus_live`].
+/// Light selection changes between the live blue and the idle grey when keyboard
+/// focus or frame activation changes. Dark selection keeps the focused fill.
+/// The paint reads [`list_focus_live`].
 fn repaint_selection_focus(hwnd: HWND) {
     invalidate_chrome(hwnd);
 }

@@ -198,7 +198,9 @@ pub(crate) const LIST_SEL_HOT_LIGHT: u32 = 0xCCE8FF;
 pub(crate) const LIST_SEL_IDLE_LIGHT: u32 = 0xD9D9D9;
 /// 1 px border of a focused light selection, `#99D1FF` (153, 209, 255).
 pub(crate) const LIST_SEL_BORDER_LIGHT: u32 = 0x99D1FF;
-/// 1 px border of an unfocused light selection, `#C8C8C8` (200, 200, 200).
+/// Measured `#C8C8C8` (200, 200, 200). Explorer draws no border on the idle
+/// light selection, so the native list does not stroke this.
+#[allow(dead_code)]
 pub(crate) const LIST_SEL_BORDER_IDLE_LIGHT: u32 = 0xC8C8C8;
 /// Unfocused selection bar, light `#7C776F`. Unused by the native list.
 #[allow(dead_code)]
