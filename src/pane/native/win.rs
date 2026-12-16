@@ -33,7 +33,7 @@ use crate::pane::native::kind::{self, list_kind, ListKind};
 use crate::pane::native::grid::{self, Mode};
 use crate::pane::native::group::{self, Flow, GroupKey, GroupSpec, Place, SlotKey};
 use crate::pane::native::layout::{
-    self, anchor_row, autofit_span, band_clear_rect, clamp_hscroll, clamp_top, hit_shown, hit_test, hover_paint_rows, invalidate_rects, list_colors_accent, metrics, next_sort, page_rows, partial_band_clips, row_invalidate_rect, row_look, row_style,
+    self, anchor_row, autofit_span, band_clear_rect, clamp_hscroll, clamp_top, hit_shown, hit_test, hover_paint_rows, invalidate_rects, list_colors_accent, metrics, next_sort, page_rows, partial_band_clips, row_invalidate_rect, row_look, row_style, selection_is_live,
     rows_touching, scroll_paint, shown_width, update_covers_most, visible_band, wheel_delta_rows, wheel_rows, BlitBand, FullReason, Hit, PxRect, ScrollBox, ScrollPaint,
 };
 use crate::pane::native::snap;
@@ -2625,13 +2625,15 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_SETFOCUS => {
             clear_tracked_mods(super::props::AltEvent::FocusChange);
-            invalidate_chrome(hwnd);
+            // Paint reads list focus again. Keyboard focus just arrived on this list.
+            repaint_selection_focus(hwnd);
             LRESULT(0)
         }
         WM_KILLFOCUS => {
             clear_tracked_mods(super::props::AltEvent::FocusChange);
             interrupt_rename(hwnd, super::rename_click::Interrupt::FocusLeft);
-            invalidate_chrome(hwnd);
+            // The list lost the keyboard. The next paint uses the idle grey.
+            repaint_selection_focus(hwnd);
             LRESULT(0)
         }
         WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
@@ -6714,8 +6716,14 @@ pub(crate) fn on_activate() {
             .collect::<Vec<_>>()
     });
     for hwnd in hwnds {
-        invalidate_chrome(hwnd);
+        repaint_selection_focus(hwnd);
     }
+}
+
+/// Selected rows change between the live blue and the idle grey when keyboard
+/// focus or frame activation changes. The paint reads [`list_focus_live`].
+fn repaint_selection_focus(hwnd: HWND) {
+    invalidate_chrome(hwnd);
 }
 
 /// Redraw every native list so a mark add, remove, or the star setting shows at once.
@@ -7637,15 +7645,33 @@ fn visible_rows_in_region(region: HRGN, top: usize, count: usize, m: &layout::Me
     rows
 }
 
-/// Keyboard focus is on this list, and its top-level window is in front.
-/// `GetFocus` still names the list after the app is deactivated.
+/// Live blue selection.
+///
+/// The main test is keyboard focus on this list control (`GetFocus() == hwnd`).
+/// The list's top-level window must also be active. Deactivation leaves
+/// `GetFocus` on the list, and that selection is the idle grey. Activation is
+/// not "the system foreground window equals `GA_ROOT`": an embedded list whose
+/// frame is owned by the active host stays blue while it has the keyboard.
 fn list_focus_live(hwnd: HWND) -> bool {
+    let keyboard = unsafe { GetFocus() } == hwnd;
+    selection_is_live(keyboard, top_level_active(hwnd))
+}
+
+/// The frame that owns this list is the active window, is the foreground
+/// window, or is embedded in that window (the host owns this frame).
+fn top_level_active(hwnd: HWND) -> bool {
     unsafe {
-        if GetFocus() != hwnd {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if root.0.is_null() {
             return false;
         }
-        let root = GetAncestor(hwnd, GA_ROOT);
-        !root.0.is_null() && (GetForegroundWindow() == root || GetActiveWindow() == root)
+        let active = GetActiveWindow();
+        let foreground = GetForegroundWindow();
+        if active == root || foreground == root {
+            return true;
+        }
+        let owner = GetAncestor(root, GA_ROOTOWNER);
+        !owner.0.is_null() && owner != root && (owner == active || owner == foreground)
     }
 }
 

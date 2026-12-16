@@ -32,8 +32,10 @@ pub(crate) struct ListColors {
     pub sel_border: Option<u32>,
     /// 1 px border on an unfocused light selection. None in the dark theme.
     pub sel_idle_border: Option<u32>,
-    /// `None` in the light theme. Dark icon cells paint a 3 DIP bar. Details does not.
+    /// `None` in the light theme. Dark icon cells paint a 3 DIP bar only while
+    /// the selection is live. Details does not paint a bar.
     pub bar_focus: Option<u32>,
+    /// No accent strip. Unfocused selection is a flat fill in both themes.
     pub bar_idle: Option<u32>,
     pub accent: u32,
     /// Column-header label. Not the row text colour.
@@ -68,8 +70,9 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
             line_strong: LIST_LINE_STRONG_DARK,
             hover: LIST_HOVER_DARK,
             header_hover: LIST_HEADER_HOVER_DARK,
-            // Pointer hover keeps the selected fill. Explorer details is this
-            // blue with no border; icon cells add the accent bar in the painter.
+            // Pointer hover keeps the selected fill. Focused icon cells add the
+            // accent bar in the painter. An idle selection is the flat fill,
+            // with no bar. Details never paints the bar.
             sel_focus: focus.fill,
             sel_idle: idle.fill,
             sel_focus_hover: focus.fill,
@@ -77,7 +80,7 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
             sel_border: None,
             sel_idle_border: None,
             bar_focus: Some(focus.bar),
-            bar_idle: Some(idle.bar),
+            bar_idle: None,
             accent,
             header_text: 0xDEDEDE,
             group_text: 0xFFFFFF,
@@ -117,7 +120,8 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
 }
 
 /// How one row is painted. Selection is a fill. Light selection also has a 1 px
-/// border. Dark icon cells add the accent bar. There is no separate caret outline.
+/// border. A live dark icon cell adds the accent bar. An idle selection does not.
+/// There is no separate caret outline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowLook {
     Normal,
@@ -128,8 +132,10 @@ pub(crate) enum RowLook {
     SelectedIdleHover,
 }
 
-pub(crate) fn row_look(selected: bool, window_focused: bool, hover: bool) -> RowLook {
-    match (selected, window_focused, hover) {
+/// `live` is keyboard focus on this list and an active top-level window.
+/// Details and icon views use the same rule: live is the blue fill, otherwise grey.
+pub(crate) fn row_look(selected: bool, live: bool, hover: bool) -> RowLook {
+    match (selected, live, hover) {
         (true, true, true) => RowLook::SelectedFocusHover,
         (true, true, false) => RowLook::SelectedFocus,
         (true, false, true) => RowLook::SelectedIdleHover,
@@ -137,6 +143,13 @@ pub(crate) fn row_look(selected: bool, window_focused: bool, hover: bool) -> Row
         (false, _, true) => RowLook::Hover,
         (false, _, false) => RowLook::Normal,
     }
+}
+
+/// Live blue selection. The list control's keyboard focus is the main test.
+/// The top-level window must also be active: deactivation leaves keyboard
+/// focus on the list, and that selection is the idle grey.
+pub(crate) fn selection_is_live(list_keyboard_focus: bool, top_level_active: bool) -> bool {
+    list_keyboard_focus && top_level_active
 }
 
 /// True for the four selected looks, focused or idle, hovered or not.
@@ -1390,8 +1403,9 @@ mod tests {
         assert_eq!(row_style(true, RowLook::SelectedFocusHover).0, 0x165772);
         assert_eq!(row_style(true, RowLook::SelectedFocusHover).1, Some(0x0A9BD6));
         assert_eq!(row_style(true, RowLook::SelectedIdle).0, 0x45484E);
-        assert_eq!(row_style(true, RowLook::SelectedIdle).1, Some(0x9AA0A8));
+        assert_eq!(row_style(true, RowLook::SelectedIdle).1, None);
         assert_eq!(row_style(true, RowLook::SelectedIdleHover).0, 0x45484E);
+        assert_eq!(row_style(true, RowLook::SelectedIdleHover).1, None);
         assert_eq!(list_colors(true).sel_border, None);
         assert_eq!(list_colors(true).sel_idle_border, None);
         assert_eq!(list_colors(true).sel_focus_hover, list_colors(true).sel_focus);
@@ -1406,6 +1420,10 @@ mod tests {
         assert_eq!(row_look(true, false, true), RowLook::SelectedIdleHover);
         assert_eq!(row_look(false, true, true), RowLook::Hover);
         assert_eq!(row_look(false, false, false), RowLook::Normal);
+        assert!(selection_is_live(true, true));
+        assert!(!selection_is_live(true, false));
+        assert!(!selection_is_live(false, true));
+        assert!(!selection_is_live(false, false));
     }
 
     #[test]

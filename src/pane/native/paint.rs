@@ -57,7 +57,7 @@ pub(crate) struct RowPaint {
     pub look: RowLook,
     /// Clipboard cut. The icon is drawn at half strength. The name stays the ordinary colour.
     pub cut: bool,
-    /// The list has keyboard focus and its top-level window is in front.
+    /// The list control has keyboard focus and its top-level window is active.
     /// Live selection uses the blue fill and border. Otherwise the idle grey.
     pub focus_live: bool,
     /// Selected details row continues into the row above, so that edge has no border.
@@ -839,9 +839,10 @@ impl Renderer {
         }
     }
 
-    /// Details selection and hover. Light selection is the measured Explorer
-    /// fill plus a 1 px border and ~2 px corners. A run of selected rows is one
-    /// block, so the shared edge has no stroke. Dark details are the fill only.
+    /// Details selection and hover. Same live/idle rule as icon cells: keyboard
+    /// focus plus an active frame is the blue fill and 1 px border; otherwise
+    /// the idle grey. A run of selected rows is one block, so the shared edge
+    /// has no stroke. Dark details are the fill only, with no accent strip.
     fn row_back(&self, frame: &Frame, look: RowLook, focus_live: bool, join_above: bool, join_below: bool, top: i32) {
         let row = detail_row_fill(frame.client_w, top, frame.row_h);
         debug_assert_eq!(row.radius, 0);
@@ -1264,8 +1265,8 @@ impl Renderer {
 
     fn cell_back(&self, frame: &Frame, look: RowLook, focus_live: bool, x: i32, y: i32, h: i32) {
         // Explorer's icon selection is the content box, left-aligned in the pitch.
-        // Light: fill plus a 1 px border, corners ~2 px. Dark: fill plus a 3 px
-        // accent strip on the left. No accent outline around the cell.
+        // Light: fill plus a 1 px border, corners ~2 px. Dark live: fill plus a
+        // 3 px accent strip on the left. Dark idle: flat fill, no strip.
         let w = frame.content_w.max(1).min(frame.cell_w);
         let rect = d2rect(x as f32, y as f32, (x + w) as f32, (y + h) as f32);
         if rect.bottom <= rect.top || rect.right <= rect.left {
