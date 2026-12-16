@@ -330,9 +330,32 @@ pub(crate) fn empty_text_band(dpi: i32, header_h: i32) -> (i32, i32) {
     (header_h.saturating_add(gap), band)
 }
 
-/// Sharp details-row box. Full width of the items area, the whole pitch, no
-/// corner radius, so adjacent selected rows share an edge. The painter rounds
-/// the light selection's outer corners on top of this box.
+/// Light details view, measured on the hosted Explorer list at 96 DPI.
+/// x 0..13 is the list background. The selection's 1 px border starts at x=14.
+/// Dark details start at x=0: the 3 px accent strip is the left edge, so the
+/// margin is zero there. Icon and label positions are not part of this inset.
+pub(crate) const DETAIL_MARGIN_DIP: i32 = 14;
+
+/// Physical pixels of [`DETAIL_MARGIN_DIP`]. Zero when `dark` is set.
+pub(crate) fn detail_margin_px(dark: bool, dpi: i32) -> i32 {
+    if dark { 0 } else { px(dpi, DETAIL_MARGIN_DIP) }
+}
+
+/// A details row under the light strip is empty space. The column header,
+/// a divider, and a group band stay what they were: the group chevron sits
+/// inside the strip. `margin` is 0 in the dark theme, which leaves the hit alone.
+pub(crate) fn detail_margin_hit(hit: Hit, x: i32, margin: i32) -> Hit {
+    if margin > 0 && x < margin && matches!(hit, Hit::Row(_)) {
+        Hit::None
+    } else {
+        hit
+    }
+}
+
+/// Sharp details-row box. `inset` is the light-theme left strip; dark passes 0
+/// so the accent bar stays on the client edge. Full remaining width, the whole
+/// pitch, no corner radius, so adjacent selected rows share an edge. The painter
+/// rounds the light selection's outer corners on top of this box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RowFill {
     pub left: i32,
@@ -342,8 +365,10 @@ pub(crate) struct RowFill {
     pub radius: i32,
 }
 
-pub(crate) fn detail_row_fill(client_w: i32, top: i32, row_h: i32) -> RowFill {
-    RowFill { left: 0, top, right: client_w.max(0), bottom: top.saturating_add(row_h), radius: 0 }
+pub(crate) fn detail_row_fill(client_w: i32, top: i32, row_h: i32, inset: i32) -> RowFill {
+    let right = client_w.max(0);
+    let left = inset.max(0).min(right);
+    RowFill { left, top, right, bottom: top.saturating_add(row_h), radius: 0 }
 }
 
 pub(crate) fn metrics(dpi: i32) -> Metrics {
@@ -1112,8 +1137,8 @@ mod tests {
             assert!(font + 4 <= row, "dpi {dpi} font {font} row {row}");
         }
         let header = metrics(96).header_h;
-        let first = detail_row_fill(400, header, 21);
-        let next = detail_row_fill(400, header + 21, 21);
+        let first = detail_row_fill(400, header, 21, 0);
+        let next = detail_row_fill(400, header + 21, 21, 0);
         assert_eq!(first.radius, 0);
         assert_eq!(next.radius, 0);
         assert_eq!(first.left, 0);
@@ -1165,6 +1190,45 @@ mod tests {
         assert_eq!(col_left(&w, 2), shown_left(&w, &COLUMNS, 2));
         assert_eq!(col_left(&w, 0), 0);
         assert_eq!(hit_test(8, m144.header_h + 2, 0, 7, &m144, &w144, 20), Hit::Row(7));
+    }
+
+    #[test]
+    fn light_details_leave_a_fourteen_dip_strip_before_the_row() {
+        assert_eq!(DETAIL_MARGIN_DIP, 14);
+        assert_eq!(detail_margin_px(false, 96), 14);
+        assert_eq!(detail_margin_px(false, 120), 14 * 120 / 96);
+        assert_eq!(detail_margin_px(false, 144), 21);
+        assert_eq!(detail_margin_px(true, 96), 0);
+        assert_eq!(detail_margin_px(true, 192), 0);
+
+        let light = detail_row_fill(400, 28, 21, detail_margin_px(false, 96));
+        assert_eq!((light.left, light.right, light.top, light.bottom, light.radius), (14, 400, 28, 49, 0));
+        let dark = detail_row_fill(400, 28, 21, detail_margin_px(true, 96));
+        assert_eq!(dark.left, 0, "the dark accent strip stays on the client edge");
+        let wide = detail_row_fill(400, 28, 21, detail_margin_px(false, 144));
+        assert_eq!(wide.left, 21);
+
+        // The name icon stays at pad + half pad. At 96 DPI that is 18, still inside the plate.
+        for dpi in [96, 120, 144] {
+            let pad = px(dpi, LIST_PAD_X_DIP);
+            let icon_x = pad + name_icon_indent(pad);
+            let plate = detail_margin_px(false, dpi);
+            assert!(icon_x > plate, "dpi {dpi}: icon {icon_x} plate {plate}");
+        }
+
+        let margin = detail_margin_px(false, 96);
+        assert_eq!(detail_margin_hit(Hit::Header(Column::Name), 4, margin), Hit::Header(Column::Name));
+        assert_eq!(detail_margin_hit(Hit::Divider(0), 8, margin), Hit::Divider(0));
+        assert_eq!(detail_margin_hit(Hit::Group(1), 6, margin), Hit::Group(1), "the chevron lives in the strip");
+        assert_eq!(detail_margin_hit(Hit::Row(3), 0, margin), Hit::None);
+        assert_eq!(detail_margin_hit(Hit::Row(3), 13, margin), Hit::None);
+        assert_eq!(detail_margin_hit(Hit::Row(3), 14, margin), Hit::Row(3));
+        assert_eq!(detail_margin_hit(Hit::Row(0), 10, margin), Hit::None);
+        assert_eq!(detail_margin_hit(Hit::None, 4, margin), Hit::None);
+        assert_eq!(detail_margin_hit(Hit::Row(3), 0, 0), Hit::Row(3), "dark has no strip");
+        let margin144 = detail_margin_px(false, 144);
+        assert_eq!(detail_margin_hit(Hit::Row(7), 20, margin144), Hit::None);
+        assert_eq!(detail_margin_hit(Hit::Row(7), 21, margin144), Hit::Row(7));
     }
 
     #[test]
