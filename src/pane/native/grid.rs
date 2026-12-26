@@ -1518,6 +1518,69 @@ mod tests {
         let band = hi.tail(0, body, 400).expect("144 tail");
         assert_eq!(band.top, hi.content_h());
         assert_eq!(band.bottom - band.top, 4);
+        // Small icons scrolled to the last row: leftover pixels under that row stay a strip.
+        let small = rows_from_grid(&layout(Mode::Small, 96, 400, 40), Mode::Small, 96, |_| 1);
+        let small_body = small.origin_y + 8 * small.short_h + 5;
+        let last_top = small.max_top(small_body);
+        let small_tail = small.tail(last_top, small_body, 400).expect("small tail");
+        assert_eq!(small_tail.bottom, small_body);
+        assert_eq!((small_tail.left, small_tail.right), (0, 400));
+        assert!(small_tail.top < small_body);
+        // A partial last row reaches the client, so there is no strip to clear.
+        assert!(small.tail(0, small.origin_y + small.short_h / 2, 400).is_none());
+    }
+
+    #[test]
+    fn details_tail_strip_covers_the_client_under_the_last_row() {
+        use super::super::layout::{clamp_top, detail_content_bottom, page_rows};
+        // Details at the end: two rows under a 28 px header leave the rest of a 210 px client stale.
+        let end = detail_content_bottom(10, 8, 28, 21);
+        let ghost = tail_strip(end, 400, 210).expect("details tail");
+        assert_eq!((end, ghost.top, ghost.bottom, ghost.left, ghost.right), (70, 70, 210, 0, 400));
+        // A full page reaches the client, so there is no strip to clear.
+        assert!(tail_strip(detail_content_bottom(20, 0, 28, 21), 400, 28 + 20 * 21).is_none());
+        // A partial last row also reaches the client.
+        let partial_h = 28 + 19 * 21 + 10;
+        assert!(tail_strip(detail_content_bottom(40, 0, 28, 21), 400, partial_h).is_none());
+        // Bottom of a long folder: fully visible rows, leftover pixels under the last one.
+        let page = page_rows(100, 21);
+        let top = clamp_top(99, 40, page);
+        let bottom = detail_content_bottom(40, top, 28, 21);
+        let strip = tail_strip(bottom, 400, 28 + 100).expect("bottom tail");
+        assert_eq!((strip.top, strip.bottom, strip.right), (bottom, 128, 400));
+        // Empty details: the body under the column header is the strip.
+        let empty = tail_strip(detail_content_bottom(0, 0, 28, 21), 400, 210).expect("empty");
+        assert_eq!((empty.top, empty.bottom), (28, 210));
+    }
+
+    #[test]
+    fn grouped_details_tail_strip_follows_variable_height_headers() {
+        use super::super::group::{layout as group_layout, Band, GroupDir, GroupKey, GroupSpec};
+        use std::collections::HashSet;
+        let bands = vec![
+            Band { id: "date:today".into(), name: "Today".into(), count: 3, item_start: 0, item_len: 3, collapsed: false, rank: 0 },
+            Band { id: "date:yesterday".into(), name: "Yesterday".into(), count: 2, item_start: 3, item_len: 2, collapsed: false, rank: 1 },
+        ];
+        let flow = group_layout(GroupSpec { key: GroupKey::Date, dir: GroupDir::Asc }, bands, &HashSet::new(), 1, 28, 21, 32);
+        let (row_h, group_h, header, client_w) = (21, 32, 28, 400);
+        let body = 100;
+        let client_h = header + body;
+        let max_top = flow.detail_max_top(body, row_h, group_h);
+        let end = flow.detail_screen_bottom(max_top, header, row_h, group_h);
+        let ghost = tail_strip(end, client_w, client_h).expect("grouped details tail");
+        assert_eq!((ghost.top, ghost.bottom, ghost.left, ghost.right), (end, client_h, 0, client_w));
+        assert!(end < client_h);
+        // Treating every visual row as 21 px would put the strip in the wrong place.
+        let uniform = header + (flow.detail_len().saturating_sub(max_top) as i32) * row_h;
+        assert_ne!(end, uniform);
+        // Unscrolled, the last visible row is partial, so the copy has nothing to clear.
+        assert!(tail_strip(flow.detail_screen_bottom(0, header, row_h, group_h), client_w, client_h).is_none());
+        // A 32 px header sitting on the bottom still uses the real header height.
+        let h1 = flow.detail_header(1).unwrap();
+        let header_end = flow.detail_screen_bottom(h1, header, row_h, group_h);
+        assert_eq!(header_end, header + group_h + 2 * row_h);
+        let header_tail = tail_strip(header_end, client_w, client_h).expect("header tail");
+        assert_eq!(header_tail.top, header_end);
     }
 
     fn mixed() -> Rows {

@@ -617,6 +617,13 @@ pub(crate) fn shown_left(widths: &[i32; 4], shown: &[Column], index: usize) -> i
     shown[..index.min(shown.len())].iter().map(|column| widths[col_index(*column)]).sum()
 }
 
+/// Client y where ungrouped details rows end. Rows below `top` stack under the column header.
+/// A scroll copy keeps whatever was under this line, so the partial paint fills it.
+pub(crate) fn detail_content_bottom(count: usize, top: usize, header_h: i32, row_h: i32) -> i32 {
+    let shown = count.saturating_sub(top.min(count)) as i32;
+    header_h.max(0).saturating_add(shown.saturating_mul(row_h.max(0)))
+}
+
 /// Rows `[start, end)` to paint. `end` is one past the last painted row,
 /// including the extra row past the visible ones.
 pub(crate) fn visible_band(top: usize, body_h: i32, row_h: i32, count: usize) -> (usize, usize) {
@@ -1165,6 +1172,29 @@ mod tests {
         assert_eq!(visible_band(998, 100, 20, 1000), (998, 1000));
         assert_eq!(visible_band(0, 0, 20, 10), (0, 0));
         assert_eq!(visible_band(3, 40, 20, 0), (0, 0));
+    }
+
+    #[test]
+    fn details_content_bottom_follows_the_rows_still_below_top() {
+        // Two rows under a 28 px header end at 70. An empty list ends at the header.
+        assert_eq!(detail_content_bottom(10, 8, 28, 21), 70);
+        assert_eq!(detail_content_bottom(0, 0, 28, 21), 28);
+        assert_eq!(detail_content_bottom(10, 10, 28, 21), 28);
+        assert_eq!(detail_content_bottom(10, 99, 28, 21), 28);
+        // A full page from the top reaches past a short client.
+        assert_eq!(detail_content_bottom(20, 0, 28, 21), 28 + 20 * 21);
+        // clamp_top leaves only fully visible rows, so a 100 px body of 21 px rows
+        // stops with 4 rows (84 px) and a 16 px tail under the last item.
+        let page = page_rows(100, 21);
+        assert_eq!(page, 4);
+        let top = clamp_top(99, 40, page);
+        assert_eq!(top, 36);
+        assert_eq!(detail_content_bottom(40, top, 28, 21), 28 + 4 * 21);
+        // A partial last row: 19 whole rows plus 10 px of the next one.
+        let partial_h = 28 + 19 * 21 + 10;
+        assert!(detail_content_bottom(40, 0, 28, 21) > partial_h);
+        let hi = metrics(144);
+        assert_eq!(detail_content_bottom(6, 4, hi.header_h, hi.row_h), hi.header_h + 2 * hi.row_h);
     }
 
     #[test]
