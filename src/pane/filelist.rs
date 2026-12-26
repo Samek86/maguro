@@ -22,10 +22,12 @@
 //! `view_of` and `eb_of` stay here for those modules. Everyone else uses
 //! [`rows_at`] / [`shell_at`] (one `GetCurrentView`, then intent methods).
 
+use std::cell::RefCell;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use crate::imports::*;
+use windows::Win32::UI::Controls::TBBUTTON;
 
 /// The file list of one pane.
 ///
@@ -468,16 +470,161 @@ impl ShellRows {
     }
 }
 
-/// Empty-space menu for a folder the drawn list is showing.
-/// A folder `IContextMenu` has no Paste row. The shell view's background object does,
-/// and that is the menu Explorer shows on empty space. No window is created.
-pub(crate) unsafe fn background_menu_for(folder: &IShellFolder, owner: HWND) -> Option<IContextMenu> {
+thread_local! {
+    /// View created for the native background menu. Dropped after the popup.
+    static MENU_HOST: RefCell<Option<NativeMenuHost>> = const { RefCell::new(None) };
+}
+
+/// Off-screen shell view for the folder the drawn list is showing.
+/// Native navigation never browses the pane's hidden Explorer browser, so that
+/// browser can still be on another folder. The menu has to come from `folder`.
+struct NativeMenuHost {
+    hwnd: HWND,
+    view: IShellView,
+    _browser: IShellBrowser,
+}
+
+impl Drop for NativeMenuHost {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.view.UIActivate(SVUIA_DEACTIVATE.0 as u32);
+            let _ = self.view.DestroyViewWindow();
+            if !self.hwnd.0.is_null() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+#[implement(IShellBrowser)]
+struct MenuBrowser {
+    hwnd: HWND,
+    view: RefCell<Option<IShellView>>,
+}
+
+impl IOleWindow_Impl for MenuBrowser_Impl {
+    fn GetWindow(&self) -> windows::core::Result<HWND> {
+        Ok(self.hwnd)
+    }
+    fn ContextSensitiveHelp(&self, _enter: BOOL) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+impl IShellBrowser_Impl for MenuBrowser_Impl {
+    fn InsertMenusSB(&self, _menu: HMENU, _widths: *mut OLEMENUGROUPWIDTHS) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn SetMenuSB(&self, _menu: HMENU, _ole: isize, _active: HWND) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn RemoveMenusSB(&self, _menu: HMENU) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn SetStatusTextSB(&self, _text: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn EnableModelessSB(&self, _enable: BOOL) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn TranslateAcceleratorSB(&self, _msg: *const MSG, _id: u16) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn BrowseObject(&self, _pidl: *const ITEMIDLIST, _flags: u32) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetViewStateStream(&self, _mode: u32) -> windows::core::Result<IStream> {
+        Err(E_NOTIMPL.into())
+    }
+    fn GetControlWindow(&self, _id: u32) -> windows::core::Result<HWND> {
+        Err(E_NOTIMPL.into())
+    }
+    fn SendControlMsg(&self, _id: u32, _msg: u32, _wp: WPARAM, _lp: LPARAM, _ret: *mut LRESULT) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn QueryActiveShellView(&self) -> windows::core::Result<IShellView> {
+        self.view.borrow().clone().ok_or_else(|| E_FAIL.into())
+    }
+    fn OnViewWindowActive(&self, _view: windows::core::Ref<IShellView>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn SetToolbarItems(&self, _buttons: *const TBBUTTON, _count: u32, _flags: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Drop the off-screen view after the native background popup closes.
+pub(crate) unsafe fn clear_native_menu_view() {
+    MENU_HOST.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// Empty-space menu for the folder the drawn list is showing.
+///
+/// A folder `IContextMenu` has no Paste row. The shell view's background object
+/// does, and that is the menu Explorer shows on empty space.
+///
+/// The pane's hidden Explorer browser is the wrong source: native navigation
+/// never browses it, and a view kept at an empty rectangle ignores some
+/// commands. A `CreateViewObject` view that never got `CreateViewWindow` lists
+/// Paste and Paste shortcut greyed out, because `Def_IsPasteAvailable` needs
+/// the folder drop target. This builds a view of `folder`, gives it a window,
+/// and keeps that view alive until [`clear_native_menu_view`].
+pub(crate) unsafe fn native_background_menu(_pane: Option<usize>, folder: &IShellFolder, owner: HWND) -> Option<IContextMenu> {
+    clear_native_menu_view();
+    if let Some((menu, host)) = windowed_background_menu(folder, owner) {
+        MENU_HOST.with(|slot| *slot.borrow_mut() = Some(host));
+        return Some(menu);
+    }
     if let Ok(view) = folder.CreateViewObject::<IShellView>(owner) {
         if let Ok(menu) = view.GetItemObject::<IContextMenu>(SVGIO_BACKGROUND) {
+            let _ = IUnknown_SetSite(&menu, &view);
             return Some(menu);
         }
     }
     folder.CreateViewObject::<IContextMenu>(owner).ok()
+}
+
+unsafe fn windowed_background_menu(folder: &IShellFolder, owner: HWND) -> Option<(IContextMenu, NativeMenuHost)> {
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        w!("Static"),
+        w!("maguro-native-menu"),
+        WS_OVERLAPPEDWINDOW,
+        -3200,
+        -3200,
+        640,
+        480,
+        None,
+        None,
+        None,
+        None,
+    )
+    .ok()?;
+    let view = match folder.CreateViewObject::<IShellView>(owner) {
+        Ok(view) => view,
+        Err(_) => {
+            let _ = DestroyWindow(hwnd);
+            return None;
+        }
+    };
+    let browser: IShellBrowser = MenuBrowser { hwnd, view: RefCell::new(Some(view.clone())) }.into();
+    let fs = FOLDERSETTINGS { ViewMode: FVM_DETAILS.0 as u32, fFlags: 0 };
+    let rc = RECT { left: 0, top: 0, right: 640, bottom: 480 };
+    if view.CreateViewWindow(None::<&IShellView>, &fs, &browser, &rc).is_err() {
+        let _ = DestroyWindow(hwnd);
+        return None;
+    }
+    let _ = view.UIActivate(SVUIA_ACTIVATE_NOFOCUS.0 as u32);
+    let menu = match view.GetItemObject::<IContextMenu>(SVGIO_BACKGROUND) {
+        Ok(menu) => menu,
+        Err(_) => {
+            let _ = view.DestroyViewWindow();
+            let _ = DestroyWindow(hwnd);
+            return None;
+        }
+    };
+    let _ = IUnknown_SetSite(&menu, &view);
+    Some((menu, NativeMenuHost { hwnd, view, _browser: browser }))
 }
 
 /// Invoke `undo` or `redo` on the pane's hosted Explorer view.

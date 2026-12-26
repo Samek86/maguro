@@ -2273,6 +2273,12 @@ pub(crate) fn view_touch(pane: usize) -> ViewTouch {
     with_state(hwnd, |st| ViewTouch { columns: st.columns_dirty, sort: st.sort_dirty, mode: st.echo_mode.is_none() }).unwrap_or(ViewTouch { columns: false, sort: false, mode: false })
 }
 
+/// Current sort column and direction of the drawn list.
+pub(crate) fn pane_sort(pane: usize) -> Option<(crate::pane::native::model::Column, crate::pane::native::model::Direction)> {
+    let hwnd = native_hwnd(pane);
+    with_state(hwnd, |st| (st.sort.column, st.sort.direction))
+}
+
 /// Header-click equivalent: one sort column, then the normal remember path.
 pub(crate) fn user_sort(pane: usize, id: &str, descending: bool) -> bool {
     let Some(column) = snap::column_from_id(id) else { return false };
