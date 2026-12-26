@@ -2,8 +2,9 @@
 //!
 //! The hosted DirectUIHWND paints a selected row in the same colour as the list
 //! background. After that paint, each selected row is recoloured in place: the
-//! background becomes the selection fill, text stays light, and a short bar is
-//! drawn on the left edge. The read starts when the selection changes. Its
+//! background becomes the selection fill and text stays light. Details uses the
+//! same left inset and right edge as the light theme. The read starts when the
+//! selection changes. Its
 //! result is sent back, so a drag-detect loop still paints before the button
 //! comes up. A plain click paints the hit row on button down without changing
 //! the shell selection: a new items view commits that selection on button up,
@@ -34,14 +35,22 @@ const SEL_MS: u32 = 45;
 /// Scroll and resize settle. Same quiet period as the mark stars. `TIMER_SEL_SETTLE + pane`.
 const TIMER_SEL_SETTLE: usize = 160;
 const SETTLE_MS: u32 = 130;
-const BAR_DIP: i32 = 3;
 const ICON_PAD_DIP: i32 = 8;
 const BOX_PAD_DIP: i32 = 4;
 const RETRY_MAX: u8 = 8;
+/// Light Details selection starts this far in from the list client, DIP.
+/// Measured on the hosted Explorer list at 96 DPI: x=14, then the plate.
+const DETAIL_INSET_DIP: i32 = 14;
 
-/// Details (and an unset mode, which opens as Details) stretch to the list width.
-pub(crate) fn uses_full_width(mode: i32) -> bool {
+/// Details (and an unset mode, which opens as Details) use the light-theme plate:
+/// 14 DIP in from the list left, out to the list right.
+pub(crate) fn uses_details_plate(mode: i32) -> bool {
     matches!(mode, 0 | 4)
+}
+
+/// Left inset of a Details selection, in pixels. Other modes keep the item rect.
+pub(crate) fn details_inset_px(dpi: i32) -> i32 {
+    crate::px(dpi, DETAIL_INSET_DIP)
 }
 
 /// Icon sits in a left strip: details, list, small icons, content.
@@ -85,11 +94,6 @@ pub(crate) fn bounds_of(rows: &[PxRect]) -> Option<PxRect> {
         });
     }
     acc
-}
-
-/// 3 DIP, in pixels. Below 96 DPI stays at 96, matching the other painters.
-pub(crate) fn bar_px(dpi: i32) -> i32 {
-    crate::px(dpi, BAR_DIP).max(1)
 }
 
 /// The app is in front and this list belongs to the active pane.
@@ -268,16 +272,11 @@ struct PaintIn<'a> {
     row: &'a PaintRow,
     bg: u32,
     fill: u32,
-    bar: u32,
-    bar_w: i32,
 }
 
 fn colour_at(src: u32, x: i32, y: i32, paint: &PaintIn<'_>, in_clip: bool) -> Option<u32> {
     if !in_clip || !paint.row.rect.contains(x, y) {
         return None;
-    }
-    if paint.bar_w > 0 && x >= paint.row.rect.left && x < paint.row.rect.left + paint.bar_w {
-        return Some(paint.bar & 0xFFFFFF);
     }
     Some(mapped_rgb(src, paint.bg, paint.fill, in_icon(x, y, paint.row)))
 }
@@ -293,11 +292,21 @@ fn icon_box_of(row: PxRect, icon_px: i32, pad: i32) -> PxRect {
     PxRect { left, top, right: (left + side).min(row.right), bottom: (top + side).min(row.bottom) }
 }
 
-/// Screen item rect to the row we paint. Details uses the list width; other modes use the item.
+/// Screen item rect to the row we paint.
+///
+/// Light Details selection is not the UIA item box and not the full list:
+/// at 96 DPI it starts 14 px in from the list client and ends at the list
+/// right, the same plate the native list paints. The UIA / MSAA item rect
+/// still supplies the row's top and bottom. List and icon views keep the item.
 pub(crate) fn place_row(item: PxRect, client: PxRect, viewport: PxRect, mode: i32, icon_px: i32, dpi: i32) -> Option<PaintRow> {
     let bounds = if viewport.width() >= 2 && viewport.height() >= 2 { intersect(viewport, client).unwrap_or(client) } else { client };
-    let raw = if uses_full_width(mode) {
-        PxRect { left: bounds.left, top: item.top, right: bounds.right, bottom: item.bottom }
+    let raw = if uses_details_plate(mode) {
+        PxRect {
+            left: bounds.left.saturating_add(details_inset_px(dpi)),
+            top: item.top,
+            right: bounds.right,
+            bottom: item.bottom,
+        }
     } else {
         item
     };
@@ -701,7 +710,7 @@ pub(crate) unsafe fn on_accent() {
     }
 }
 
-/// DPI changed. The bar width and row positions are read again.
+/// DPI changed. Row positions are read again.
 pub(crate) unsafe fn on_dpi() {
     if !dark_on() {
         return;
@@ -1079,7 +1088,6 @@ unsafe fn recolour(dui: HWND, update: HRGN, complex: bool) {
     with_state(bits, |state| state.bg = bg);
     let focused = list_focused(dui);
     let accent = accent_now();
-    let bar_w = bar_px(GetDpiForWindow(dui) as i32);
     for (index, row) in rows.iter().enumerate() {
         let Some((clip, area)) = row_clip(update, row.rect) else { continue };
         let (sx, sy) = guard_point(row.rect);
@@ -1087,7 +1095,7 @@ unsafe fn recolour(dui: HWND, update: HRGN, complex: bool) {
         let sample = rgb_from_colorref(GetPixel(dc, sx, sy).0);
         if row_needs_recolour(fresh, sample, bg) {
             let cols = crate::dark_list_sel(focused, hover == Some(index), accent);
-            blit_row(dc, area, clip, complex, row, bg, cols.fill, cols.bar, bar_w);
+            blit_row(dc, area, clip, complex, row, bg, cols.fill);
         }
         let _ = DeleteObject(clip.into());
     }
@@ -1158,7 +1166,7 @@ unsafe fn row_clip(update: HRGN, row: PxRect) -> Option<(HRGN, PxRect)> {
     Some((hit, area))
 }
 
-unsafe fn blit_row(dc: HDC, area: PxRect, clip: HRGN, complex: bool, row: &PaintRow, bg: u32, fill: u32, bar: u32, bar_w: i32) {
+unsafe fn blit_row(dc: HDC, area: PxRect, clip: HRGN, complex: bool, row: &PaintRow, bg: u32, fill: u32) {
     let (w, h) = (area.width(), area.height());
     if w < 1 || h < 1 || w as u64 * h as u64 > 8_000_000 {
         return;
@@ -1193,7 +1201,7 @@ unsafe fn blit_row(dc: HDC, area: PxRect, clip: HRGN, complex: bool, row: &Paint
     if BitBlt(mem, 0, 0, w, h, Some(dc), area.left, area.top, SRCCOPY).is_ok() {
         let nbytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         let buf = std::slice::from_raw_parts_mut(bits as *mut u8, nbytes);
-        let paint = PaintIn { row, bg, fill, bar, bar_w };
+        let paint = PaintIn { row, bg, fill };
         recolour_bgra(buf, w, h, area.left, area.top, &paint, |x, y| !complex || PtInRegion(clip, x, y).as_bool());
         let _ = BitBlt(dc, area.left, area.top, w, h, Some(mem), 0, 0, SRCCOPY);
     }
@@ -1557,11 +1565,14 @@ mod tests {
     }
 
     #[test]
-    fn bar_width_is_three_dip() {
-        assert_eq!(bar_px(96), 3);
-        assert_eq!(bar_px(144), 4);
-        assert_eq!(bar_px(192), 6);
-        assert_eq!(bar_px(0), 3);
+    fn details_inset_matches_the_light_fourteen_dip_strip() {
+        assert_eq!(DETAIL_INSET_DIP, 14);
+        assert_eq!(details_inset_px(96), 14);
+        assert_eq!(details_inset_px(120), 14 * 120 / 96);
+        assert_eq!(details_inset_px(144), 21);
+        assert_eq!(details_inset_px(0), 14);
+        assert!(uses_details_plate(0) && uses_details_plate(4));
+        assert!(!uses_details_plate(1) && !uses_details_plate(2) && !uses_details_plate(3));
     }
 
     #[test]
@@ -1572,31 +1583,39 @@ mod tests {
     }
 
     #[test]
-    fn details_row_uses_the_list_width_and_icon_view_keeps_the_item() {
+    fn details_row_matches_the_light_plate_and_icon_view_keeps_the_item() {
         let client = rect(0, 0, 400, 300);
         let viewport = rect(0, 0, 380, 300);
         let item = rect(8, 40, 360, 62);
         let details = place_row(item, client, viewport, 4, 16, 96).unwrap();
-        assert_eq!(details.rect, rect(0, 40, 380, 62));
+        // Light Details at 96 DPI: 14 px in from the list, out to the list right.
+        assert_eq!(details.rect, rect(14, 40, 380, 62));
+        assert_eq!(details.rect.left, details_inset_px(96));
+        assert_ne!(details.rect.left, 0, "the dark plate keeps the light left strip");
         assert_eq!(details.icon_end, 8 + 16 + 8);
         assert!(details.icon_box.is_none());
+        let details144 = place_row(item, client, viewport, 4, 16, 144).unwrap();
+        assert_eq!(details144.rect.left, details_inset_px(144));
+        assert_eq!(details144.rect.right, 380);
         let icon = place_row(item, client, viewport, 1, 48, 96).unwrap();
         assert_eq!(icon.rect, item);
         assert_eq!(icon.icon_end, item.left);
         assert!(icon.icon_box.is_some());
+        let list = place_row(item, client, viewport, 3, 16, 96).unwrap();
+        assert_eq!(list.rect, item);
     }
 
     #[test]
-    fn paint_keeps_text_light_draws_the_bar_and_skips_the_clip() {
+    fn paint_keeps_text_light_and_skips_the_clip() {
         let row = PaintRow { rect: rect(0, 0, 4, 1), icon_end: 1, icon_box: None };
-        let paint = PaintIn { row: &row, bg: 0x202020, fill: 0x165772, bar: 0x0A9BD6, bar_w: 0 };
+        let paint = PaintIn { row: &row, bg: 0x202020, fill: 0x165772 };
         assert_eq!(colour_at(0x202020, 0, 0, &paint, true), Some(0x165772));
         assert_eq!(colour_at(0xE24B3A, 0, 0, &paint, true), Some(0xE24B3A));
         assert_eq!(colour_at(0xDEDEDE, 2, 0, &paint, true), Some(0xDCE6EA));
         assert_eq!(colour_at(0xDEDEDE, 3, 0, &paint, false), None);
-        let barred = PaintIn { bar_w: 3, ..paint };
-        assert_eq!(colour_at(0xE24B3A, 0, 0, &barred, true), Some(0x0A9BD6));
-        assert_eq!(colour_at(0xDEDEDE, 3, 0, &barred, true), Some(0xDCE6EA));
+        // Left edge is the fill, not an accent bar.
+        assert_eq!(colour_at(0x202020, 0, 0, &paint, true), Some(0x165772));
+        assert_ne!(colour_at(0x202020, 0, 0, &paint, true), Some(0x0A9BD6));
         let mut bgra = [0x20u8, 0x20, 0x20, 0xFF];
         assert_eq!(load_bgra(&bgra), 0x202020);
         store_bgra(&mut bgra, 0x165772);
@@ -1635,11 +1654,12 @@ mod tests {
     #[test]
     fn hover_hit_is_the_selected_row_under_the_pointer() {
         let rows = [
-            PaintRow { rect: rect(0, 0, 100, 20), icon_end: 24, icon_box: None },
-            PaintRow { rect: rect(0, 20, 100, 40), icon_end: 24, icon_box: None },
+            PaintRow { rect: rect(14, 0, 100, 20), icon_end: 24, icon_box: None },
+            PaintRow { rect: rect(14, 20, 100, 40), icon_end: 24, icon_box: None },
         ];
-        assert_eq!(row_at(&rows, 10, 25), Some(1));
-        assert_eq!(row_at(&rows, 10, 40), None);
+        assert_eq!(row_at(&rows, 20, 25), Some(1));
+        assert_eq!(row_at(&rows, 10, 25), None, "the light left strip is not the plate");
+        assert_eq!(row_at(&rows, 20, 40), None);
         assert_eq!(crate::dark_list_sel(true, true, crate::ACCENT).fill, 0x146484);
         assert_eq!(crate::dark_list_sel(false, false, crate::ACCENT).fill, 0x45484E);
     }

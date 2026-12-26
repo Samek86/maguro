@@ -32,10 +32,9 @@ pub(crate) struct ListColors {
     pub sel_border: Option<u32>,
     /// Idle light selection has no border. None in the dark theme.
     pub sel_idle_border: Option<u32>,
-    /// `None` in the light theme. Dark icon cells and details paint a 3 DIP
-    /// bar. Dark selection does not drop it when focus or activation changes.
+    /// Always `None`. Light and dark selection are a fill; neither paints a left bar.
     pub bar_focus: Option<u32>,
-    /// Same strip as [`Self::bar_focus`] in the dark theme. Light has none.
+    /// Same as [`Self::bar_focus`]. Light and dark have none.
     pub bar_idle: Option<u32>,
     pub accent: u32,
     /// Column-header label. Not the row text colour.
@@ -57,7 +56,7 @@ pub(crate) fn list_colors(dark: bool) -> ListColors {
 pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
     if dark {
         // Dark selection does not follow focus or activation. Idle uses the
-        // focused fill and the accent strip.
+        // focused fill. The plate matches the light-theme bounds.
         let focus = crate::dark_list_sel(true, false, accent);
         ListColors {
             bg: LIST_BG_DARK,
@@ -71,16 +70,16 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
             line_strong: LIST_LINE_STRONG_DARK,
             hover: LIST_HOVER_DARK,
             header_hover: LIST_HEADER_HOVER_DARK,
-            // Pointer hover keeps the selected fill. The accent bar stays on
-            // icon cells and details whether or not the list is live.
+            // Pointer hover keeps the selected fill. Focused or idle, the
+            // plate is the fill alone.
             sel_focus: focus.fill,
             sel_idle: focus.fill,
             sel_focus_hover: focus.fill,
             sel_idle_hover: focus.fill,
             sel_border: None,
             sel_idle_border: None,
-            bar_focus: Some(focus.bar),
-            bar_idle: Some(focus.bar),
+            bar_focus: None,
+            bar_idle: None,
             accent,
             header_text: 0xDEDEDE,
             group_text: 0xFFFFFF,
@@ -120,8 +119,8 @@ pub(crate) fn list_colors_accent(dark: bool, accent: u32) -> ListColors {
 }
 
 /// How one row is painted. Selection is a fill. A live light selection also has
-/// a 1 px border; the idle light fill has none. Dark selection adds the accent
-/// bar in every selected state. There is no separate caret outline.
+/// a 1 px border; the idle light fill has none. Dark selection is the fill
+/// alone, on the same bounds as light. There is no separate caret outline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowLook {
     Normal,
@@ -134,7 +133,7 @@ pub(crate) enum RowLook {
 
 /// `live` is keyboard focus on this list and an active top-level window.
 /// Light uses that: live is the blue fill, otherwise grey. Dark paints the
-/// focused fill and accent strip either way.
+/// focused fill either way.
 pub(crate) fn row_look(selected: bool, live: bool, hover: bool) -> RowLook {
     match (selected, live, hover) {
         (true, true, true) => RowLook::SelectedFocusHover,
@@ -165,7 +164,7 @@ pub(crate) fn row_selected(look: RowLook) -> bool {
     )
 }
 
-/// Fill, and the dark selection bar when this state has one.
+/// Fill, and the selection bar when this state has one. Neither theme paints a bar.
 pub(crate) fn row_style(dark: bool, look: RowLook) -> (u32, Option<u32>) {
     let colors = list_colors(dark);
     let fill = match look {
@@ -331,22 +330,20 @@ pub(crate) fn empty_text_band(dpi: i32, header_h: i32) -> (i32, i32) {
 }
 
 /// Details left strip, measured on the hosted Explorer list at 96 DPI.
-/// Light paints the selection from x=14; x 0..13 is the list background.
-/// Dark paints the selection from x=0, with the accent strip on the client edge.
+/// Light and dark paint the selection from x=14; x 0..13 is the list background.
 /// Both themes treat a press at x < 14 DIP on a row as empty space: the click
 /// clears, a drag starts a marquee, and a right-click is the background menu.
 /// Icon and label positions are not part of this inset.
 pub(crate) const DETAIL_MARGIN_DIP: i32 = 14;
 
-/// Paint inset of a details selection or hover. Light is [`DETAIL_MARGIN_DIP`].
-/// Dark is zero so the accent bar stays on the client edge. The pointer uses
-/// [`detail_hit_margin_px`], which stays 14 DIP in the dark theme.
-pub(crate) fn detail_margin_px(dark: bool, dpi: i32) -> i32 {
-    if dark { 0 } else { px(dpi, DETAIL_MARGIN_DIP) }
+/// Paint inset of a details selection or hover. Both themes use [`DETAIL_MARGIN_DIP`].
+/// The pointer uses [`detail_hit_margin_px`], the same 14 DIP strip.
+pub(crate) fn detail_margin_px(_dark: bool, dpi: i32) -> i32 {
+    px(dpi, DETAIL_MARGIN_DIP)
 }
 
 /// Pointer strip in details, both themes. Physical pixels of [`DETAIL_MARGIN_DIP`].
-/// Dark paints from x=0; a press in this strip is still empty space.
+/// A press in this strip is empty space.
 pub(crate) fn detail_hit_margin_px(dpi: i32) -> i32 {
     px(dpi, DETAIL_MARGIN_DIP)
 }
@@ -363,10 +360,10 @@ pub(crate) fn detail_margin_hit(hit: Hit, x: i32, margin: i32) -> Hit {
     }
 }
 
-/// Sharp details-row box. `inset` is the light-theme left strip; dark passes 0
-/// so the accent bar stays on the client edge. Full remaining width, the whole
-/// pitch, no corner radius, so adjacent selected rows share an edge. The painter
-/// rounds the light selection's outer corners on top of this box.
+/// Sharp details-row box. `inset` is the left strip, 14 DIP in both themes.
+/// Full remaining width, the whole pitch, no corner radius, so adjacent
+/// selected rows share an edge. The painter rounds the light selection's
+/// outer corners on top of this box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RowFill {
     pub left: i32,
@@ -1209,21 +1206,27 @@ mod tests {
         assert_eq!(detail_margin_px(false, 96), 14);
         assert_eq!(detail_margin_px(false, 120), 14 * 120 / 96);
         assert_eq!(detail_margin_px(false, 144), 21);
-        assert_eq!(detail_margin_px(true, 96), 0);
-        assert_eq!(detail_margin_px(true, 192), 0);
-        // The pointer strip does not follow the paint inset. Dark still paints from x=0.
+        assert_eq!(detail_margin_px(true, 96), 14);
+        assert_eq!(detail_margin_px(true, 192), 28);
+        // Paint and pointer share the same strip in both themes.
         assert_eq!(detail_hit_margin_px(96), 14);
         assert_eq!(detail_hit_margin_px(120), 14 * 120 / 96);
         assert_eq!(detail_hit_margin_px(144), 21);
         assert_eq!(detail_hit_margin_px(192), 28);
-        assert_ne!(detail_hit_margin_px(96), detail_margin_px(true, 96));
+        assert_eq!(detail_hit_margin_px(96), detail_margin_px(true, 96));
+        assert_eq!(detail_margin_px(true, 96), detail_margin_px(false, 96));
+        assert_eq!(detail_margin_px(true, 144), detail_margin_px(false, 144));
 
         let light = detail_row_fill(400, 28, 21, detail_margin_px(false, 96));
         assert_eq!((light.left, light.right, light.top, light.bottom, light.radius), (14, 400, 28, 49, 0));
         let dark = detail_row_fill(400, 28, 21, detail_margin_px(true, 96));
-        assert_eq!(dark.left, 0, "the dark accent strip stays on the client edge");
+        assert_eq!((dark.left, dark.right, dark.top, dark.bottom, dark.radius), (14, 400, 28, 49, 0));
+        assert_eq!((dark.left, dark.right), (light.left, light.right));
         let wide = detail_row_fill(400, 28, 21, detail_margin_px(false, 144));
         assert_eq!(wide.left, 21);
+        let wide_dark = detail_row_fill(400, 28, 21, detail_margin_px(true, 144));
+        assert_eq!(wide_dark.left, 21);
+        assert_eq!(wide_dark.right, wide.right);
 
         // The name icon stays at pad + half pad. At 96 DPI that is 18, still inside the plate.
         for dpi in [96, 120, 144] {
@@ -1484,13 +1487,15 @@ mod tests {
         assert_eq!(list_colors(false).sel_focus_hover, list_colors(false).sel_focus);
         assert_eq!(list_colors(false).sel_idle_hover, list_colors(false).sel_idle);
         assert_eq!(row_style(true, RowLook::SelectedFocus).0, 0x165772);
-        assert_eq!(row_style(true, RowLook::SelectedFocus).1, Some(0x0A9BD6));
+        assert_eq!(row_style(true, RowLook::SelectedFocus).1, None);
         assert_eq!(row_style(true, RowLook::SelectedFocusHover).0, 0x165772);
-        assert_eq!(row_style(true, RowLook::SelectedFocusHover).1, Some(0x0A9BD6));
+        assert_eq!(row_style(true, RowLook::SelectedFocusHover).1, None);
         assert_eq!(row_style(true, RowLook::SelectedIdle).0, 0x165772);
-        assert_eq!(row_style(true, RowLook::SelectedIdle).1, Some(0x0A9BD6));
+        assert_eq!(row_style(true, RowLook::SelectedIdle).1, None);
         assert_eq!(row_style(true, RowLook::SelectedIdleHover).0, 0x165772);
-        assert_eq!(row_style(true, RowLook::SelectedIdleHover).1, Some(0x0A9BD6));
+        assert_eq!(row_style(true, RowLook::SelectedIdleHover).1, None);
+        assert_eq!(list_colors(true).bar_focus, None);
+        assert_eq!(list_colors(true).bar_idle, None);
         assert_eq!(list_colors(true).sel_border, None);
         assert_eq!(list_colors(true).sel_idle_border, None);
         assert_eq!(list_colors(true).sel_focus_hover, list_colors(true).sel_focus);
