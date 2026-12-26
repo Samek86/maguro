@@ -298,6 +298,8 @@ fn icon_box_of(row: PxRect, icon_px: i32, pad: i32) -> PxRect {
 /// at 96 DPI it starts 14 px in from the list client and ends at the list
 /// right, the same plate the native list paints. The UIA / MSAA item rect
 /// still supplies the row's top and bottom. List and icon views keep the item.
+/// The icon stays where Explorer drew it; the plate inset does not move the
+/// icon strip.
 pub(crate) fn place_row(item: PxRect, client: PxRect, viewport: PxRect, mode: i32, icon_px: i32, dpi: i32) -> Option<PaintRow> {
     let bounds = if viewport.width() >= 2 && viewport.height() >= 2 { intersect(viewport, client).unwrap_or(client) } else { client };
     let raw = if uses_details_plate(mode) {
@@ -317,7 +319,9 @@ pub(crate) fn place_row(item: PxRect, client: PxRect, viewport: PxRect, mode: i3
     let pad = crate::px(dpi, ICON_PAD_DIP);
     let icon = if icon_px > 0 { icon_px } else { crate::px(dpi, 16) };
     let (icon_end, icon_box) = if uses_left_strip(mode) {
-        let start = item.left.max(rect.left);
+        // Measure from the UIA item, clamped to the list, not to the 14 DIP plate.
+        // `rect.left` is the plate; using it here would slide `icon_end` with the inset.
+        let start = item.left.max(bounds.left);
         let end = start.saturating_add(icon).saturating_add(pad).clamp(rect.left, rect.right);
         (end, None)
     } else {
@@ -1592,11 +1596,14 @@ mod tests {
         assert_eq!(details.rect, rect(14, 40, 380, 62));
         assert_eq!(details.rect.left, details_inset_px(96));
         assert_ne!(details.rect.left, 0, "the dark plate keeps the light left strip");
-        assert_eq!(details.icon_end, 8 + 16 + 8);
+        // Icon x comes from the UIA item (left=8), not from the 14 px plate.
+        assert_eq!(details.icon_end, item.left + 16 + 8);
+        assert_ne!(details.icon_end, details.rect.left + 16 + 8);
         assert!(details.icon_box.is_none());
         let details144 = place_row(item, client, viewport, 4, 16, 144).unwrap();
         assert_eq!(details144.rect.left, details_inset_px(144));
         assert_eq!(details144.rect.right, 380);
+        assert_eq!(details144.icon_end, item.left + 16 + crate::px(144, 8));
         let icon = place_row(item, client, viewport, 1, 48, 96).unwrap();
         assert_eq!(icon.rect, item);
         assert_eq!(icon.icon_end, item.left);
