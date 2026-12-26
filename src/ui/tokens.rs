@@ -158,7 +158,7 @@ pub(crate) const LIST_FONT_BODY: i32 = 13;
 pub(crate) const LIST_FONT_META: i32 = 12;
 /// Group header label em size, DIP (Explorer: 12 pt).
 pub(crate) const LIST_FONT_GROUP: i32 = 16;
-/// Sheet width of a selection bar, DIP. Dark icon cells paint one on the left.
+/// Former left accent-bar width, DIP. Selection is a fill; painters do not use this.
 pub(crate) const LIST_SEL_BAR_DIP: i32 = 3;
 /// Corner radius of a light selection, DIP. Measured Explorer outline is about 2 px.
 pub(crate) const LIST_SEL_RADIUS_DIP: i32 = 2;

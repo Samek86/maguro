@@ -6643,7 +6643,7 @@ fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
     };
     // Both themes: the left strip is empty space, so a press there clears and a
     // drag starts a marquee. The column header and a group band are not the
-    // strip. Dark still paints the selection from x=0.
+    // strip. Both themes paint the selection from x=14 DIP.
     layout::detail_margin_hit(hit, x, detail_strip(st))
 }
 

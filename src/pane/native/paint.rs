@@ -34,7 +34,7 @@ use super::layout::{
     col_index, detail_margin_px, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, row_selected, shown_left, shown_width, sort_chevron, sort_chevron_stroke, text_smooth, ListColors, TextSmooth,
     PxRect, RowLook,
 };
-use crate::{px, LIST_FONT_BODY, LIST_FONT_GROUP, LIST_FONT_META, LIST_SEL_BAR_DIP, LIST_SEL_RADIUS_DIP};
+use crate::{px, LIST_FONT_BODY, LIST_FONT_GROUP, LIST_FONT_META, LIST_SEL_RADIUS_DIP};
 use super::model::{Column, Direction, SortSpec};
 use crate::ui_face;
 
@@ -59,7 +59,7 @@ pub(crate) struct RowPaint {
     pub cut: bool,
     /// The list control has keyboard focus and its top-level window is active.
     /// Light live selection uses the blue fill and border; otherwise the grey
-    /// fill with no border. Dark selection keeps the focused fill and accent strip.
+    /// fill with no border. Dark selection keeps the focused fill.
     pub focus_live: bool,
     /// Selected details row continues into the row above, so that edge has no border.
     pub join_above: bool,
@@ -172,8 +172,6 @@ pub(crate) struct Renderer {
     sel_idle: ID2D1SolidColorBrush,
     sel_focus_hover: ID2D1SolidColorBrush,
     sel_idle_hover: ID2D1SolidColorBrush,
-    bar_focus: ID2D1SolidColorBrush,
-    bar_idle: ID2D1SolidColorBrush,
     sel_border: ID2D1SolidColorBrush,
     sel_idle_border: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
@@ -523,8 +521,6 @@ impl Renderer {
         let sel_idle = solid(&target, colors.sel_idle)?;
         let sel_focus_hover = solid(&target, colors.sel_focus_hover)?;
         let sel_idle_hover = solid(&target, colors.sel_idle_hover)?;
-        let bar_focus = solid(&target, colors.bar_focus.unwrap_or(colors.accent))?;
-        let bar_idle = solid(&target, colors.bar_idle.unwrap_or(colors.accent))?;
         let sel_border = solid(&target, colors.sel_border.unwrap_or(colors.accent))?;
         let sel_idle_border = solid(&target, colors.sel_idle_border.unwrap_or(colors.accent))?;
         let accent = solid(&target, colors.accent)?;
@@ -565,8 +561,6 @@ impl Renderer {
             sel_idle,
             sel_focus_hover,
             sel_idle_hover,
-            bar_focus,
-            bar_idle,
             sel_border,
             sel_idle_border,
             accent,
@@ -728,8 +722,6 @@ impl Renderer {
         self.sel_idle = solid(&self.target, colors.sel_idle)?;
         self.sel_focus_hover = solid(&self.target, colors.sel_focus_hover)?;
         self.sel_idle_hover = solid(&self.target, colors.sel_idle_hover)?;
-        self.bar_focus = solid(&self.target, colors.bar_focus.unwrap_or(colors.accent))?;
-        self.bar_idle = solid(&self.target, colors.bar_idle.unwrap_or(colors.accent))?;
         self.sel_border = solid(&self.target, colors.sel_border.unwrap_or(colors.accent))?;
         self.sel_idle_border = solid(&self.target, colors.sel_idle_border.unwrap_or(colors.accent))?;
         self.accent = solid(&self.target, colors.accent)?;
@@ -843,11 +835,11 @@ impl Renderer {
     /// Details selection and hover. Light: keyboard focus plus an active frame
     /// is the blue fill and 1 px border; otherwise the grey fill with no border.
     /// A run of selected rows is one block, so the shared edge has no stroke.
-    /// Dark is always the focused fill plus the left accent strip.
+    /// Dark is always the focused fill, on the same 14 DIP plate as light.
     fn row_back(&self, frame: &Frame, look: RowLook, focus_live: bool, join_above: bool, join_below: bool, top: i32) {
-        // Light: 14 DIP of background, then the plate. Dark: the accent strip is x=0.
+        // Both themes: 14 DIP of background, then the plate, out to the client right.
         // The icon and the labels are drawn later, at their existing x.
-        let inset = detail_margin_px(self.colors.bar_focus.is_some(), frame.dpi);
+        let inset = detail_margin_px(false, frame.dpi);
         let row = detail_row_fill(frame.client_w, top, frame.row_h, inset);
         debug_assert_eq!(row.radius, 0);
         let rect = d2rect(row.left as f32, row.top as f32, row.right as f32, row.bottom as f32);
@@ -858,7 +850,7 @@ impl Renderer {
             self.fill_sharp(rect, look);
             return;
         }
-        self.selection_plate(rect, look, focus_live, join_above, join_below, true, frame.dpi);
+        self.selection_plate(rect, look, focus_live, join_above, join_below, frame.dpi);
     }
 
     fn name_brush(&self, row: &RowPaint) -> ID2D1SolidColorBrush {
@@ -873,24 +865,6 @@ impl Renderer {
             RowLook::SelectedFocusHover => Some(&self.sel_focus_hover),
             RowLook::SelectedIdle => Some(&self.sel_idle),
             RowLook::SelectedIdleHover => Some(&self.sel_idle_hover),
-        }
-    }
-
-    fn bar_brush(&self, look: RowLook) -> Option<&ID2D1SolidColorBrush> {
-        match look {
-            RowLook::SelectedFocus | RowLook::SelectedFocusHover if self.colors.bar_focus.is_some() => Some(&self.bar_focus),
-            RowLook::SelectedIdle | RowLook::SelectedIdleHover if self.colors.bar_idle.is_some() => Some(&self.bar_idle),
-            _ => None,
-        }
-    }
-
-    /// 3 DIP accent strip on the left of a dark selection. Light rows have none.
-    fn paint_bar(&self, look: RowLook, left: f32, top: f32, right: f32, bottom: f32, dpi: i32) {
-        let Some(brush) = self.bar_brush(look) else { return };
-        let width = px(dpi, LIST_SEL_BAR_DIP).max(1) as f32;
-        let bar = d2rect(left, top, (left + width).min(right), bottom);
-        if bar.right > bar.left && bar.bottom > bar.top {
-            fill(&self.target, &bar, brush);
         }
     }
 
@@ -915,12 +889,12 @@ impl Renderer {
         }
     }
 
-    /// Selected fill, the light 1 px border when this state has one, and the dark accent strip.
+    /// Selected fill, and the light 1 px border when this state has one.
     ///
     /// Light corners are about 2 px. A details run extends the rounded rect
     /// past a joined edge and clips back to the row, so the shared edge is
-    /// flush and only the outer corners stay rounded.
-    fn selection_plate(&self, rect: D2D_RECT_F, look: RowLook, focus_live: bool, join_above: bool, join_below: bool, draw_bar: bool, dpi: i32) {
+    /// flush and only the outer corners stay rounded. Dark is the fill alone.
+    fn selection_plate(&self, rect: D2D_RECT_F, look: RowLook, focus_live: bool, join_above: bool, join_below: bool, dpi: i32) {
         let Some(brush) = self.look_brush(look) else { return };
         if rect.bottom <= rect.top || rect.right <= rect.left {
             return;
@@ -959,9 +933,6 @@ impl Renderer {
                 self.target.PopAxisAlignedClip();
             }
             self.target.SetAntialiasMode(previous);
-        }
-        if draw_bar {
-            self.paint_bar(look, rect.left, rect.top, rect.right, rect.bottom, dpi);
         }
     }
 
@@ -1269,7 +1240,7 @@ impl Renderer {
     fn cell_back(&self, frame: &Frame, look: RowLook, focus_live: bool, x: i32, y: i32, h: i32) {
         // Explorer's icon selection is the content box, left-aligned in the pitch.
         // Light live: fill plus a 1 px border, corners ~2 px. Light idle: grey
-        // fill, no border. Dark: fill plus a 3 px accent strip, focused or not.
+        // fill, no border. Dark: the fill alone, focused or not.
         let w = frame.content_w.max(1).min(frame.cell_w);
         let rect = d2rect(x as f32, y as f32, (x + w) as f32, (y + h) as f32);
         if rect.bottom <= rect.top || rect.right <= rect.left {
@@ -1279,7 +1250,7 @@ impl Renderer {
             self.fill_sharp(rect, look);
             return;
         }
-        self.selection_plate(rect, look, focus_live, false, false, true, frame.dpi);
+        self.selection_plate(rect, look, focus_live, false, false, frame.dpi);
     }
 
     fn tile_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32, h: i32) {

@@ -475,8 +475,8 @@ fn range_ids(order: &[u32], anchor: u32, click: u32) -> Option<Vec<u32>> {
 ///
 /// `row_left` is the details pointer strip, 14 DIP in both themes. Icon views
 /// pass 0. A band that stays left of that edge does not meet the row. One that
-/// crosses it does, including a drag that started in the strip. Dark paints
-/// the selection from x=0; the marquee still uses this edge.
+/// crosses it does, including a drag that started in the strip. Both themes
+/// paint the selection from this same edge.
 pub(crate) fn details_hits(top: usize, count: usize, header: i32, row_h: i32, width: i32, row_left: i32, band: Rect) -> Vec<usize> {
     if row_h <= 0 || count == 0 || width <= 0 {
         return Vec::new();
@@ -844,7 +844,8 @@ mod tests {
     fn a_band_from_the_left_strip_crosses_grouped_detail_rows() {
         let margin = super::super::layout::detail_hit_margin_px(96);
         assert_eq!(margin, 14);
-        assert_eq!(super::super::layout::detail_margin_px(true, 96), 0, "dark paint still starts at x=0");
+        assert_eq!(super::super::layout::detail_margin_px(true, 96), 14, "dark paint starts at the light inset");
+        assert_eq!(super::super::layout::detail_margin_px(true, 96), super::super::layout::detail_margin_px(false, 96));
         // Column header 28, then a 32 px group header, two 21 px items, another
         // 32 px header, and one item. A uniform 21 px map would treat y=50 as
         // the first item; that y is still inside the tall header.
