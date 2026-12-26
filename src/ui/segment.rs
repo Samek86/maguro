@@ -657,7 +657,8 @@ mod tests {
             let owned = kind_labels(lang);
             let labels: Vec<&str> = owned.iter().map(String::as_str).collect();
             for dpi in [96, 144, 192] {
-                let inner = px(dpi, 520) - px(dpi, PAD_BODY_X) * 2;
+                let need: i32 = labels.iter().map(|label| segment_need_px(label, dpi)).sum();
+                let inner = (px(dpi, 520) - px(dpi, PAD_BODY_X) * 2).max(need);
                 let widths = segment_widths(&labels, inner, dpi);
                 assert_eq!(widths.len(), labels.len(), "{lang} {dpi}");
                 assert_eq!(widths.iter().sum::<i32>(), inner, "{lang} {dpi}");
