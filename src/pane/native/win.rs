@@ -7533,6 +7533,19 @@ fn paint(hwnd: HWND) {
                         clips.push(head);
                     }
                 }
+            } else {
+                // Details rows, including 32 DIP group headers, end on the layout
+                // for this `top`. The copy leaves the band under that line, and
+                // the row clips stop at the last painted row.
+                let bottom = if st.grouped() {
+                    let gh = st.flow.detail_group_h(m.row_h);
+                    st.flow.detail_screen_bottom(st.top, m.header_h, m.row_h, gh)
+                } else {
+                    layout::detail_content_bottom(st.rows.len(), st.top, m.header_h, m.row_h)
+                };
+                if let Some(strip) = grid::tail_strip(bottom, rc.right, rc.bottom) {
+                    clips.push(strip);
+                }
             }
         } else {
             st.pending_clear.clear();

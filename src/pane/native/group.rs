@@ -782,6 +782,12 @@ impl Flow {
         column_header.saturating_add(self.detail_px_top(visual, row_h, group_h)).saturating_sub(self.detail_px_top(top, row_h, group_h))
     }
 
+    /// Client y where grouped details content ends for this `top`. Headers are `group_h`,
+    /// item rows `row_h`. A scroll copy keeps whatever was under this line.
+    pub(crate) fn detail_screen_bottom(&self, top: usize, column_header: i32, row_h: i32, group_h: i32) -> i32 {
+        column_header.max(0).saturating_add(self.detail_content_px(row_h, group_h).saturating_sub(self.detail_px_top(top, row_h, group_h)))
+    }
+
     /// Details visual row whose vertical span contains content pixel `px` (from content top). None past the end.
     pub(crate) fn detail_visual_at_px(&self, px: i32, row_h: i32, group_h: i32) -> Option<usize> {
         if px < 0 || row_h <= 0 || px >= self.detail_content_px(row_h, group_h) { return None; }
@@ -1539,6 +1545,38 @@ mod tests {
         let t = flow.detail_reveal(last, 0, body, r, g);
         assert!(flow.detail_px_top(last, r, g) + r - flow.detail_px_top(t, r, g) <= body);
         assert_eq!(flow.detail_reveal(0, t, body, r, g), 0);
+    }
+
+    #[test]
+    fn grouped_details_content_bottom_uses_the_32_dip_headers() {
+        let flow = sample_flow(false);
+        let (r, g) = (21, 32);
+        assert_eq!(flow.detail_group_h(r), g);
+        // Two 32 px headers and five 21 px items.
+        assert_eq!(flow.detail_content_px(r, g), 2 * g + 5 * r);
+        let header = 28;
+        assert_eq!(flow.detail_screen_bottom(0, header, r, g), header + 2 * g + 5 * r);
+        // Scrolled so the second header is the first visual row: one header and two items remain.
+        let h1 = flow.detail_header(1).unwrap();
+        assert_eq!(flow.detail_screen_bottom(h1, header, r, g), header + g + 2 * r);
+        // Past the end the content ends on the column header.
+        assert_eq!(flow.detail_screen_bottom(flow.detail_len(), header, r, g), header);
+        // At max top the remaining stack is at most the body, and a 32 px header
+        // is not treated as a 21 px row. Body 100 leaves a short tail under the last item.
+        let body = 100;
+        let max_top = flow.detail_max_top(body, r, g);
+        let bottom = flow.detail_screen_bottom(max_top, header, r, g);
+        assert!(bottom <= header + body);
+        assert!(bottom > header);
+        let uniform_wrong = header + (flow.detail_len().saturating_sub(max_top) as i32) * r;
+        assert_ne!(bottom, uniform_wrong, "32 DIP headers change the content bottom");
+        // A body shorter than the folder clips the last visible row: no tail.
+        assert!(flow.detail_screen_bottom(0, header, r, g) > header + body);
+        // 144 DPI: row 32, header pitch follows the same 32/21 scale.
+        let (r144, header144) = (32, 42);
+        let g144 = flow.detail_group_h(r144);
+        assert_eq!(g144, (32 * 32 + 10) / 21);
+        assert_eq!(flow.detail_screen_bottom(0, header144, r144, g144), header144 + 2 * g144 + 5 * r144);
     }
 
     #[test]
