@@ -950,6 +950,8 @@ thread_local! {
     static MENU_BRIDGE: RefCell<Option<MenuBridge>> = const { RefCell::new(None) };
     static CTX_MENU: Cell<isize> = const { Cell::new(0) }; // top HMENU; separator cleanup also walks its submenus
     static CTX_BACKGROUND: Cell<bool> = const { Cell::new(false) };
+    static CTX_PANE: Cell<usize> = const { Cell::new(0) };
+    static NEW_BEFORE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static CTX_FOLDER: Cell<bool> = const { Cell::new(false) };
     static WHO_PATH: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Posted Shift (a harness button) does not update `GetKeyState`.
@@ -1239,19 +1241,34 @@ pub(crate) unsafe fn show_native_ctx(pane: usize, pt: POINT, background: bool, s
     let t_cm = std::time::Instant::now();
     let cm = if background {
         // The folder's own menu has no Paste. The empty-space menu does, so Fast paste has a row under it.
-        crate::pane::background_menu_for(&folder, owner)
+        // Build it from this folder's view, with a window, so Paste is not greyed out.
+        match crate::pane::native_background_menu(Some(pane), &folder, owner) {
+            Some(cm) => cm,
+            None => {
+                let _ = super::ctxmenu::take_strip();
+                return false;
+            }
+        }
     } else {
-        folder.GetUIObjectOf::<IContextMenu>(owner, &refs, None).ok().or_else(|| menu_for_paths(&paths))
+        match folder.GetUIObjectOf::<IContextMenu>(owner, &refs, None).ok().or_else(|| menu_for_paths(&paths)) {
+            Some(cm) => cm,
+            None => {
+                for pidl in pidls {
+                    CoTaskMemFree(Some(pidl as _));
+                }
+                let _ = super::ctxmenu::take_strip();
+                return false;
+            }
+        }
     };
     super::ctxmenu::log_phase("get-cm", t_cm);
     for pidl in pidls {
         CoTaskMemFree(Some(pidl as _));
     }
-    let Some(cm) = cm else {
-        let _ = super::ctxmenu::take_strip();
-        return false;
-    };
-    popup_ctx(owner, cm, &paths, &items, background, true, &props, pt, pane, t_pre)
+    let shown = popup_ctx(owner, cm, &paths, &items, background, true, &props, pt, pane, t_pre);
+    crate::pane::native::ctxmenu::clear_menu_view();
+    crate::pane::clear_native_menu_view();
+    shown
 }
 
 fn fv_folder(pane: usize) -> String {
@@ -1470,6 +1487,22 @@ impl Drop for WorkDir {
     }
 }
 
+/// Native list: run a mapped command. `false` leaves the shell invoke path.
+unsafe fn native_menu_command(pane: usize, owner: HWND, cmd: u32, background: bool, items: &[(String, bool)], props_folder: &str) -> bool {
+    if !crate::pane::native::showing(pane) {
+        return false;
+    }
+    let Some(native) = crate::pane::native::ctxmenu::mapped_command(cmd) else { return false };
+    if native == crate::pane::native::ctxmenu::NativeCmd::NewItem {
+        NEW_BEFORE.with(|slot| *slot.borrow_mut() = crate::pane::native::ctxmenu::listed_names(pane));
+        return false;
+    }
+    if native == crate::pane::native::ctxmenu::NativeCmd::Open {
+        return false;
+    }
+    crate::pane::native::ctxmenu::run_native_command(pane, owner, native, background, items, props_folder, menu_shift())
+}
+
 unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(String, bool)], background: bool, pane_selection: bool, props_folder: &str, pt: POINT, pane: usize, t_pre: std::time::Instant) -> bool {
     super::excelro::arm(background, items);
     let _clear_excel = ClearExcel;
@@ -1479,6 +1512,7 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
     let _clear_who = ClearWho;
     WHO_PATH.with(|p| *p.borrow_mut() = who_path(items, background));
     CTX_BACKGROUND.with(|c| c.set(background));
+    CTX_PANE.with(|c| c.set(pane));
     let folder_click = folder_menu_click(background, items);
     CTX_FOLDER.with(|c| c.set(folder_click));
     let Ok(menu) = CreatePopupMenu() else { return false };
@@ -1587,6 +1621,13 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
     }
     super::ctxmenu::dump_menu_items(if background { "background" } else if items.first().is_some_and(|(_, f)| !*f) { "folder" } else { "file" }, menu);
     super::ctxmenu::log_phase("total-pre", t_pre);
+    if crate::pane::native::showing(pane) {
+        crate::pane::native::ctxmenu::sync_paste_items(menu, &cm);
+        if background {
+            crate::pane::native::ctxmenu::sync_native_checks(menu, pane);
+        }
+        crate::pane::native::ctxmenu::arm_command_map(menu, &cm, background);
+    }
     MENU_BRIDGE.with(|b| {
         *b.borrow_mut() = Some(MenuBridge { cm3: cm.cast().ok(), cm2: cm.cast().ok() });
     });
@@ -1638,6 +1679,7 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
         }
     } else if crate::winmerge::ctx_command(owner, cmd, pane, items) {
     } else if super::ctxpack::invoke_menu_command(cmd as u32, paths, background, props_folder) {
+    } else if cmd > 0 && native_menu_command(pane, owner, cmd as u32, background, items, props_folder) {
     } else if cmd > 0 {
         let offset = (cmd as u32 - 1) as usize;
         let verb = cmd_verb(&cm, offset);
@@ -1691,6 +1733,13 @@ unsafe fn popup_ctx(owner: HWND, cm: IContextMenu, paths: &[String], items: &[(S
                 crate::shell::openlog::trace("launch-before", || format!("source=menu mode=invoke verb={verb} mask={:#x}", ici.fMask));
             }
             let hr = cm.InvokeCommand(&ici as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO);
+            if crate::pane::native::showing(pane) && background {
+                let before = NEW_BEFORE.with(|slot| slot.borrow().clone());
+                if !before.is_empty() || crate::pane::native::ctxmenu::mapped_command(cmd as u32) == Some(crate::pane::native::ctxmenu::NativeCmd::NewItem) {
+                    crate::pane::native::ctxmenu::finish_new_item(pane, &before);
+                    NEW_BEFORE.with(|slot| slot.borrow_mut().clear());
+                }
+            }
             let _ = &work_wide;
             if extra != 0 {
                 crate::shell::openlog::trace("launch-after", || {
@@ -1784,6 +1833,17 @@ pub(crate) unsafe fn on_menu_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option
                 super::ctxmenu::pin_folder_open(popup);
             }
             remember_menu(popup);
+        }
+        if crate::pane::native::showing(CTX_PANE.with(|c| c.get())) {
+            if let Some(cm) = open_cm() {
+                crate::pane::native::ctxmenu::sync_paste_items(popup, &cm);
+                if background {
+                    crate::pane::native::ctxmenu::sync_native_checks(popup, CTX_PANE.with(|c| c.get()));
+                }
+                if top {
+                    crate::pane::native::ctxmenu::arm_command_map(popup, &cm, background);
+                }
+            }
         }
         return lr;
     }
