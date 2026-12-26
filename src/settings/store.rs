@@ -365,7 +365,7 @@ struct SettingsFile {
     /// Clipboard path hotkey. A folder opens in a new tab; a file opens with the shell. Missing means on.
     #[serde(default = "yes", skip_serializing_if = "is_on")]
     clip_hotkey: bool,
-    /// UI language. Missing means `"auto"`: the Windows display language (Korean, Japanese, German, French, otherwise English).
+    /// UI language. Missing means `"auto"`: the Windows display language (Korean, Japanese, German, French, Russian, otherwise English).
     #[serde(default = "lang_auto")]
     lang: String,
     #[serde(default = "yes")]
@@ -1868,6 +1868,7 @@ mod tests {
         assert_eq!(adopt(r#"{"lang":"ko"}"#).unwrap().lang, Lang::Ko);
         assert_eq!(adopt(r#"{"lang":"en"}"#).unwrap().lang, Lang::En);
         assert_eq!(adopt(r#"{"lang":"ja"}"#).unwrap().lang, Lang::Ja);
+        assert_eq!(adopt(r#"{"lang":"ru"}"#).unwrap().lang.ini(), "ru");
         assert!(pretty(&SettingsFile::from_session(&Session::default())).contains("\"lang\": \"auto\""));
         let mut auto = Session::default();
         auto.lang = Lang::Auto;

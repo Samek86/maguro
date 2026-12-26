@@ -2274,11 +2274,15 @@ mod tests {
 
         let fr = include_str!("../../lang/lang.fr.ini");
         let de = include_str!("../../lang/lang.de.ini");
+        let ru = include_str!("../../lang/lang.ru.ini");
         assert!(fr.contains("time_second = {n} seconde"));
         assert!(fr.contains("time_seconds = {n} secondes"));
         assert!(fr.contains("time_minutes_seconds = {m} minutes {s} secondes"));
         assert!(de.contains("time_second = {n} Sekunde"));
         assert!(de.contains("time_minutes_seconds = {m} Minuten {s} Sekunden"));
+        assert!(ru.contains("time_second = {n} секунда"));
+        assert!(ru.contains("time_seconds = {n} сек."));
+        assert!(ru.contains("time_minutes_seconds = {m} мин. {s} сек."));
     }
 
     #[test]

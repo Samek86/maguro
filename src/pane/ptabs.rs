@@ -591,11 +591,13 @@ mod tests {
         let ja = include_str!("../../lang/lang.ja.ini");
         let fr = include_str!("../../lang/lang.fr.ini");
         let de = include_str!("../../lang/lang.de.ini");
+        let ru = include_str!("../../lang/lang.ru.ini");
         let bundles = [
             (ko, "다른 탭 모두 닫기", ["패널 탭 닫기", "오른쪽 탭 닫기", "탐색기에서 열기"]),
             (ja, "他のタブをすべて閉じる", ["ペイン タブを閉じる", "右のタブを閉じる", "エクスプローラーで開く"]),
             (fr, "Fermer les autres onglets", ["Fermer l'onglet de panneau", "Fermer les onglets à droite", "Ouvrir dans l'Explorateur"]),
             (de, "Andere Registerkarten schließen", ["Bereichsregisterkarte schließen", "Registerkarten rechts schließen", "Im Explorer öffnen"]),
+            (ru, "Закрыть другие вкладки", ["Закрыть вкладку панели", "Закрыть вкладки справа", "Открыть в Проводнике"]),
         ];
         for (file, close_other, gone) in bundles {
             let labels: Vec<String> = items.iter().map(|item| ini_value(file, crate::langkey::KEY_ID[item.label as usize])).collect();

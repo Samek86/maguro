@@ -653,7 +653,7 @@ mod tests {
 
     #[test]
     fn widths_follow_the_label_and_do_not_clip_at_96_144_192() {
-        for lang in ["en", "ko", "ja", "fr", "de"] {
+        for lang in ["en", "ko", "ja", "fr", "de", "ru"] {
             let owned = kind_labels(lang);
             let labels: Vec<&str> = owned.iter().map(String::as_str).collect();
             for dpi in [96, 144, 192] {
