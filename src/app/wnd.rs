@@ -1942,8 +1942,10 @@ mod gear_menu_tests {
         }
         let de = include_str!("../../lang/lang.de.ini");
         let fr = include_str!("../../lang/lang.fr.ini");
+        let ru = include_str!("../../lang/lang.ru.ini");
         assert!(de.lines().any(|l| l == "vertical_tabs = Registerkarten vertikal"));
         assert!(fr.lines().any(|l| l == "vertical_tabs = Onglets verticaux"));
+        assert!(ru.lines().any(|l| l == "vertical_tabs = Вертикальные вкладки"));
     }
 
     #[test]

@@ -202,14 +202,15 @@ mod tests {
 
     #[test]
     fn the_tip_text_resolves_in_every_language_and_lists_the_nine_characters() {
-        // shell32.dll.mui on this machine (en-US, ko-KR, ja-JP). fr-FR and de-DE
-        // are not installed; those two sentences are Explorer's wording with the
+        // shell32.dll.mui on this machine (en-US, ko-KR, ja-JP). fr-FR, de-DE and ru-RU
+        // are not installed; those sentences are Explorer's wording with the
         // English character line.
         let en = "A file name can't contain any of the following characters:\n\t \\ / :  * ? \" < > | ";
         let ko = "파일 이름에는 다음 문자를 사용할 수 없습니다.\n\t \\ / :  * ? \" < > | ";
         let ja = "ファイル名には次の文字は使えません。\n\t \\ / : , ; * ? \" < > | ";
         let fr = "Un nom de fichier ne peut pas contenir les caractères suivants :\n\t \\ / :  * ? \" < > | ";
         let de = "Dateinamen dürfen keines der folgenden Zeichen enthalten:\n\t \\ / :  * ? \" < > | ";
+        let ru = "Имя файла не должно содержать следующие знаки:\n\t \\ / :  * ? \" < > | ";
         let id = crate::langkey::KEY_ID[crate::Key::RenameInvalidChars as usize];
         assert_eq!(id, "rename_invalid_chars");
         assert_eq!(crate::langkey::EN[crate::Key::RenameInvalidChars as usize], en);
@@ -218,6 +219,7 @@ mod tests {
             ("ja", include_str!("../../../lang/lang.ja.ini"), ja),
             ("fr", include_str!("../../../lang/lang.fr.ini"), fr),
             ("de", include_str!("../../../lang/lang.de.ini"), de),
+            ("ru", include_str!("../../../lang/lang.ru.ini"), ru),
         ];
         for (code, file, want) in files {
             let got = ini_value(file, id);

@@ -16,6 +16,7 @@ const KO_INI: &str = include_str!("../lang/lang.ko.ini");
 const JA_INI: &str = include_str!("../lang/lang.ja.ini");
 const FR_INI: &str = include_str!("../lang/lang.fr.ini");
 const DE_INI: &str = include_str!("../lang/lang.de.ini");
+const RU_INI: &str = include_str!("../lang/lang.ru.ini");
 
 static TABLE: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
 static FACE_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
@@ -182,6 +183,7 @@ fn embedded(code: &str) -> Option<&'static str> {
         "ja" => Some(JA_INI),
         "fr" => Some(FR_INI),
         "de" => Some(DE_INI),
+        "ru" => Some(RU_INI),
         _ => None,
     }
 }
@@ -218,7 +220,7 @@ fn code_from_filename(name: &str) -> Option<String> {
 /// Bundled codes are always offered, even before the files are written out.
 pub(crate) fn available_codes() -> Vec<String> {
     let mut set = std::collections::BTreeSet::new();
-    for code in ["de", "fr", "ja", "ko"] {
+    for code in ["de", "fr", "ja", "ko", "ru"] {
         set.insert((*code).to_string());
     }
     if let Ok(rd) = std::fs::read_dir(lang_dir()) {
@@ -405,7 +407,7 @@ fn choose_face(code: &str, meta_font: &str) -> &'static str {
     }
 }
 
-/// Write the four bundled files when `bundled.ver` is missing or not this version,
+/// Write the bundled files when `bundled.ver` is missing or not this version,
 /// or when a bundled file no longer matches the copy compiled into this exe.
 /// `*.user.ini` and any other `lang.*.ini` are left as they are.
 pub(crate) fn install_languages() {
@@ -417,7 +419,7 @@ pub(crate) fn install_into(cfg: &Path) {
     let _ = std::fs::create_dir_all(&dir);
     let stamp = dir.join("bundled.ver");
     let ver = env!("CARGO_PKG_VERSION");
-    let files = [("lang.ko.ini", KO_INI), ("lang.ja.ini", JA_INI), ("lang.fr.ini", FR_INI), ("lang.de.ini", DE_INI)];
+    let files = [("lang.ko.ini", KO_INI), ("lang.ja.ini", JA_INI), ("lang.fr.ini", FR_INI), ("lang.de.ini", DE_INI), ("lang.ru.ini", RU_INI)];
     let stamp_ok = std::fs::read_to_string(&stamp).ok().as_deref().map(str::trim) == Some(ver);
     let files_ok = stamp_ok
         && files.iter().all(|(name, text)| std::fs::read_to_string(dir.join(name)).ok().as_deref() == Some(*text));
@@ -466,8 +468,14 @@ unsafe fn locale_info(lcid: u32, kind: u32) -> Option<String> {
 fn auto_code() -> String {
     let codes = available_codes();
     let (primary, full) = windows_iso();
+    pick_auto_code(&codes, &primary, full.as_deref())
+}
+
+/// Match a Windows UI language to a bundled or installed code. Full locale first, then the ISO 639 name.
+/// Russian (`LANG_RUSSIAN`, 0x19) reports ISO `ru`, so Auto selects `ru` when that file is offered.
+fn pick_auto_code(codes: &[String], primary: &str, full: Option<&str>) -> String {
     if let Some(full) = full {
-        if let Some(hit) = codes.iter().find(|c| c.eq_ignore_ascii_case(&full)) {
+        if let Some(hit) = codes.iter().find(|c| c.eq_ignore_ascii_case(full)) {
             return hit.clone();
         }
     }
@@ -548,8 +556,11 @@ mod tests {
         assert_eq!(Lang::from_ini("nope"), Lang::Auto);
         assert_eq!(Lang::from_ini(""), Lang::Auto);
         assert!(matches!(Lang::from_ini("fr"), Lang::Other(_)));
+        assert!(matches!(Lang::from_ini("ru"), Lang::Other(_)));
         assert!(matches!(Lang::from_ini("pt-br"), Lang::Other(_)));
         assert_eq!(Lang::from_ini("fr").ini(), "fr");
+        assert_eq!(Lang::from_ini("ru").ini(), "ru");
+        assert_eq!(Lang::from_ini("ru").resolve(), 0);
         assert_eq!(Lang::En.ini(), "en");
         assert_eq!(Lang::from_ini("fr").resolve(), 0);
         assert_eq!(Lang::Ko.resolve(), 1);
@@ -581,7 +592,7 @@ mod tests {
     fn collapse_all_is_translated_beside_expand_all() {
         assert_eq!(EN[Key::FavExpandAll as usize], "Expand all");
         assert_eq!(EN[Key::FavCollapseAll as usize], "Collapse all");
-        let expect = [("ko", KO_INI, "모두 닫기"), ("ja", JA_INI, "すべて閉じる"), ("fr", FR_INI, "Tout réduire"), ("de", DE_INI, "Alle zuklappen")];
+        let expect = [("ko", KO_INI, "모두 닫기"), ("ja", JA_INI, "すべて閉じる"), ("fr", FR_INI, "Tout réduire"), ("de", DE_INI, "Alle zuklappen"), ("ru", RU_INI, "Свернуть всё")];
         for (code, text, collapse) in expect {
             let (_, map) = parse_ini(text);
             assert_eq!(map["fav_collapse_all"], collapse, "{code}");
@@ -600,6 +611,7 @@ mod tests {
             ("ja", JA_INI, "ドラッグ: ペインを移動 / Ctrl+ドラッグ: タブをコピー / 右クリック: メニュー / ダブルクリック: このペインを最大化"),
             ("fr", FR_INI, "Glisser : déplacer le panneau / Ctrl+glisser : copier l'onglet / Clic droit : menu / Double-clic : agrandir ce panneau"),
             ("de", DE_INI, "Ziehen: Bereich verschieben / Strg+Ziehen: Registerkarte kopieren / Rechtsklick: Menü / Doppelklick: Diesen Bereich maximieren"),
+            ("ru", RU_INI, "Перетаскивание: переместить панель / Ctrl+перетаскивание: копировать вкладку / Правый щелчок: меню / Двойной щелчок: Развернуть эту панель"),
         ];
         for (code, text, tip) in expect {
             let (_, map) = parse_ini(text);
@@ -618,6 +630,7 @@ mod tests {
                     ("ja", "ドラッグ: ペインを移動 / Ctrl+ドラッグ: タブをコピー / 右クリック: メニュー / ダブルクリック: 元のレイアウトに戻す"),
                     ("fr", "Glisser : déplacer le panneau / Ctrl+glisser : copier l'onglet / Clic droit : menu / Double-clic : restaurer la disposition"),
                     ("de", "Ziehen: Bereich verschieben / Strg+Ziehen: Registerkarte kopieren / Rechtsklick: Menü / Doppelklick: Layout wiederherstellen"),
+                    ("ru", "Перетаскивание: переместить панель / Ctrl+перетаскивание: копировать вкладку / Правый щелчок: меню / Двойной щелчок: Восстановить макет"),
                 ],
             ),
             (
@@ -628,6 +641,7 @@ mod tests {
                     ("ja", "このペインを最大化"),
                     ("fr", "Agrandir ce panneau"),
                     ("de", "Diesen Bereich maximieren"),
+                    ("ru", "Развернуть эту панель"),
                 ],
             ),
             (
@@ -638,10 +652,11 @@ mod tests {
                     ("ja", "元のレイアウトに戻す"),
                     ("fr", "Restaurer la disposition"),
                     ("de", "Layout wiederherstellen"),
+                    ("ru", "Восстановить макет"),
                 ],
             ),
         ];
-        let files = [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI)];
+        let files = [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI), ("ru", RU_INI)];
         for (id, en, expect) in cases {
             let pos = KEY_ID.iter().position(|k| *k == id).unwrap_or_else(|| panic!("missing {id}"));
             assert_eq!(EN[pos], en);
@@ -655,7 +670,7 @@ mod tests {
 
     #[test]
     fn bundled_files_cover_every_key_and_no_unknown_keys() {
-        for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI)] {
+        for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI), ("ru", RU_INI)] {
             let (meta, map) = parse_ini(text);
             assert!(!meta.name.is_empty(), "{code}");
             if code == "ko" {
@@ -679,6 +694,7 @@ mod tests {
                 "ja" => "閉じる",
                 "fr" => "Fermer",
                 "de" => "Schließen",
+                "ru" => "Закрыть",
                 _ => "",
             });
         }
@@ -732,6 +748,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(lang.join("lang.es.ini")).unwrap(), "name = Español\nclose = Hola\n");
         assert!(std::fs::read_to_string(lang.join("lang.fr.ini")).unwrap().contains("name = Français"));
         assert!(std::fs::read_to_string(lang.join("lang.de.ini")).unwrap().contains("name = Deutsch"));
+        assert!(std::fs::read_to_string(lang.join("lang.ru.ini")).unwrap().contains("name = Русский"));
         assert!(std::fs::read_to_string(lang.join("lang.ja.ini")).unwrap().contains("font = Yu Gothic UI"));
         assert_eq!(std::fs::read_to_string(lang.join("bundled.ver")).unwrap().trim(), env!("CARGO_PKG_VERSION"));
 
@@ -756,7 +773,7 @@ mod tests {
             "could_not_change_default_folder_app",
             "open_github",
         ];
-        for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI)] {
+        for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI), ("ru", RU_INI)] {
             let (_, map) = parse_ini(text);
             for id in ids {
                 assert!(map.get(id).map(|s| !s.is_empty()).unwrap_or(false), "{code} missing {id}");
@@ -802,7 +819,7 @@ mod tests {
     fn update_fail_reason_keeps_the_placeholder() {
         assert!(EN[Key::UpdateFailReason as usize].contains("{reason}"));
         assert!(EN[Key::UpdateFailReason as usize].starts_with("Reason:"));
-        for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI)] {
+        for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI), ("ru", RU_INI)] {
             let (_, map) = parse_ini(text);
             let v = &map["update_fail_reason"];
             assert!(v.contains("{reason}"), "{code} {v}");
@@ -830,7 +847,7 @@ mod tests {
         for id in ids {
             let i = KEY_ID.iter().position(|k| *k == id).unwrap();
             assert!(clean(EN[i]), "en {id}: {}", EN[i]);
-            for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI)] {
+            for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI), ("ru", RU_INI)] {
                 let (_, map) = parse_ini(text);
                 let v = &map[id];
                 assert!(clean(v), "{code} {id}: {v}");
@@ -839,7 +856,7 @@ mod tests {
         let help_i = KEY_ID.iter().position(|k| *k == "help_online_f1").unwrap();
         assert!(EN[help_i].contains("F1"));
         assert!(!EN[help_i].to_ascii_lowercase().contains("online"), "{}", EN[help_i]);
-        for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI)] {
+        for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI), ("ru", RU_INI)] {
             let (_, map) = parse_ini(text);
             let v = &map["help_online_f1"];
             let l = v.to_ascii_lowercase();
@@ -878,7 +895,7 @@ mod tests {
             let i = KEY_ID.iter().position(|k| *k == id).unwrap();
             assert_eq!(EN[i], title);
             assert!(clean(EN[i]), "{title}");
-            for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI)] {
+            for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI), ("ru", RU_INI)] {
                 let (_, map) = parse_ini(text);
                 let v = &map[id];
                 assert!(!v.is_empty() && !v.contains('\n'), "{code} {id}: {v}");
@@ -892,7 +909,7 @@ mod tests {
             assert!(clean(EN[i]), "{id}");
             all.push_str(&EN[i].to_ascii_lowercase());
             all.push('\n');
-            for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI)] {
+            for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI), ("ru", RU_INI)] {
                 let (_, map) = parse_ini(text);
                 let v = &map[id];
                 assert!(v.contains('\n'), "{code} {id}");
@@ -913,8 +930,8 @@ mod tests {
     fn settings_help_says_you_can_check_for_updates() {
         let i = KEY_ID.iter().position(|k| *k == "help_body_settings").unwrap();
         assert!(EN[i].contains("Check for updates"), "{}", EN[i]);
-        let needles = [("ja", "更新を確認"), ("ko", "업데이트 확인"), ("fr", "Rechercher les mises à jour"), ("de", "Nach Aktualisierungen suchen")];
-        for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI)] {
+        let needles = [("ja", "更新を確認"), ("ko", "업데이트 확인"), ("fr", "Rechercher les mises à jour"), ("de", "Nach Aktualisierungen suchen"), ("ru", "Проверить обновления")];
+        for (code, text) in [("ko", KO_INI), ("ja", JA_INI), ("fr", FR_INI), ("de", DE_INI), ("ru", RU_INI)] {
             let (_, map) = parse_ini(text);
             let v = &map["help_body_settings"];
             let needle = needles.iter().find(|(c, _)| *c == code).unwrap().1;
@@ -936,5 +953,146 @@ mod tests {
             }
             assert!(!value.contains("이름 변경"), "{key} still says 이름 변경");
         }
+    }
+
+    fn ini_keys(text: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut in_text = false;
+        for line in text.lines() {
+            if line.trim() == "[text]" {
+                in_text = true;
+                continue;
+            }
+            if in_text {
+                if let Some((k, _)) = line.split_once('=') {
+                    let key = k.trim();
+                    if !key.is_empty() && !key.starts_with('#') {
+                        keys.push(key.to_string());
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    fn placeholders(s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                if let Some(end) = s[i + 1..].find('}') {
+                    out.push(s[i..=i + 1 + end].to_string());
+                    i += end + 2;
+                    continue;
+                }
+            }
+            if bytes[i] == b'%' {
+                let rest = &s[i + 1..];
+                if rest.starts_with("APPDATA%") {
+                    out.push("%APPDATA%".into());
+                    i += 9;
+                    continue;
+                }
+                if rest.starts_with('s') || rest.starts_with('d') {
+                    out.push(s[i..i + 2].to_string());
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        out.sort();
+        out
+    }
+
+    fn has_cyrillic(s: &str) -> bool {
+        s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+    }
+
+    #[test]
+    fn russian_file_matches_english_keys_placeholders_and_newlines() {
+        let (meta, ru) = parse_ini(RU_INI);
+        assert_eq!(meta.name, "Русский");
+        assert!(meta.font.is_empty());
+        let (_, ko) = parse_ini(KO_INI);
+        let (_, ja) = parse_ini(JA_INI);
+        let (_, de) = parse_ini(DE_INI);
+        let (_, fr) = parse_ini(FR_INI);
+        assert_eq!(ru.len(), KEY_COUNT);
+        for id in KEY_ID {
+            assert!(ru.contains_key(id), "missing {id} in ru");
+            assert_eq!(ru.contains_key(id), ko.contains_key(id), "{id}");
+            assert!(ja.contains_key(id) && de.contains_key(id) && fr.contains_key(id), "{id}");
+        }
+        for key in ru.keys() {
+            assert!(KEY_ID.contains(&key.as_str()), "unknown {key} in ru");
+        }
+        assert_eq!(ini_keys(RU_INI), ini_keys(DE_INI));
+        let technical = [
+            "blank",
+            "everything",
+            "grid_even",
+            "https",
+            "json",
+            "maguro",
+            "readme_md",
+            "vendor_7zip",
+            "vendor_bandizip",
+            "vendor_honeyview",
+            "vendor_lockhunter",
+            "vendor_synology",
+            "vendor_tgit",
+            "vendor_tsvn",
+            "vendor_winmerge",
+            "vendor_winrar",
+            "windows_script_host",
+            "file_in_use_holder",
+            "excel_tidy_skipped_error",
+            "watch_notify",
+            "exif_iso",
+            "kind_url",
+            "kind_rdp",
+            "ctx_windows_defender",
+            "preview_url",
+        ];
+        for (i, id) in KEY_ID.iter().enumerate() {
+            let en = EN[i];
+            let value = &ru[*id];
+            if *id != "blank" {
+                assert!(!value.is_empty(), "{id}");
+            } else {
+                assert!(value.is_empty());
+            }
+            assert_eq!(placeholders(en), placeholders(value), "{id}: {en:?} vs {value:?}");
+            assert_eq!(en.matches('\n').count(), value.matches('\n').count(), "{id}");
+            assert_eq!(en.matches('\t').count(), value.matches('\t').count(), "{id}");
+            if !technical.contains(id) {
+                assert!(has_cyrillic(value), "{id} has no Cyrillic: {value}");
+            }
+        }
+        assert_eq!(ru["native_list"], "Новый список файлов (бета)");
+        assert_eq!(ru["view_details"], "Таблица");
+        assert_eq!(ru["open_in_explorer"], "Открыть в Проводнике");
+        assert_eq!(ru["rename"], "Переименовать");
+        assert_eq!(ru["rename_2"], ru["rename"]);
+        assert_eq!(ru["close"], "Закрыть");
+    }
+
+    #[test]
+    fn russian_is_bundled_selectable_and_chosen_for_a_russian_windows_ui() {
+        assert!(available_codes().iter().any(|c| c == "ru"));
+        assert_eq!(embedded("ru"), Some(RU_INI));
+        assert_eq!(language_name("ru"), "Русский");
+        assert!(language_choices().iter().any(|(lang, name)| lang.ini() == "ru" && name == "Русский"));
+        // LANG_RUSSIAN is 0x19. Windows reports that UI language as ISO "ru" / "ru-RU".
+        const LANG_RUSSIAN: u16 = 0x19;
+        assert_eq!(LANG_RUSSIAN, 0x19);
+        let codes: Vec<String> = ["de", "fr", "ja", "ko", "ru"].into_iter().map(str::to_string).collect();
+        assert_eq!(pick_auto_code(&codes, "ru", Some("ru-ru")), "ru");
+        assert_eq!(pick_auto_code(&codes, "ru", Some("ru")), "ru");
+        assert_eq!(pick_auto_code(&codes, "ru", None), "ru");
+        assert_eq!(pick_auto_code(&codes, "en", Some("en-us")), "en");
+        assert_eq!(Lang::from_ini("ru").ini(), "ru");
     }
 }

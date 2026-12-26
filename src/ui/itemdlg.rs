@@ -20,7 +20,7 @@ use crate::shell::{forget_hosts, stage_secret};
 
 use super::{
     body_font, bold_ui_font, buffered, color_field_edit, draw_fav_icon, field_edit_rect, icon_font, paint_button, paint_card_fill, paint_check, paint_field, paint_label, paint_leaf_icon, paint_meta,
-    paint_segment_group, paint_window, pal, segment_row, segment_widths, shell_icon, style_popup_chrome, text, visual_from_pointer, wrap_text, ButtonKind, FocusRing, SegmentCell,
+    paint_segment_group, paint_window, pal, segment_need_px, segment_row, segment_widths, shell_icon, style_popup_chrome, text, visual_from_pointer, wrap_text, ButtonKind, FocusRing, SegmentCell,
     BTN_GAP, BTN_H_FOOTER, BTN_MIN_W, FIELD_H, FIELD_PAD_X,
     FONT_PX, PAD_BODY_X, PAD_BODY_Y, SPACE_4, SPACE_8, px,
 };
@@ -58,6 +58,8 @@ const HIT_ICON_LIST: i32 = 33;
 const HIT_CLOSE: i32 = 34;
 /// Side of the icon preview, DIP. It shares the automatic / custom row.
 const ICON_PREVIEW_DIP: i32 = 32;
+/// Default client width, DIP. Long kind labels can widen the dialog past this.
+const ITEM_DLG_W_DIP: i32 = 520;
 
 static EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
 
@@ -167,7 +169,7 @@ pub(crate) unsafe fn open_item_dialog(owner: HWND, parent: &[usize], edit: Optio
         dlg.show_clear = node.item.as_ref().is_some_and(|i| i.has_password);
     }
     ensure_class();
-    let client_w = sc(dpi, 520);
+    let client_w = item_dialog_client_w(dpi);
     let client_h = form_geom(dpi, client_w, dlg.kind, dlg.custom_icon, dlg.show_clear).height;
     let (w, h) = outer_size(client_w, client_h, dpi);
     let (x, y) = center_on(owner, w, h);
@@ -286,6 +288,14 @@ unsafe fn fill_edits(ptr: *mut Dlg, node: &crate::FavNode) {
 
 fn set_text(h: HWND, s: &str) {
     unsafe { _ = SetWindowTextW(h, &HSTRING::from(s)); }
+}
+
+/// Client width that keeps every kind label on the segment row. At least [`ITEM_DLG_W_DIP`].
+fn item_dialog_client_w(dpi: i32) -> i32 {
+    let labels: Vec<&str> = KINDS.iter().map(|k| tr(k.label())).collect();
+    let need: i32 = labels.iter().map(|s| segment_need_px(s, dpi)).sum();
+    let pad = sc(dpi, PAD_BODY_X).saturating_mul(2);
+    need.saturating_add(pad).max(sc(dpi, ITEM_DLG_W_DIP))
 }
 
 pub(crate) fn form_geom(dpi: i32, width: i32, kind: ItemKind, custom_icon: bool, show_clear: bool) -> Geom {
@@ -793,7 +803,7 @@ unsafe fn fit_window(h: HWND) {
     let Some(v) = view(h) else { return };
     let mut rc = RECT::default();
     let _ = GetClientRect(h, &mut rc);
-    let width = (rc.right - rc.left).max(sc((*v).dpi, 520));
+    let width = (rc.right - rc.left).max(item_dialog_client_w((*v).dpi));
     let want = form_geom((*v).dpi, width, (*v).kind, (*v).custom_icon, (*v).show_clear).height;
     if (rc.bottom - rc.top - want).abs() < 2 {
         place_edits(h);

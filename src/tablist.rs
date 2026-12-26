@@ -2648,11 +2648,14 @@ mod tests {
     fn footer_names_f2_in_korean_and_japanese() {
         let ko = ini_value(include_str!("../lang/lang.ko.ini"), "tab_list_keys");
         let ja = ini_value(include_str!("../lang/lang.ja.ini"), "tab_list_keys");
+        let ru = ini_value(include_str!("../lang/lang.ru.ini"), "tab_list_keys");
         assert!(ko.contains("{F2}"), "{ko}");
         assert!(ko.contains("이름 바꾸기"), "{ko}");
         assert!(ja.contains("{F2}"), "{ja}");
         assert!(ja.contains("名前の変更"), "{ja}");
-        for line in [&ko, &ja] {
+        assert!(ru.contains("{F2}"), "{ru}");
+        assert!(ru.contains("переименовать"), "{ru}");
+        for line in [&ko, &ja, &ru] {
             assert!(kbd_segs(line).iter().any(|seg| matches!(seg, KbdSeg::Key(k) if k == "F2")), "{line}");
         }
     }
