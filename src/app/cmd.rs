@@ -448,7 +448,12 @@ pub(crate) unsafe fn key(m: &MSG) -> bool {
         return true;
     }
     let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
-    let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+    let posted = crate::keys::posted_mods();
+    let (ctrl, shift, alt) = (
+        crate::keys::chord_mod(down(VK_CONTROL), posted.0),
+        crate::keys::chord_mod(down(VK_SHIFT), posted.1),
+        crate::keys::chord_mod(down(VK_MENU), posted.2),
+    );
     let win = down(VK_LWIN) || down(VK_RWIN);
     // One press of app.front / dialog.jump / clip.open runs once.
     // Registered: WM_HOTKEY owns it, so this keydown is eaten in every branch below.
@@ -1319,6 +1324,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             // A posted harness key is marked here, before the window proc runs.
             // Unset harness: one relaxed load, then the key path is unchanged.
             crate::harness::note_posted_key(m.hwnd, vk);
+            crate::keys::note_posted_mod(vk, true);
             if vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0 {
                 refresh_pane_drag();
             }
@@ -1350,6 +1356,7 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
         }
         WM_KEYUP | WM_SYSKEYUP => {
             let vk = m.wParam.0 as u16;
+            crate::keys::note_posted_mod(vk, false);
             if vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0 {
                 // The switch may have focused the view while Shift was still down.
                 // DirectUI then leaves the column header with the keys. Pin the

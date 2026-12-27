@@ -3,9 +3,36 @@
 // Chords are "Ctrl+Shift+T". A digit-range command stores "Ctrl+1 … Ctrl+9"
 // and matches 1 through 9 with those modifiers.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use serde_json::{Map, Value};
+
+thread_local! {
+    /// Posted harness keys do not update `GetKeyState`. The key-down and key-up
+    /// messages themselves are the record, until the matching key-up.
+    static POSTED_CTRL: Cell<bool> = const { Cell::new(false) };
+    static POSTED_SHIFT: Cell<bool> = const { Cell::new(false) };
+    static POSTED_ALT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Remember a modifier whose key-down or key-up was posted rather than typed.
+pub(crate) fn note_posted_mod(vk: u16, down: bool) {
+    match vk {
+        0x11 | 0xA2 | 0xA3 => POSTED_CTRL.with(|cell| cell.set(down)),
+        0x10 | 0xA0 | 0xA1 => POSTED_SHIFT.with(|cell| cell.set(down)),
+        0x12 | 0xA4 | 0xA5 => POSTED_ALT.with(|cell| cell.set(down)),
+        _ => {}
+    }
+}
+
+pub(crate) fn posted_mods() -> (bool, bool, bool) {
+    (POSTED_CTRL.with(|cell| cell.get()), POSTED_SHIFT.with(|cell| cell.get()), POSTED_ALT.with(|cell| cell.get()))
+}
+
+/// A modifier counts when the keyboard state says so, or when a posted press is still held.
+pub(crate) fn chord_mod(key_state: bool, posted: bool) -> bool {
+    key_state || posted
+}
 
 use crate::tr;
 
@@ -814,6 +841,33 @@ mod tests {
 
     fn fresh() {
         load_bindings(&Map::new());
+        note_posted_mod(0x11, false);
+        note_posted_mod(0x10, false);
+        note_posted_mod(0x12, false);
+    }
+
+    #[test]
+    fn posted_modifiers_count_when_get_key_state_does_not() {
+        fresh();
+        assert!(!chord_mod(false, false));
+        assert!(chord_mod(true, false));
+        assert!(chord_mod(false, true));
+        note_posted_mod(0x11, true);
+        note_posted_mod(0x12, true);
+        assert_eq!(posted_mods(), (true, false, true));
+        assert!(chord_mod(false, posted_mods().0), "posted Ctrl+A");
+        assert!(chord_mod(false, posted_mods().2), "posted Alt+Left");
+        assert_eq!(lookup(0x25, false, false, chord_mod(false, posted_mods().2), false).map(id_of), Some("nav.back"));
+        assert_eq!(lookup(0x41, chord_mod(false, posted_mods().0), false, false, false).map(id_of), None, "Ctrl+A is the list, not the shortcut table");
+        note_posted_mod(0x11, false);
+        note_posted_mod(0x12, false);
+        assert_eq!(posted_mods(), (false, false, false));
+        note_posted_mod(0xA2, true);
+        note_posted_mod(0xA4, true);
+        assert_eq!(posted_mods(), (true, false, true));
+        note_posted_mod(0xA2, false);
+        note_posted_mod(0xA4, false);
+        assert_eq!(posted_mods(), (false, false, false));
     }
 
     #[test]

@@ -1043,6 +1043,32 @@ pub(crate) fn clamp_scroll(y: i32, content: i32, body: i32) -> i32 {
     y.clamp(0, max)
 }
 
+/// Visible listing indexes after a group change.
+/// `flat` is the folders-first filtered sort. A grouped spec uses `grouped_items`.
+/// Clearing the group (`spec.key == None`) returns `flat`, so folders stay first.
+pub(crate) fn rows_after_group(flat: &[u32], spec: GroupSpec, grouped_items: &[u32]) -> Vec<u32> {
+    if spec.grouped() {
+        grouped_items.to_vec()
+    } else {
+        flat.to_vec()
+    }
+}
+
+/// True when every folder sits above every file. An empty list is already in order.
+pub(crate) fn folders_lead(rows: &[u32], is_folder: impl Fn(u32) -> bool) -> bool {
+    let mut seen_file = false;
+    for &id in rows {
+        if is_folder(id) {
+            if seen_file {
+                return false;
+            }
+        } else {
+            seen_file = true;
+        }
+    }
+    true
+}
+
 /// Build groups from `order`. `key_of` is called once per item. `label_of` once per distinct type token.
 pub(crate) fn partition(order: &[u32], spec: GroupSpec, mut key_of: impl FnMut(u32) -> SlotKey, mut label_of: impl FnMut(u32) -> String) -> (Vec<u32>, Vec<Band>) {
     if !spec.grouped() || order.is_empty() {
@@ -1641,6 +1667,51 @@ mod tests {
         assert_eq!(parse_spec("size-desc"), Some(spec(GroupKey::Size, GroupDir::Desc)));
         assert_eq!(parse_spec("date-modified"), Some(spec(GroupKey::Date, GroupDir::Asc)));
         assert_eq!(parse_spec("none"), Some(spec(GroupKey::None, GroupDir::Asc)));
+    }
+
+    #[test]
+    fn clearing_any_group_restores_the_folders_first_flat_order() {
+        // Folders 0 and 1, then files 2..=5. Type grouping puts the files first
+        // when their labels sort before "File folder".
+        let flat = [0u32, 1, 2, 3, 4, 5];
+        let folder = |id: u32| id < 2;
+        assert!(folders_lead(&flat, folder));
+        let keys = [
+            SlotKey::Type(9),
+            SlotKey::Type(9),
+            SlotKey::Type(1),
+            SlotKey::Type(1),
+            SlotKey::Type(2),
+            SlotKey::Type(3),
+        ];
+        let labels = |token: u32| match token {
+            1 => "TXT".into(),
+            2 => "ZIP".into(),
+            3 => "BIN".into(),
+            _ => "File folder".into(),
+        };
+        for key in [GroupKey::Type, GroupKey::Name, GroupKey::Date, GroupKey::Size] {
+            let (grouped, _) = partition(&flat, spec(key, GroupDir::Asc), |index| {
+                match key {
+                    GroupKey::Type => keys[index as usize],
+                    GroupKey::Name => SlotKey::Name(name_bucket(if index < 2 { 'a' } else { 'z' })),
+                    GroupKey::Date => SlotKey::Date(if index < 2 { DateBucket::LongAgo } else { DateBucket::Today }),
+                    GroupKey::Size => SlotKey::Size(if folder(index) { SizeBucket::Unspecified } else { SizeBucket::Tiny }),
+                    GroupKey::None => SlotKey::Type(0),
+                }
+            }, labels);
+            if key == GroupKey::Type {
+                assert!(!folders_lead(&grouped, folder), "type groups can put files above folders");
+                assert!(grouped.first().copied().is_some_and(|id| !folder(id)));
+            }
+            let cleared = rows_after_group(&flat, spec(GroupKey::None, GroupDir::Asc), &grouped);
+            assert_eq!(cleared, flat, "{key:?} -> none");
+            assert!(folders_lead(&cleared, folder), "{key:?} -> none keeps folders first");
+            let kept = rows_after_group(&flat, spec(key, GroupDir::Asc), &grouped);
+            assert_eq!(kept, grouped);
+        }
+        assert_eq!(rows_after_group(&flat, spec(GroupKey::None, GroupDir::Asc), &[]), flat);
+        assert!(folders_lead(&[], folder));
     }
 
     #[test]

@@ -1297,9 +1297,10 @@ pub(crate) unsafe fn on_key(msg: &crate::imports::MSG) -> bool {
     EAT_CHAR.with(|cell| cell.set(false));
     note_mod(vk, true);
     let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
-    let ctrl = down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get());
-    let alt = alt_is_down(msg.lParam.0);
-    let shift = down(VK_SHIFT.0) || KEY_SHIFT.with(|cell| cell.get());
+    let posted = crate::keys::posted_mods();
+    let ctrl = crate::keys::chord_mod(down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get()), posted.0);
+    let alt = alt_is_down(msg.lParam.0) || posted.2;
+    let shift = crate::keys::chord_mod(down(VK_SHIFT.0) || KEY_SHIFT.with(|cell| cell.get()), posted.1);
     let repeat = msg.lParam.0 & (1 << 30) != 0;
     dispatch_key(msg.hwnd, vk, ctrl, alt, shift, repeat)
 }
@@ -1333,6 +1334,23 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
         return true;
     }
     if undo_chord(hwnd, vk, ctrl, alt, shift) {
+        return true;
+    }
+    // Alt+Left / Alt+Right stay history even when the press was posted, so
+    // `GetKeyState` never saw Alt. A failed native pop leaves the key for the app.
+    if let Some(dir) = super::keys::history_move(vk, ctrl, alt, shift) {
+        if !repeat {
+            let moved = with_state(hwnd, |st| st.pane).is_some_and(|pane| unsafe {
+                match dir {
+                    super::keys::HistoryMove::Back => go_back(pane),
+                    super::keys::HistoryMove::Forward => go_forward(pane),
+                }
+            });
+            if moved {
+                return true;
+            }
+            return false;
+        }
         return true;
     }
     if !super::keys::eat_keydown(vk, ctrl, alt, shift, icon, banding) {
@@ -1375,7 +1393,8 @@ fn dispatch_key(hwnd: HWND, vk: u16, ctrl: bool, alt: bool, shift: bool, repeat:
         }
         return true;
     }
-    if ctrl && !alt && !shift && key == VK_A {
+    if super::keys::wants_select_all(vk, ctrl, alt, shift) {
+        eat_char();
         if route::route(Gesture::SelectAll) == Route::Handle && !repeat {
             select_all(hwnd);
         }
@@ -2223,6 +2242,8 @@ pub(crate) fn apply_folder_view(pane: usize, mode: i32, icon: i32, columns: Opti
         }
         if let Some(text) = group {
             snap::assign_group(&mut st.group, &mut st.group_echo, text);
+            let focus = st.rows.get(st.focus).copied();
+            apply_group(st, focus);
         }
     });
     if let Some(mode) = place.filter(|_| !unchanged) {
@@ -2594,10 +2615,12 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 return LRESULT(0);
             }
             let down = |key: u16| GetKeyState(key as i32) < 0;
+            let posted = crate::keys::posted_mods();
             let repeat = lp.0 & (1 << 30) != 0;
-            let ctrl = down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get());
-            let shift = down(VK_SHIFT.0) || KEY_SHIFT.with(|cell| cell.get());
-            if !dispatch_key(hwnd, vk, ctrl, down(VK_MENU.0), shift, repeat) {
+            let ctrl = crate::keys::chord_mod(down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get()), posted.0);
+            let shift = crate::keys::chord_mod(down(VK_SHIFT.0) || KEY_SHIFT.with(|cell| cell.get()), posted.1);
+            let alt = alt_is_down(lp.0) || posted.2;
+            if !dispatch_key(hwnd, vk, ctrl, alt, shift, repeat) {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             LRESULT(0)
@@ -2608,7 +2631,23 @@ unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_SYSKEYDOWN => {
             interrupt_rename(hwnd, super::rename_click::Interrupt::KeyPressed);
-            DefWindowProcW(hwnd, msg, wp, lp)
+            IME_SKIP.with(|cell| cell.set(0));
+            EAT_CHAR.with(|cell| cell.set(false));
+            let vk = wp.0 as u16;
+            note_mod(vk, true);
+            if crate::menu_is_open() {
+                return LRESULT(0);
+            }
+            let down = |key: u16| GetKeyState(key as i32) < 0;
+            let posted = crate::keys::posted_mods();
+            let repeat = lp.0 & (1 << 30) != 0;
+            let ctrl = crate::keys::chord_mod(down(VK_CONTROL.0) || KEY_CTRL.with(|cell| cell.get()), posted.0);
+            let shift = crate::keys::chord_mod(down(VK_SHIFT.0) || KEY_SHIFT.with(|cell| cell.get()), posted.1);
+            let alt = alt_is_down(lp.0) || posted.2;
+            if !dispatch_key(hwnd, vk, ctrl, alt, shift, repeat) {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            LRESULT(0)
         }
         WM_CHAR | WM_IME_CHAR => {
             interrupt_rename(hwnd, super::rename_click::Interrupt::KeyPressed);
@@ -3520,8 +3559,17 @@ fn rebuild_rows(st: &mut State) {
 }
 
 /// Group the flat filtered order. A second call starts from that order again, not from the grouped rows.
+/// Clearing the group restores that same folders-first order; the grouped rows are not kept.
 fn apply_group(st: &mut State, focus_id: Option<u32>) {
     if !st.group.grouped() {
+        let restored = st.model.as_ref().map(|model| {
+            let listing = model.listing();
+            let flat = shown_rows(|index| listing.items().get(index as usize).map(|item| item.attrs), model.view(), st.hidden);
+            group::rows_after_group(&flat, st.group, &[])
+        });
+        if let Some(rows) = restored {
+            st.rows = rows;
+        }
         st.flow = Flow::clear();
         st.scroll_y = 0;
         st.layout_epoch = st.layout_epoch.wrapping_add(1);
@@ -5303,6 +5351,28 @@ fn name_edit_rect(hwnd: HWND, st: &State, view: usize, text_w: i32) -> Option<(i
 }
 
 fn dismiss_rename(commit: bool) {
+    let (edit, path) = {
+        let guard = RENAME.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(rename) = guard.as_ref() else { return };
+        if rename.closing {
+            return;
+        }
+        (HWND(rename.edit as *mut _), rename.path.clone())
+    };
+    if commit {
+        let text = edit_text(edit);
+        let current = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        match super::rename_chars::commit_decision(&text, current) {
+            super::rename_chars::Commit::Reject => {
+                // Keep the edit open. Do not strip the invalid characters and save.
+                reject_and_tip(edit);
+                unsafe { let _ = SetFocus(Some(edit)); }
+                return;
+            }
+            super::rename_chars::Commit::Close => {}
+            super::rename_chars::Commit::Apply => {}
+        }
+    }
     let edit = {
         let mut guard = RENAME.lock().unwrap_or_else(|err| err.into_inner());
         let Some(rename) = guard.as_mut() else { return };
@@ -5329,10 +5399,7 @@ fn dismiss_rename(commit: bool) {
     }
     let name = text.trim();
     let current = std::path::Path::new(&rename.path).file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if name.is_empty() || name == current || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-        if !name.is_empty() && name != current {
-            unsafe { let _ = MessageBeep(MB_ICONWARNING); }
-        }
+    if super::rename_chars::commit_decision(name, current) != super::rename_chars::Commit::Apply {
         return;
     }
     unsafe { let _ = crate::run_rename_one(&rename.path, name, HWND(rename.list as *mut _)); }
@@ -5582,13 +5649,13 @@ fn hide_rename_tip(edit: HWND) {
 
 fn paste_into_rename(edit: HWND) {
     let Some(raw) = clipboard_text(edit) else { return };
-    let (clean, stripped) = super::rename_chars::strip_invalid(&raw);
-    if stripped {
+    if super::rename_chars::has_invalid(&raw) || raw.chars().any(char::is_control) {
+        // Do not strip the invalid characters into the name. Warn and leave the text.
         reject_and_tip(edit);
-    } else {
-        hide_for(edit, super::rename_chars::TipInput::ValidChar);
+        return;
     }
-    let wide = wide_z(&clean);
+    hide_for(edit, super::rename_chars::TipInput::ValidChar);
+    let wide = wide_z(&raw);
     PASTE_INSERT.with(|cell| cell.set(true));
     unsafe {
         let _ = SendMessageW(edit, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(wide.as_ptr() as isize)));
@@ -5601,13 +5668,11 @@ fn replace_filtered(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
         return unsafe { DefSubclassProc(hwnd, EM_REPLACESEL, wp, lp) };
     }
     let raw = lpwstr(lp);
-    let (clean, stripped) = super::rename_chars::strip_invalid(&raw);
-    if !stripped {
-        return unsafe { DefSubclassProc(hwnd, EM_REPLACESEL, wp, lp) };
+    if raw.chars().any(super::rename_chars::is_paste_drop) {
+        reject_and_tip(hwnd);
+        return LRESULT(0);
     }
-    reject_and_tip(hwnd);
-    let wide = wide_z(&clean);
-    unsafe { DefSubclassProc(hwnd, EM_REPLACESEL, wp, LPARAM(wide.as_ptr() as isize)) }
+    unsafe { DefSubclassProc(hwnd, EM_REPLACESEL, wp, lp) }
 }
 
 fn wide_z(text: &str) -> Vec<u16> {
@@ -8287,6 +8352,16 @@ pub(crate) fn set_pane_group(pane: usize, spec: GroupSpec) -> bool {
                 let visual = st.flow.detail_row_of_item(st.focus).unwrap_or(0);
                 let gh = st.flow.detail_group_h(m.row_h);
                 st.top = st.flow.detail_reveal(visual, visual, detail_body(hwnd, st), m.row_h, gh);
+            }
+        }
+        if !st.grouped() {
+            if st.icon() {
+                let g = icon_geom(hwnd, st);
+                st.top = g.rows.reveal_item(st.focus, 0, g.body_h);
+            } else {
+                let m = metrics(st.dpi);
+                let page = page_rows((client_box(hwnd).map(|rc| rc.bottom - m.header_h).unwrap_or(0)).max(0), m.row_h);
+                st.top = st.focus.saturating_sub(page.saturating_sub(1));
             }
         }
         true

@@ -1164,15 +1164,15 @@ impl Renderer {
             // A details header, including the 32 DIP grouped one, centres them.
             let tall_icon = header.h as f32 >= 30.0 * scale && !frame.details_groups;
             let mid_y = if tall_icon { header.y as f32 + 17.0 * scale } else { header.y as f32 + header.h as f32 * 0.5 };
-            // The dark Explorer list shows the label alone, with no chevron and no rule.
+            // Light and dark both draw the collapse chevron. Dark keeps the rule off
+            // so the header stays a label plus the mark.
             let dark = self.colors.bg == crate::LIST_BG_DARK;
-            let mark = 10.0 * scale;
-            let left = frame.pad_x as f32 / 2.0;
+            let layout = super::open::group_header_layout(frame.pad_x, frame.dpi);
             let brush = self.sub.clone();
-            if !dark {
-                self.chevron(left, mid_y, mark, (1.6 * scale).max(1.25), header.collapsed, &brush);
+            if layout.chevron {
+                self.chevron(layout.chevron_left, mid_y, layout.mark, (1.6 * scale).max(1.25), header.collapsed, &brush);
             }
-            let text_left = if dark { left + 1.0 * scale } else { left + mark + (6.0 * scale).max(4.0) };
+            let text_left = layout.text_left;
             let right_edge = (frame.client_w as f32 - 8.0 * scale).max(text_left + 1.0);
             let half = 12.0 * scale;
             let rect = d2rect(text_left, mid_y - half, right_edge, mid_y + half);
