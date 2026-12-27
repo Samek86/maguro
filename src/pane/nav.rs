@@ -2650,7 +2650,7 @@ pub(crate) unsafe fn commit_pane_view(i: usize, mode: i32, icon: i32) {
             let _ = super::native::set_pane_mode(i, native);
             return;
         }
-        // List, tiles, and content are not drawn here. Hand the folder back to Explorer.
+        // Content is not drawn here. Hand the folder back to Explorer.
         app(|a| {
             if i < a.s.views.len() {
                 a.s.views[i] = (mode, icon);

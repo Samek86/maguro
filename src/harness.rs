@@ -1245,7 +1245,7 @@ fn view_reply(value: &Value) -> String {
     let pane = crate::active_pane();
     if !showing(pane) {
         let Some(native) = crate::pane::native::grid::parse(mode) else {
-            return fail("view mode must be details, small, medium, large, or extra");
+            return fail("view mode must be details, list, small, tiles, medium, large, or extra");
         };
         let (shell_mode, icon) = native.shell();
         unsafe { crate::commit_pane_view(pane, shell_mode, icon) };

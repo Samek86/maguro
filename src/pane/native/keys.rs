@@ -70,6 +70,8 @@ pub(crate) struct Geom {
     pub body_h: i32,
     /// Details item-row height. Group headers scale from this.
     pub row_h: i32,
+    /// List view: items fill down a column. `columns` is then items per column.
+    pub vertical: bool,
 }
 
 /// `true` when this keydown is list navigation. F2, copy, cut, paste, and
@@ -176,9 +178,27 @@ fn flat_step(focus: usize, count: usize, geom: Geom, step: Step, times: u32) -> 
     let mut top = geom.top;
     let paging = matches!(gstep, super::grid::Step::PageUp | super::grid::Step::PageDown);
     for _ in 0..times {
-        focus = super::grid::move_item(focus, top, count, columns, page, gstep);
+        focus = if geom.vertical {
+            super::grid::move_list_item(focus, top, count, columns, page, gstep)
+        } else {
+            super::grid::move_item(focus, top, count, columns, page, gstep)
+        };
         if paging {
-            top = super::grid::reveal_top(focus, top, count, columns, page);
+            top = if geom.vertical {
+                let down = columns;
+                let view = page;
+                let cols = count.div_ceil(down).max(1);
+                let focus_col = focus / down;
+                let mut top_col = (top / down).min(cols - 1);
+                if focus_col < top_col {
+                    top_col = focus_col;
+                } else if focus_col >= top_col.saturating_add(view) {
+                    top_col = focus_col + 1 - view;
+                }
+                top_col * down
+            } else {
+                super::grid::reveal_top(focus, top, count, columns, page)
+            };
         }
     }
     focus
@@ -192,35 +212,45 @@ fn grouped_step(flow: &Flow, focus: usize, geom: Geom, step: Step, times: u32) -
         Step::Home => first_item(flow).unwrap_or(focus),
         Step::End => last_item(flow).unwrap_or(focus),
         Step::Left => {
-            if geom.icon {
+            if geom.vertical {
+                grouped_list_step(flow, focus, geom, Step::Left, times)
+            } else if geom.icon {
                 backward_items(flow, focus, times)
             } else {
                 focus
             }
         }
         Step::Right => {
-            if geom.icon {
+            if geom.vertical {
+                grouped_list_step(flow, focus, geom, Step::Right, times)
+            } else if geom.icon {
                 forward_items(flow, focus, times)
             } else {
                 focus
             }
         }
         Step::Up => {
-            if geom.icon {
+            if geom.vertical {
+                grouped_list_step(flow, focus, geom, Step::Up, times)
+            } else if geom.icon {
                 icon_rows(flow, focus, -i64::from(times))
             } else {
                 backward_items(flow, focus, times)
             }
         }
         Step::Down => {
-            if geom.icon {
+            if geom.vertical {
+                grouped_list_step(flow, focus, geom, Step::Down, times)
+            } else if geom.icon {
                 icon_rows(flow, focus, i64::from(times))
             } else {
                 forward_items(flow, focus, times)
             }
         }
         Step::PageUp | Step::PageDown => {
-            if geom.icon {
+            if geom.vertical {
+                grouped_list_step(flow, focus, geom, step, times)
+            } else if geom.icon {
                 // Grouped icons keep a row delta. The embedded grouped-icon page was not
                 // measured as a flat visible-edge move; headers between bands break that rule.
                 let page = geom.page_rows.max(1) as i64 * i64::from(times);
@@ -249,6 +279,53 @@ fn grouped_step(flow: &Flow, focus: usize, geom: Geom, step: Step, times: u32) -
             }
         }
     }
+}
+
+fn grouped_list_step(flow: &Flow, focus: usize, geom: Geom, step: Step, times: u32) -> usize {
+    let mut focus = snap_open(flow, focus);
+    for _ in 0..times.max(1) {
+        let Some(band_i) = locate(flow, focus) else { return focus };
+        let band = &flow.bands[band_i];
+        let start = band.item_start as usize;
+        let len = band.item_len as usize;
+        if len == 0 {
+            return focus;
+        }
+        let local = focus.saturating_sub(start);
+        let next_local = super::grid::move_list_item(local, 0, len, geom.columns.max(1), geom.page_rows.max(1), match step {
+            Step::Left => super::grid::Step::Left,
+            Step::Right => super::grid::Step::Right,
+            Step::Up => super::grid::Step::Up,
+            Step::Down => super::grid::Step::Down,
+            Step::PageUp => super::grid::Step::PageUp,
+            Step::PageDown => super::grid::Step::PageDown,
+            Step::Home => super::grid::Step::Home,
+            Step::End => super::grid::Step::End,
+        });
+        if next_local != local {
+            focus = start + next_local;
+            continue;
+        }
+        focus = match step {
+            Step::Up | Step::Left | Step::PageUp => {
+                if let Some(prev) = next_open(flow, band_i, -1) {
+                    let prev_band = &flow.bands[prev];
+                    prev_band.item_start as usize + prev_band.item_len as usize - 1
+                } else {
+                    focus
+                }
+            }
+            Step::Down | Step::Right | Step::PageDown => {
+                if let Some(next) = next_open(flow, band_i, 1) {
+                    flow.bands[next].item_start as usize
+                } else {
+                    focus
+                }
+            }
+            Step::Home | Step::End => focus,
+        };
+    }
+    focus
 }
 
 fn locate(flow: &Flow, item: usize) -> Option<usize> {
@@ -689,7 +766,7 @@ mod tests {
     }
 
     fn flat_at(count: usize, columns: usize, page_rows: usize, top: usize) -> Geom {
-        Geom { count, columns, page_rows, icon: columns > 1, grouped: false, top, body_h: 0, row_h: 0 }
+        Geom { count, columns, page_rows, icon: columns > 1, grouped: false, top, body_h: 0, row_h: 0, vertical: false }
     }
 
     fn names_of(names: &[&str]) -> Vec<Vec<u16>> {
@@ -748,9 +825,21 @@ mod tests {
     }
 
     #[test]
+    fn list_view_walks_down_a_column_and_pages_by_visible_columns() {
+        let geom = Geom { count: 12, columns: 5, page_rows: 2, icon: true, grouped: false, top: 0, body_h: 0, row_h: 0, vertical: true };
+        assert_eq!(step_to(None, 0, geom, Step::Down, 1), 1);
+        assert_eq!(step_to(None, 4, geom, Step::Down, 1), 5);
+        assert_eq!(step_to(None, 1, geom, Step::Right, 1), 6);
+        assert_eq!(step_to(None, 6, geom, Step::Left, 1), 1);
+        assert_eq!(step_to(None, 0, geom, Step::PageDown, 1), 5);
+        assert_eq!(step_to(None, 3, geom, Step::Home, 1), 0);
+        assert_eq!(step_to(None, 3, geom, Step::End, 1), 11);
+    }
+
+    #[test]
     fn groups_cross_headers_and_skip_a_collapsed_band() {
         let open = sample(false, 1);
-        let geom = Geom { count: 9, columns: 1, page_rows: 4, icon: false, grouped: true, top: 0, body_h: 0, row_h: 0 };
+        let geom = Geom { count: 9, columns: 1, page_rows: 4, icon: false, grouped: true, top: 0, body_h: 0, row_h: 0, vertical: false };
         assert_eq!(step_to(Some(&open), 2, geom, Step::Down, 1), 3, "across the next header");
         assert_eq!(step_to(Some(&open), 3, geom, Step::Up, 1), 2);
         assert_eq!(step_to(Some(&open), 4, geom, Step::Down, 1), 5);
@@ -766,7 +855,7 @@ mod tests {
     fn grouped_details_page_uses_the_visible_edge_and_skips_headers() {
         let open = sample(false, 1);
         assert_eq!(open.detail_len(), 12);
-        let geom = Geom { count: 9, columns: 1, page_rows: 4, icon: false, grouped: true, top: 0, body_h: 0, row_h: 0 };
+        let geom = Geom { count: 9, columns: 1, page_rows: 4, icon: false, grouped: true, top: 0, body_h: 0, row_h: 0, vertical: false };
         // Visual rows 0..3 are fully visible. The last of them is item 2.
         assert_eq!(step_to(Some(&open), 0, geom, Step::PageDown, 1), 2);
         // Already there: the next page's last focusable row is item 4 (the row after is a header).
@@ -790,7 +879,7 @@ mod tests {
         // 32 + 21 * 3 = 95, and the next header does not fit in 126. A uniform
         // page of 126/21 = 6 would treat visual row 5 as fully visible.
         assert_eq!(open.detail_full_rows(0, body, row_h, gh), 4);
-        let geom = Geom { count: 9, columns: 1, page_rows: 6, icon: false, grouped: true, top: 0, body_h: body, row_h };
+        let geom = Geom { count: 9, columns: 1, page_rows: 6, icon: false, grouped: true, top: 0, body_h: body, row_h, vertical: false };
         assert_eq!(step_to(Some(&open), 0, geom, Step::PageDown, 1), 2, "last fully visible item");
         assert_eq!(step_to(Some(&open), 2, geom, Step::PageDown, 1), 4, "next page keeps one visual row");
         let up = Geom { top: 2, ..geom };
@@ -800,7 +889,7 @@ mod tests {
     #[test]
     fn grouped_icons_keep_the_column_across_a_header() {
         let open = sample(false, 4);
-        let geom = Geom { count: 9, columns: 4, page_rows: 2, icon: true, grouped: true, top: 0, body_h: 0, row_h: 0 };
+        let geom = Geom { count: 9, columns: 4, page_rows: 2, icon: true, grouped: true, top: 0, body_h: 0, row_h: 0, vertical: false };
         assert_eq!(step_to(Some(&open), 2, geom, Step::Right, 1), 3);
         assert_eq!(step_to(Some(&open), 0, geom, Step::Down, 1), 3, "same column in the next group");
         assert_eq!(step_to(Some(&open), 2, geom, Step::Down, 1), 4, "partial row clamps the column");

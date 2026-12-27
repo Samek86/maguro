@@ -96,7 +96,7 @@ pub(crate) fn fit_pixels(src: &[u8], src_w: u32, src_h: u32, box_px: u32) -> Opt
 
 /// Medium and larger only. Details and small icons keep the shell icon.
 pub(crate) fn wanted(mode: Mode) -> bool {
-    matches!(mode, Mode::Medium | Mode::Large | Mode::ExtraLarge)
+    matches!(mode, Mode::Medium | Mode::Large | Mode::ExtraLarge | Mode::Tiles)
 }
 
 /// Offline, recall-on-open, and recall-on-data-access. Those must not be hydrated.
@@ -856,8 +856,8 @@ mod tests {
         assert_eq!(cell_face(false, ThumbState::Missing), "placeholder");
         assert_eq!(cell_face(false, ThumbState::None), "placeholder");
         assert_eq!(cell_face(false, ThumbState::Off), "placeholder");
-        assert!(wanted(Mode::Medium) && wanted(Mode::Large) && wanted(Mode::ExtraLarge));
-        assert!(!wanted(Mode::Details) && !wanted(Mode::Small));
+        assert!(wanted(Mode::Medium) && wanted(Mode::Large) && wanted(Mode::ExtraLarge) && wanted(Mode::Tiles));
+        assert!(!wanted(Mode::Details) && !wanted(Mode::Small) && !wanted(Mode::List));
     }
 
     fn sample(row: u32, priority: u8) -> Job {

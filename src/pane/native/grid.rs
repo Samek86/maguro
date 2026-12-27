@@ -3,9 +3,13 @@
 //! Details stays the column list. Small icons is a multi-column row of name
 //! tiles (icon on the left, one line of text). Medium, large, and extra-large
 //! are a grid: the shell icon is centred above at most two lines of the name.
-//! Only the cells that intersect the client are laid out. Scroll is vertical,
-//! one grid row at a time, and a blit is reused only when that shift keeps a
-//! whole row of pixels.
+//! List is Explorer's compact view: 16 DIP icons, items fill down a column
+//! then start the next, and extra columns scroll horizontally. Tiles is a
+//! 48 DIP card: icon on the left, name plus type and size on the right, and
+//! the cards flow left to right with a vertical scroll. Neither List nor
+//! Tiles draws a column header. Only the cells that intersect the client are
+//! laid out. Icon, tiles, and details scroll vertically, one grid row at a
+//! time, and a blit is reused only when that shift keeps a whole row of pixels.
 
 use super::layout::{reveal, row_selected, scroll_paint, FullReason, PxRect, RowLook, ScrollBox, ScrollPaint};
 use crate::{px, LIST_ROW_DIP};
@@ -17,11 +21,13 @@ const _: i32 = LIST_ROW_DIP;
 /// One notch of a standard mouse wheel. High-resolution wheels add less.
 pub(crate) const WHEEL_NOTCH: i32 = 120;
 
-/// Drawn list modes this window implements. List, tiles, and content stay on Explorer.
+/// Drawn list modes this window implements. Content stays on Explorer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Details,
+    List,
     Small,
+    Tiles,
     Medium,
     Large,
     ExtraLarge,
@@ -32,11 +38,23 @@ impl Mode {
         !matches!(self, Mode::Details)
     }
 
+    /// Compact 16 DIP rows that fill down a column, then the next. Horizontal scroll.
+    pub(crate) fn is_list(self) -> bool {
+        matches!(self, Mode::List)
+    }
+
+    /// 48 DIP cards with the name and two metadata lines. Vertical scroll.
+    pub(crate) fn is_tiles(self) -> bool {
+        matches!(self, Mode::Tiles)
+    }
+
     /// `(FOLDERVIEWMODE, icon size)` Explorer stores for this mode.
     pub(crate) fn shell(self) -> (i32, i32) {
         match self {
             Mode::Details => (4, 16),
+            Mode::List => (3, 16),
             Mode::Small => (2, 16),
+            Mode::Tiles => (6, 48),
             Mode::Medium => (1, 48),
             Mode::Large => (1, 96),
             Mode::ExtraLarge => (5, 256),
@@ -46,18 +64,20 @@ impl Mode {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Mode::Details => "details",
+            Mode::List => "list",
             Mode::Small => "small",
+            Mode::Tiles => "tiles",
             Mode::Medium => "medium",
             Mode::Large => "large",
             Mode::ExtraLarge => "extra",
         }
     }
 
-    /// Icon edge at 96 DPI. Small matches the details glyph. The others match Explorer.
+    /// Icon edge at 96 DPI. Small and List match the details glyph. The others match Explorer.
     pub(crate) fn icon_dip(self) -> i32 {
         match self {
-            Mode::Details | Mode::Small => 16,
-            Mode::Medium => 48,
+            Mode::Details | Mode::Small | Mode::List => 16,
+            Mode::Medium | Mode::Tiles => 48,
             Mode::Large => 96,
             Mode::ExtraLarge => 256,
         }
@@ -66,11 +86,13 @@ impl Mode {
 
 const ORDER: [Mode; 5] = [Mode::Details, Mode::Small, Mode::Medium, Mode::Large, Mode::ExtraLarge];
 
-/// `details`, `small`, `medium`, `large`, `extra` / `extra-large`.
+/// `details`, `list`, `small`, `tiles`, `medium`, `large`, `extra` / `extra-large`.
 pub(crate) fn parse(name: &str) -> Option<Mode> {
     match name.trim().to_ascii_lowercase().as_str() {
         "details" | "detail" => Some(Mode::Details),
+        "list" => Some(Mode::List),
         "small" => Some(Mode::Small),
+        "tiles" | "tile" => Some(Mode::Tiles),
         "medium" => Some(Mode::Medium),
         "large" => Some(Mode::Large),
         "extra" | "extra-large" | "extralarge" | "extra_large" => Some(Mode::ExtraLarge),
@@ -83,7 +105,9 @@ pub(crate) fn parse(name: &str) -> Option<Mode> {
 pub(crate) fn from_shell(mode: i32, icon: i32) -> Option<Mode> {
     match mode {
         4 => Some(Mode::Details),
+        3 => Some(Mode::List),
         2 => Some(Mode::Small),
+        6 => Some(Mode::Tiles),
         5 => Some(Mode::ExtraLarge),
         1 => {
             let icon = if icon <= 0 { 96 } else { icon };
@@ -96,6 +120,11 @@ pub(crate) fn from_shell(mode: i32, icon: i32) -> Option<Mode> {
 /// Ctrl+wheel. Positive `notches` moves toward extra-large (wheel away, Explorer zoom-in).
 /// Negative moves back toward details. The ends stop; list, tiles, and content are not in the cycle.
 pub(crate) fn step(mode: Mode, notches: i32) -> Mode {
+    let mode = match mode {
+        Mode::List => Mode::Details,
+        Mode::Tiles => Mode::Small,
+        other => other,
+    };
     let index = ORDER.iter().position(|item| *item == mode).unwrap_or(0) as i32;
     let next = (index + notches).clamp(0, ORDER.len() as i32 - 1) as usize;
     ORDER[next]
@@ -148,6 +177,15 @@ pub(crate) fn icon_columns(client_w: i32, origin_x: i32, min_pitch: i32) -> (usi
     (columns as usize, pitch)
 }
 
+/// List column width at 96 DPI. Explorer sizes the column to the longest name;
+/// this is the compact default used when the window has not measured names.
+pub(crate) const LIST_COL_DIP: i32 = 180;
+/// Tiles card at 96 DPI. 48 px icon, three text lines, Explorer-like padding.
+pub(crate) const TILE_W_DIP: i32 = 252;
+pub(crate) const TILE_H_DIP: i32 = 58;
+/// Fallback body height when List is laid out without a client height.
+const LIST_FALLBACK_H_DIP: i32 = 420;
+
 /// Cell pitch at 96 DPI: `(minimum width, two-line height)`.
 ///
 /// Medium and large widths are minimums. [`layout`] stretches them. `height`
@@ -157,6 +195,8 @@ pub(crate) fn cell_dip(mode: Mode) -> (i32, i32) {
     match mode {
         // One column in a ~460 px pane. 16 px icon, label to the right, 21 px pitch.
         Mode::Small => (308, super::layout::EXPLORER_ROW_DIP),
+        Mode::List => (LIST_COL_DIP, super::layout::EXPLORER_ROW_DIP),
+        Mode::Tiles => (TILE_W_DIP, TILE_H_DIP),
         Mode::Medium => (MEDIUM_MIN_DIP, MEDIUM_TALL_DIP),
         Mode::Large => (LARGE_MIN_DIP, LARGE_TALL_DIP),
         Mode::ExtraLarge => (271, 277),
@@ -181,7 +221,8 @@ pub(crate) fn row_pitch_dip(mode: Mode) -> (i32, i32) {
         Mode::Medium => (MEDIUM_SHORT_DIP, MEDIUM_TALL_DIP),
         Mode::Large => (LARGE_SHORT_DIP, LARGE_TALL_DIP),
         Mode::ExtraLarge => (277, 277),
-        Mode::Small | Mode::Details => (super::layout::EXPLORER_ROW_DIP, super::layout::EXPLORER_ROW_DIP),
+        Mode::Tiles => (TILE_H_DIP, TILE_H_DIP),
+        Mode::Small | Mode::List | Mode::Details => (super::layout::EXPLORER_ROW_DIP, super::layout::EXPLORER_ROW_DIP),
     }
 }
 
@@ -190,6 +231,8 @@ pub(crate) fn row_pitch_dip(mode: Mode) -> (i32, i32) {
 pub(crate) fn content_dip(mode: Mode) -> i32 {
     match mode {
         Mode::Small => 308,
+        Mode::List => LIST_COL_DIP,
+        Mode::Tiles => TILE_W_DIP,
         Mode::Medium => 74,
         Mode::Large => 105,
         Mode::ExtraLarge => 271,
@@ -197,9 +240,24 @@ pub(crate) fn content_dip(mode: Mode) -> i32 {
     }
 }
 
-/// How many label lines the cell draws. Small is one. Medium and up are two.
+/// How many label lines the cell draws. Small and List are one. Tiles are three
+/// (name, type, size). Medium and up are two.
 pub(crate) fn label_lines(mode: Mode) -> u8 {
-    if matches!(mode, Mode::Medium | Mode::Large | Mode::ExtraLarge) { 2 } else { 1 }
+    if mode.is_tiles() {
+        3
+    } else if matches!(mode, Mode::Medium | Mode::Large | Mode::ExtraLarge) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Secondary lines Explorer paints on a tile, under the file name.
+/// Folders keep the type and leave the size blank.
+pub(crate) fn tile_meta(kind: &str, size: &str, dir: bool) -> (String, String) {
+    let kind = kind.trim();
+    let size = if dir { String::new() } else { size.trim().to_string() };
+    (kind.to_string(), size)
 }
 
 /// Large-icon tile plate. Light Explorer draws the 96 px white tile for a file
@@ -281,6 +339,12 @@ pub(crate) struct Grid {
     pub origin_y: i32,
     /// Selection and label width. Left-aligned in the cell, no wider than `cell_w`.
     pub content_w: i32,
+    /// List view: items fill down a column. Other modes fill across a row.
+    pub vertical: bool,
+    /// List view: items in one column. Other modes keep this equal to `rows`.
+    pub down: usize,
+    /// List view: columns that fit in the client. Other modes keep this equal to `columns`.
+    pub view_cols: usize,
 }
 
 /// Columns from the client width. A window narrower than one cell still has one column.
@@ -289,6 +353,11 @@ pub(crate) struct Grid {
 pub(crate) const DUI_INSET_PX: i32 = 1;
 
 pub(crate) fn layout(mode: Mode, dpi: i32, client_w: i32, count: usize) -> Grid {
+    layout_wh(mode, dpi, client_w, 0, count)
+}
+
+/// Same as [`layout`], with the client height List needs to count rows per column.
+pub(crate) fn layout_wh(mode: Mode, dpi: i32, client_w: i32, client_h: i32, count: usize) -> Grid {
     let (w_dip, h_dip) = cell_dip(mode);
     let cell_h = px(dpi, h_dip).max(1);
     let icon_view = mode.is_icon();
@@ -298,6 +367,31 @@ pub(crate) fn layout(mode: Mode, dpi: i32, client_w: i32, count: usize) -> Grid 
     let origin_x = if icon_view { px(dpi, GRID_ORIGIN_X_DIP) + inset } else { 0 };
     let origin_y = if icon_view { px(dpi, GRID_ORIGIN_Y_DIP) + inset } else { 0 };
     let usable_w = client_w - inset;
+    if mode.is_list() {
+        let cell_w = px(dpi, w_dip).max(1);
+        let inner_w = usable_w.saturating_sub(origin_x);
+        let view_cols = if usable_w <= 0 || inner_w <= 0 { 1 } else { (inner_w / cell_w).max(1) as usize };
+        let body_h = if client_h > 0 { client_h } else { px(dpi, LIST_FALLBACK_H_DIP) };
+        let usable_h = body_h.saturating_sub(origin_y);
+        let down = if usable_h <= 0 { 1 } else { (usable_h / cell_h).max(1) as usize };
+        let columns = if count == 0 { 1 } else { count.div_ceil(down) };
+        let content_w = px(dpi, content_dip(mode)).clamp(1, cell_w);
+        return Grid {
+            columns,
+            rows: down,
+            cell_w,
+            cell_h,
+            icon: px(dpi, mode.icon_dip()).max(1),
+            lines: label_lines(mode),
+            count,
+            origin_x,
+            origin_y,
+            content_w,
+            vertical: true,
+            down,
+            view_cols,
+        };
+    }
     let (columns, cell_w) = if matches!(mode, Mode::Medium | Mode::Large) {
         icon_columns(usable_w, origin_x, px(dpi, w_dip).max(1))
     } else {
@@ -308,7 +402,21 @@ pub(crate) fn layout(mode: Mode, dpi: i32, client_w: i32, count: usize) -> Grid 
     };
     let rows = if count == 0 { 0 } else { count.div_ceil(columns) };
     let content_w = px(dpi, content_dip(mode)).clamp(1, cell_w);
-    Grid { columns, rows, cell_w, cell_h, icon: px(dpi, mode.icon_dip()).max(1), lines: label_lines(mode), count, origin_x, origin_y, content_w }
+    Grid {
+        columns,
+        rows,
+        cell_w,
+        cell_h,
+        icon: px(dpi, mode.icon_dip()).max(1),
+        lines: label_lines(mode),
+        count,
+        origin_x,
+        origin_y,
+        content_w,
+        vertical: false,
+        down: rows,
+        view_cols: columns,
+    }
 }
 
 pub(crate) fn cell_of(index: usize, columns: usize) -> (usize, usize) {
@@ -316,8 +424,18 @@ pub(crate) fn cell_of(index: usize, columns: usize) -> (usize, usize) {
     (index / columns, index % columns)
 }
 
+/// List view: `(row, column)` with items filling down `down` rows.
+pub(crate) fn list_cell_of(index: usize, down: usize) -> (usize, usize) {
+    let down = down.max(1);
+    (index % down, index / down)
+}
+
 pub(crate) fn index_of(row: usize, col: usize, columns: usize) -> usize {
     row.saturating_mul(columns.max(1)).saturating_add(col)
+}
+
+pub(crate) fn list_index_of(row: usize, col: usize, down: usize) -> usize {
+    col.saturating_mul(down.max(1)).saturating_add(row)
 }
 
 /// Fully visible grid rows. At least one, matching the details page size.
@@ -451,6 +569,89 @@ pub(crate) fn move_item(focus: usize, top: usize, count: usize, columns: usize, 
         Step::Home => 0,
         Step::End => last,
     }
+}
+
+/// List view. `down` is items per column. Up/Down walk the column. Left/Right
+/// change column and keep the row. Page keys move by the visible column count.
+pub(crate) fn move_list_item(focus: usize, top: usize, count: usize, down: usize, view_cols: usize, step: Step) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let down = down.max(1);
+    let last = count - 1;
+    let focus = focus.min(last);
+    let (row, col) = list_cell_of(focus, down);
+    let cols = count.div_ceil(down);
+    match step {
+        Step::Up => {
+            if row > 0 {
+                focus - 1
+            } else if col > 0 {
+                list_index_of(down - 1, col - 1, down).min(last)
+            } else {
+                0
+            }
+        }
+        Step::Down => {
+            if focus >= last {
+                last
+            } else if row + 1 < down && focus + 1 < count && list_cell_of(focus + 1, down).1 == col {
+                focus + 1
+            } else if col + 1 < cols {
+                list_index_of(0, col + 1, down).min(last)
+            } else {
+                last
+            }
+        }
+        Step::Left => {
+            if col == 0 {
+                focus
+            } else {
+                list_index_of(row, col - 1, down).min(last)
+            }
+        }
+        Step::Right => {
+            if col + 1 >= cols {
+                focus
+            } else {
+                let next = list_index_of(row, col + 1, down);
+                if next <= last { next } else { last }
+            }
+        }
+        Step::PageUp => page_list_item(focus, top, count, down, view_cols, false),
+        Step::PageDown => page_list_item(focus, top, count, down, view_cols, true),
+        Step::Home => 0,
+        Step::End => last,
+    }
+}
+
+fn page_list_item(focus: usize, top: usize, count: usize, down: usize, view_cols: usize, right: bool) -> usize {
+    let down = down.max(1);
+    let view = view_cols.max(1);
+    let last = count - 1;
+    let focus = focus.min(last);
+    let (row, col) = list_cell_of(focus, down);
+    let cols = count.div_ceil(down);
+    let top_col = (top / down).min(cols.saturating_sub(1));
+    let max_top = cols.saturating_sub(view.min(cols));
+    let edge = top_col.saturating_add(view - 1).min(cols - 1);
+    let span = view.saturating_sub(1).max(1);
+    let dest_col = if right {
+        if col < edge {
+            edge
+        } else if top_col >= max_top {
+            cols - 1
+        } else {
+            let new_top = top_col.saturating_add(span).min(max_top);
+            new_top.saturating_add(view - 1).min(cols - 1)
+        }
+    } else if col != top_col {
+        top_col
+    } else {
+        top_col.saturating_sub(span)
+    };
+    let dest = list_index_of(row, dest_col, down);
+    dest.min(last)
 }
 
 /// Icon Page Up / Page Down. `full_rows` is fully visible grid rows. The column is kept.
@@ -808,6 +1009,12 @@ pub(crate) struct Rows {
     pub short_h: i32,
     pub tall_h: i32,
     pub top_of: Vec<i32>,
+    /// List view: items fill down a column.
+    pub vertical: bool,
+    /// List view: items in one column.
+    pub down: usize,
+    /// List view: columns that fit in the client.
+    pub view_cols: usize,
 }
 
 impl Rows {
@@ -852,6 +1059,10 @@ impl Rows {
     }
 
     pub(crate) fn full_from(&self, top_row: usize, body_h: i32) -> usize {
+        if self.vertical {
+            let _ = (top_row, body_h);
+            return self.view_cols.max(1);
+        }
         let n = self.grid_rows();
         if n == 0 {
             return 1;
@@ -869,6 +1080,15 @@ impl Rows {
     }
 
     pub(crate) fn max_top(&self, body_h: i32) -> usize {
+        if self.vertical {
+            let down = self.down.max(1);
+            if self.count == 0 {
+                return 0;
+            }
+            let cols = self.count.div_ceil(down);
+            let view = self.view_cols.max(1).min(cols.max(1));
+            return cols.saturating_sub(view);
+        }
         let n = self.grid_rows();
         if n == 0 || self.content_h() <= body_h {
             return 0;
@@ -884,6 +1104,9 @@ impl Rows {
     }
 
     pub(crate) fn clamp_top(&self, top: usize, body_h: i32) -> usize {
+        if self.vertical {
+            return self.clamp_list_top(top);
+        }
         let columns = self.columns.max(1);
         if self.count == 0 {
             return 0;
@@ -892,9 +1115,24 @@ impl Rows {
         row * columns
     }
 
+    fn clamp_list_top(&self, top: usize) -> usize {
+        let down = self.down.max(1);
+        if self.count == 0 {
+            return 0;
+        }
+        let cols = self.count.div_ceil(down);
+        let view = self.view_cols.max(1).min(cols.max(1));
+        let max_col = cols.saturating_sub(view);
+        let col = (top / down).min(max_col);
+        col * down
+    }
+
     pub(crate) fn reveal_item(&self, focus: usize, top: usize, body_h: i32) -> usize {
         if self.count == 0 {
             return 0;
+        }
+        if self.vertical {
+            return self.reveal_list(focus, top);
         }
         let columns = self.columns.max(1);
         let n = self.grid_rows().max(1);
@@ -913,9 +1151,26 @@ impl Rows {
         self.clamp_top(top_row * columns, body_h)
     }
 
+    fn reveal_list(&self, focus: usize, top: usize) -> usize {
+        let down = self.down.max(1);
+        let cols = self.count.div_ceil(down).max(1);
+        let view = self.view_cols.max(1).min(cols);
+        let focus_col = focus.min(self.count - 1) / down;
+        let mut top_col = (top / down).min(cols - 1);
+        if focus_col < top_col {
+            top_col = focus_col;
+        } else if focus_col >= top_col.saturating_add(view) {
+            top_col = focus_col + 1 - view;
+        }
+        self.clamp_list_top(top_col * down)
+    }
+
     pub(crate) fn page_item(&self, focus: usize, top: usize, body_h: i32, down: bool) -> usize {
         if self.count == 0 {
             return 0;
+        }
+        if self.vertical {
+            return page_list_item(focus, top, self.count, self.down, self.view_cols, down);
         }
         let columns = self.columns.max(1);
         let last = self.count - 1;
@@ -968,6 +1223,9 @@ impl Rows {
         if self.count == 0 || self.cell_w <= 0 || self.grid_rows() == 0 {
             return None;
         }
+        if self.vertical {
+            return self.hit_list(x, y, top);
+        }
         let columns = self.columns.max(1);
         let x = x.saturating_sub(self.origin_x);
         if x < 0 || y < self.origin_y {
@@ -994,9 +1252,30 @@ impl Rows {
         (index < self.count).then_some(index)
     }
 
+    fn hit_list(&self, x: i32, y: i32, top: usize) -> Option<usize> {
+        let down = self.down.max(1);
+        let x = x.saturating_sub(self.origin_x);
+        let y = y.saturating_sub(self.origin_y);
+        let cell_h = self.short_h.max(1);
+        if x < 0 || y < 0 {
+            return None;
+        }
+        let vis_col = (x / self.cell_w) as usize;
+        let row = (y / cell_h) as usize;
+        if row >= down {
+            return None;
+        }
+        let col = top / down + vis_col;
+        let index = list_index_of(row, col, down);
+        (index < self.count).then_some(index)
+    }
+
     pub(crate) fn cell_rect(&self, index: usize, top: usize, client_w: i32, client_h: i32) -> Option<PxRect> {
         if index >= self.count || self.cell_w <= 0 || client_w <= 0 || client_h <= 0 {
             return None;
+        }
+        if self.vertical {
+            return self.cell_rect_list(index, top, client_w, client_h);
         }
         let columns = self.columns.max(1);
         let row = index / columns;
@@ -1018,12 +1297,39 @@ impl Rows {
         (bottom > y && right > x).then_some(PxRect { left: x, top: y, right, bottom })
     }
 
+    fn cell_rect_list(&self, index: usize, top: usize, client_w: i32, client_h: i32) -> Option<PxRect> {
+        let down = self.down.max(1);
+        let (row, col) = list_cell_of(index, down);
+        let top_col = top / down;
+        if col < top_col {
+            return None;
+        }
+        let cell_h = self.short_h.max(1);
+        let x = self.origin_x + (col - top_col) as i32 * self.cell_w;
+        let y = self.origin_y + row as i32 * cell_h;
+        if x >= client_w || y >= client_h {
+            return None;
+        }
+        let bottom = y.saturating_add(cell_h).min(client_h);
+        let right = x.saturating_add(self.cell_w).min(client_w);
+        (bottom > y && right > x).then_some(PxRect { left: x, top: y, right, bottom })
+    }
+
     pub(crate) fn visible(&self, top: usize, body_h: i32) -> Range {
         let columns = self.columns.max(1);
         let n = self.grid_rows();
         if self.count == 0 || n == 0 || body_h <= 0 {
             let start = (top / columns * columns).min(self.count);
             return Range { start, end: start, row: start / columns, rows: 0 };
+        }
+        if self.vertical {
+            let down = self.down.max(1);
+            let cols = self.count.div_ceil(down).max(1);
+            let top_col = (top / down).min(cols - 1);
+            let view = self.view_cols.max(1).saturating_add(1);
+            let start = top_col * down;
+            let end = top_col.saturating_add(view).saturating_mul(down).min(self.count);
+            return Range { start, end, row: top_col, rows: view.min(cols.saturating_sub(top_col)) };
         }
         let top_row = (top / columns).min(n - 1);
         let mut rows = 0usize;
@@ -1115,7 +1421,7 @@ pub(crate) fn build_rows(columns: usize, count: usize, origin_x: i32, origin_y: 
         y = y.saturating_add(row_height_for(short_h, tall_h, lines));
         top_of.push(y);
     }
-    Rows { columns, count, origin_x, origin_y, cell_w, content_w, icon, short_h, tall_h, top_of }
+    Rows { columns, count, origin_x, origin_y, cell_w, content_w, icon, short_h, tall_h, top_of, vertical: false, down: 0, view_cols: columns }
 }
 
 pub(crate) fn rows_from_grid(grid: &Grid, mode: Mode, dpi: i32, line_of: impl FnMut(usize) -> u8) -> Rows {
@@ -1123,11 +1429,27 @@ pub(crate) fn rows_from_grid(grid: &Grid, mode: Mode, dpi: i32, line_of: impl Fn
         let (s, t) = row_pitch_dip(mode);
         (px(dpi, s).max(1), px(dpi, t).max(1))
     };
+    if grid.vertical {
+        let down = grid.down.max(1);
+        let mut rows = build_rows(1, down, grid.origin_x, grid.origin_y, grid.cell_w, grid.content_w, grid.icon, short_h, tall_h, |_| 1);
+        rows.count = grid.count;
+        rows.columns = grid.columns.max(1);
+        rows.vertical = true;
+        rows.down = down;
+        rows.view_cols = grid.view_cols.max(1);
+        return rows;
+    }
     build_rows(grid.columns, grid.count, grid.origin_x, grid.origin_y, grid.cell_w, grid.content_w, grid.icon, short_h, tall_h, line_of)
 }
 
 /// Scroll paint for a variable grid. Mixed row heights cannot reuse one pitch, so they repaint.
 pub(crate) fn scroll_delta_rows(rows: &Rows, old_top: usize, new_top: usize, client_w: i32, client_h: i32, inflate: i32, force: Option<FullReason>) -> ScrollPaint {
+    if rows.vertical {
+        if force.is_some() || old_top != new_top {
+            return ScrollPaint::Full(force.unwrap_or(FullReason::Blocked("hscroll")));
+        }
+        return ScrollPaint::Full(FullReason::Still);
+    }
     if !rows.uniform() {
         if force.is_some() || old_top != new_top {
             return ScrollPaint::Full(force.unwrap_or(FullReason::Unaligned));
@@ -1353,10 +1675,18 @@ mod tests {
         assert_eq!(from_shell(1, 0), Some(Mode::Large));
         assert_eq!(from_shell(1, 72), Some(Mode::Large));
         assert_eq!(from_shell(5, 256), Some(Mode::ExtraLarge));
-        assert_eq!(from_shell(3, 16), None);
-        assert_eq!(from_shell(6, 48), None);
+        assert_eq!(from_shell(3, 16), Some(Mode::List));
+        assert_eq!(from_shell(6, 48), Some(Mode::Tiles));
         assert_eq!(from_shell(8, 32), None);
         assert_eq!(parse("Extra-Large"), Some(Mode::ExtraLarge));
+        assert_eq!(parse("list"), Some(Mode::List));
+        assert_eq!(parse("Tiles"), Some(Mode::Tiles));
+        assert_eq!(Mode::List.shell(), (3, 16));
+        assert_eq!(Mode::Tiles.shell(), (6, 48));
+        assert_eq!(Mode::List.icon_dip(), 16);
+        assert_eq!(Mode::Tiles.icon_dip(), 48);
+        assert!(Mode::List.is_icon() && Mode::Tiles.is_icon());
+        assert!(!Mode::List.is_tiles() && Mode::Tiles.is_tiles());
         assert_eq!(crate::LIST_ICON_GAP_DIP, 10);
         assert_eq!(crate::LIST_PAD_X_DIP, 12);
     }
@@ -1733,5 +2063,113 @@ mod tests {
         assert_eq!(label_inset_px(256, 96), 0);
         assert_eq!(cell_box_h(117), 116);
         assert_eq!(cell_box_h(0), 1);
+    }
+
+    #[test]
+    fn parse_accepts_list_and_tiles() {
+        assert_eq!(parse("list"), Some(Mode::List));
+        assert_eq!(parse(" LIST "), Some(Mode::List));
+        assert_eq!(parse("tiles"), Some(Mode::Tiles));
+        assert_eq!(parse("tile"), Some(Mode::Tiles));
+        assert_eq!(parse("content"), None);
+        assert_eq!(from_shell(3, 16), Some(Mode::List));
+        assert_eq!(from_shell(6, 48), Some(Mode::Tiles));
+        assert_eq!(Mode::List.name(), "list");
+        assert_eq!(Mode::Tiles.name(), "tiles");
+        assert_eq!(label_lines(Mode::List), 1);
+        assert_eq!(label_lines(Mode::Tiles), 3);
+        assert_eq!(label_lines(Mode::Small), 1);
+    }
+
+    #[test]
+    fn list_fills_down_a_column_then_the_next() {
+        // 400 px body, 21 px rows, 7 px origin → 18 rows per column.
+        let grid = layout_wh(Mode::List, 96, 800, 400, 40);
+        assert!(grid.vertical);
+        assert_eq!(grid.icon, 16);
+        assert_eq!(grid.cell_h, 21);
+        assert_eq!(grid.cell_w, LIST_COL_DIP);
+        assert_eq!(grid.down, ((400 - grid.origin_y) / 21) as usize);
+        assert_eq!(grid.columns, 40usize.div_ceil(grid.down));
+        assert!(grid.view_cols >= 1);
+        assert_eq!(list_cell_of(0, grid.down), (0, 0));
+        assert_eq!(list_cell_of(1, grid.down), (1, 0));
+        assert_eq!(list_cell_of(grid.down, grid.down), (0, 1));
+        assert_eq!(list_index_of(1, 0, grid.down), 1);
+        assert_eq!(list_index_of(0, 1, grid.down), grid.down);
+        let rows = rows_from_grid(&grid, Mode::List, 96, |_| 1);
+        assert!(rows.vertical);
+        assert_eq!(rows.hit(grid.origin_x, grid.origin_y, 0), Some(0));
+        assert_eq!(rows.hit(grid.origin_x, grid.origin_y + grid.cell_h, 0), Some(1));
+        assert_eq!(rows.hit(grid.origin_x + grid.cell_w, grid.origin_y, 0), Some(grid.down));
+        assert_eq!(rows.hit(grid.origin_x - 1, grid.origin_y, 0), None);
+        let rect = rows.cell_rect(1, 0, 800, 400).expect("second row");
+        assert_eq!((rect.left, rect.top), (grid.origin_x, grid.origin_y + grid.cell_h));
+        let next_col = rows.cell_rect(grid.down, 0, 800, 400).expect("next column");
+        assert_eq!(next_col.left, grid.origin_x + grid.cell_w);
+        // Scrolled one column: item `down` is now the first visible column.
+        assert_eq!(rows.hit(grid.origin_x, grid.origin_y, grid.down), Some(grid.down));
+        let scrolled = rows.cell_rect(grid.down, grid.down, 800, 400).expect("scrolled");
+        assert_eq!(scrolled.left, grid.origin_x);
+        // Narrow pane still has one visible column and more total columns.
+        let narrow = layout_wh(Mode::List, 96, 200, 400, 40);
+        assert_eq!(narrow.view_cols, 1);
+        assert!(narrow.columns > 1);
+        let hi = layout_wh(Mode::List, 144, 800, 400, 10);
+        assert_eq!(hi.icon, 24);
+        assert_eq!(hi.cell_h, px(144, 21));
+    }
+
+    #[test]
+    fn list_keys_walk_the_column_then_the_next() {
+        let down = 5usize;
+        let count = 12usize;
+        let view = 2usize;
+        assert_eq!(move_list_item(0, 0, count, down, view, Step::Down), 1);
+        assert_eq!(move_list_item(4, 0, count, down, view, Step::Down), 5, "bottom of a column wraps to the next");
+        assert_eq!(move_list_item(5, 0, count, down, view, Step::Up), 4, "top of a column wraps to the previous");
+        assert_eq!(move_list_item(1, 0, count, down, view, Step::Right), 6);
+        assert_eq!(move_list_item(6, 0, count, down, view, Step::Left), 1);
+        assert_eq!(move_list_item(0, 0, count, down, view, Step::Left), 0);
+        assert_eq!(move_list_item(11, 0, count, down, view, Step::Right), 11);
+        assert_eq!(move_list_item(3, 0, count, down, view, Step::Home), 0);
+        assert_eq!(move_list_item(3, 0, count, down, view, Step::End), 11);
+        // Two visible columns. Page Down from the first lands on the last visible column.
+        assert_eq!(move_list_item(0, 0, count, down, view, Step::PageDown), 5);
+        assert_eq!(move_list_item(5, 0, count, down, view, Step::PageDown), 10);
+        assert_eq!(move_list_item(10, 5, count, down, view, Step::PageUp), 5);
+        let grid = layout_wh(Mode::List, 96, 400, 200, 30);
+        let rows = rows_from_grid(&grid, Mode::List, 96, |_| 1);
+        let revealed = rows.reveal_item(grid.down * 2, 0, 200);
+        assert!(revealed > 0, "focus in a later column scrolls");
+        assert_eq!(rows.clamp_top(999, 200), rows.clamp_top(rows.count, 200));
+    }
+
+    #[test]
+    fn tiles_are_horizontal_cards_with_three_lines() {
+        let grid = layout(Mode::Tiles, 96, 800, 10);
+        assert!(!grid.vertical);
+        assert_eq!(grid.icon, 48);
+        assert_eq!(grid.cell_w, TILE_W_DIP);
+        assert_eq!(grid.cell_h, TILE_H_DIP);
+        assert_eq!(grid.lines, 3);
+        assert_eq!(grid.columns, ((800 - 1 - 15) / TILE_W_DIP).max(1) as usize);
+        assert_eq!(grid.rows, 10usize.div_ceil(grid.columns));
+        let rows = rows_from_grid(&grid, Mode::Tiles, 96, |_| 1);
+        assert_eq!(rows.hit(grid.origin_x, grid.origin_y, 0), Some(0));
+        assert_eq!(rows.hit(grid.origin_x + grid.cell_w, grid.origin_y, 0), Some(1));
+        assert_eq!(rows.hit(grid.origin_x, grid.origin_y + grid.cell_h, 0), Some(grid.columns));
+        let rect = rows.cell_rect(1, 0, 800, 400).expect("second tile");
+        assert_eq!(rect.left, grid.origin_x + grid.cell_w);
+        assert_eq!(move_item(0, 0, 10, grid.columns, 2, Step::Right), 1);
+        assert_eq!(move_item(0, 0, 10, grid.columns, 2, Step::Down), grid.columns.min(9));
+        assert_eq!(move_item(3, 0, 10, grid.columns.max(1), 2, Step::Home), 0);
+        assert_eq!(move_item(3, 0, 10, grid.columns.max(1), 2, Step::End), 9);
+        assert_eq!(tile_meta("Text Document", "12 KB", false), ("Text Document".into(), "12 KB".into()));
+        assert_eq!(tile_meta("File folder", "0", true), ("File folder".into(), String::new()));
+        let hi = layout(Mode::Tiles, 144, 800, 4);
+        assert_eq!(hi.icon, 72);
+        assert_eq!(hi.cell_w, px(144, TILE_W_DIP));
+        assert_eq!(layout(Mode::Tiles, 96, 200, 4).columns, 1);
     }
 }

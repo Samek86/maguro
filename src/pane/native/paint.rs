@@ -116,8 +116,10 @@ pub(crate) struct Frame {
     pub content_w: i32,
     pub origin_x: i32,
     pub origin_y: i32,
-    /// 1 for small-icon tiles, 2 for medium and larger.
+    /// 1 for small-icon tiles and List, 2 for medium and larger, 3 for Tiles.
     pub label_lines: u8,
+    /// Explorer Tiles: icon on the left, name plus type and size on the right.
+    pub tiles: bool,
     pub colors: ListColors,
     pub sort: SortSpec,
     pub headers: [String; 4],
@@ -1229,7 +1231,9 @@ impl Renderer {
             let back_h = if frame.shell_icon >= 48 { super::grid::cell_box_h(h) } else { h };
             self.cell_back(frame, row.look, row.focus_live, x, y, back_h);
             let lines = if row.lines > 0 { row.lines } else { frame.label_lines };
-            if lines <= 1 && frame.label_lines <= 1 {
+            if frame.tiles {
+                self.tiles_cell(frame, row, x, y, h);
+            } else if lines <= 1 && frame.label_lines <= 1 {
                 self.tile_cell(frame, row, x, y, h);
             } else {
                 self.grid_cell(frame, row, x, y, h, lines);
@@ -1251,6 +1255,34 @@ impl Renderer {
             return;
         }
         self.selection_plate(rect, look, focus_live, false, false, frame.dpi);
+    }
+
+    fn tiles_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32, h: i32) {
+        let icon = frame.icon.max(1);
+        let pad = px(frame.dpi, 4);
+        let gap = px(frame.dpi, 6);
+        let left = x + pad;
+        let icon_y = y + ((h - icon) / 2).max(0);
+        self.draw_glyph(frame, row, left as f32, icon_y as f32, icon);
+        let text_left = left + icon + gap;
+        let text_right = x + frame.content_w.max(1).min(frame.cell_w) - pad;
+        let line_h = (h / 3).max(1);
+        let name_rect = d2rect(text_left as f32, y as f32, text_right as f32, (y + line_h) as f32);
+        let brush = self.name_brush(row);
+        let text = String::from_utf16_lossy(&row.name);
+        self.draw_cached(&text, TextRole::Tile, name_rect, &brush);
+        let dark = self.colors.bg == crate::LIST_BG_DARK;
+        let ink = super::layout::column_text_color(dark, row.look, row.cut);
+        let meta = if ink == self.colors.text { self.text.clone() } else { self.column.clone() };
+        let (kind, size) = super::grid::tile_meta(&row.kind, &row.size, row.dir);
+        if !kind.is_empty() {
+            let kind_rect = d2rect(text_left as f32, (y + line_h) as f32, text_right as f32, (y + line_h * 2) as f32);
+            self.draw_cached(&kind, TextRole::Tile, kind_rect, &meta);
+        }
+        if !size.is_empty() {
+            let size_rect = d2rect(text_left as f32, (y + line_h * 2) as f32, text_right as f32, (y + h) as f32);
+            self.draw_cached(&size, TextRole::Tile, size_rect, &meta);
+        }
     }
 
     fn tile_cell(&mut self, frame: &Frame, row: &RowPaint, x: i32, y: i32, h: i32) {
