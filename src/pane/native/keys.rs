@@ -72,6 +72,31 @@ pub(crate) struct Geom {
     pub row_h: i32,
 }
 
+/// Ctrl+A with no other modifier. Posted Ctrl does not update `GetKeyState`,
+/// so the caller passes the tracked bit as well.
+pub(crate) fn wants_select_all(vk: u16, ctrl: bool, alt: bool, shift: bool) -> bool {
+    ctrl && !alt && !shift && vk == VK_A
+}
+
+/// Alt+Left / Alt+Right. The list handles these itself so a posted Alt, which
+/// does not update `GetKeyState`, still goes Back or Forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryMove {
+    Back,
+    Forward,
+}
+
+pub(crate) fn history_move(vk: u16, ctrl: bool, alt: bool, shift: bool) -> Option<HistoryMove> {
+    if !alt || ctrl || shift {
+        return None;
+    }
+    match vk {
+        VK_LEFT => Some(HistoryMove::Back),
+        VK_RIGHT => Some(HistoryMove::Forward),
+        _ => None,
+    }
+}
+
 /// `true` when this keydown is list navigation. F2, copy, cut, paste, and
 /// delete return false here; the list's key dispatch handles them when that
 /// gesture is handled on this list. Other app chords stay with the shortcut table.
@@ -1024,6 +1049,15 @@ mod tests {
         assert!(eat_keydown(0x79, false, false, true, false, false), "shift+f10");
         assert!(!eat_keydown(0x79, false, false, false, false, false), "plain f10");
         assert!(!eat_keydown(0x79, true, false, true, false, false), "ctrl+shift+f10");
+        assert!(wants_select_all(0x41, true, false, false));
+        assert!(!wants_select_all(0x41, false, false, false), "plain A is type-to-find");
+        assert!(!wants_select_all(0x41, true, false, true), "ctrl+shift+a");
+        assert!(!wants_select_all(0x41, true, true, false), "ctrl+alt+a");
+        assert_eq!(history_move(0x25, false, true, false), Some(HistoryMove::Back));
+        assert_eq!(history_move(0x27, false, true, false), Some(HistoryMove::Forward));
+        assert_eq!(history_move(0x25, false, false, false), None, "plain Left stays list navigation");
+        assert_eq!(history_move(0x26, false, true, false), None, "Alt+Up stays parent, on the shortcut table");
+        assert_eq!(history_move(0x25, true, true, false), None);
         // Pattern select, the basket, and batch rename stay with the shortcut table.
         assert!(!eat_keydown(0x6B, false, false, false, false, false), "num plus");
         assert!(!eat_keydown(0x6D, false, false, false, false, false), "num minus");

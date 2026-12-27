@@ -14,6 +14,33 @@ pub(crate) fn is_invalid(c: char) -> bool {
     matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
 }
 
+/// True when `text` still contains one of the nine characters. Commit must
+/// refuse that name and leave the edit open.
+pub(crate) fn has_invalid(text: &str) -> bool {
+    text.chars().any(is_invalid)
+}
+
+/// What Enter, or a focus loss that would commit, does with the typed name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Commit {
+    /// Blank, or the same name as now. Close the edit and leave the file.
+    Close,
+    /// One of the nine characters is still in the name. Warn and keep editing.
+    Reject,
+    Apply,
+}
+
+pub(crate) fn commit_decision(text: &str, current: &str) -> Commit {
+    let name = text.trim();
+    if has_invalid(name) {
+        return Commit::Reject;
+    }
+    if name.is_empty() || name == current {
+        return Commit::Close;
+    }
+    Commit::Apply
+}
+
 /// Dropped from a paste. The nine filename characters, plus every Unicode
 /// control (CR, LF, TAB, and the rest of `Cc`) so the edit stays one line.
 pub(crate) fn is_paste_drop(c: char) -> bool {
@@ -103,7 +130,18 @@ mod tests {
         for c in NINE {
             assert!(is_invalid(c), "{c}");
             assert_eq!(char_input(c), Some(TipInput::Invalid));
+            let typed = format!("bad{c}name.txt");
+            assert!(has_invalid(&typed), "{typed}");
+            assert_eq!(commit_decision(&typed, "notes.txt"), Commit::Reject, "{typed}");
+            let (kept, stripped) = strip_invalid(&typed);
+            assert!(stripped);
+            assert_eq!(kept, "badname.txt", "a silent strip would commit this");
         }
+        assert_eq!(commit_decision("bad:name.txt", "a.txt"), Commit::Reject);
+        assert_eq!(commit_decision("notes.txt", "notes.txt"), Commit::Close);
+        assert_eq!(commit_decision("  ", "notes.txt"), Commit::Close);
+        assert_eq!(commit_decision("renamed.txt", "notes.txt"), Commit::Apply);
+        assert!(!has_invalid("badname.txt"));
     }
 
     #[test]

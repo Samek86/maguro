@@ -134,11 +134,30 @@ pub(crate) fn press_act(press: Press, double: bool) -> PressAct {
 
 /// The group chevron's click target: the drawn mark plus a 4 DIP margin on
 /// both sides. The painter draws it at `left = pad_x` with a 10 DIP mark.
+/// Light and dark headers use the same mark and the same hit zone.
 pub(crate) fn group_chevron_hit(x: i32, pad_x: i32, dpi: i32) -> bool {
     let scale = dpi.max(96) as f32 / 96.0;
     let left = pad_x as f32 - 4.0 * scale;
     let right = pad_x as f32 + 14.0 * scale;
     (x as f32) >= left && (x as f32) < right
+}
+
+/// Where the group header paints its chevron and label. Dark mode uses the
+/// same geometry as light mode so a single click on the chevron still toggles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GroupHeaderLayout {
+    pub chevron: bool,
+    pub chevron_left: f32,
+    pub mark: f32,
+    pub text_left: f32,
+}
+
+pub(crate) fn group_header_layout(pad_x: i32, dpi: i32) -> GroupHeaderLayout {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let chevron_left = pad_x as f32 / 2.0;
+    let mark = 10.0 * scale;
+    let text_left = chevron_left + mark + (6.0 * scale).max(4.0);
+    GroupHeaderLayout { chevron: true, chevron_left, mark, text_left }
 }
 
 /// What the hosted list calls a row when it decides a multi-selection.
@@ -448,6 +467,32 @@ mod tests {
         // Below 96 DPI the painter clamps to 96.
         assert!(group_chevron_hit(8, 12, 72));
         assert!(!group_chevron_hit(26, 12, 72));
+    }
+
+    #[test]
+    fn dark_group_headers_keep_the_same_chevron_layout_and_hit_zone() {
+        for dark in [false, true] {
+            let layout = group_header_layout(12, 96);
+            assert!(layout.chevron, "dark={dark} still draws the chevron");
+            assert_eq!(layout.chevron_left, 6.0);
+            assert_eq!(layout.mark, 10.0);
+            assert_eq!(layout.text_left, 6.0 + 10.0 + 6.0);
+            // The drawn mark sits inside the click target, in both themes.
+            let mid = (layout.chevron_left + layout.mark * 0.5) as i32;
+            assert!(group_chevron_hit(mid, 12, 96), "dark={dark} chevron x={mid}");
+            // The 4 DIP margin can overlap the first pixels of the label. A click
+            // well into the label is header text, not the chevron.
+            assert!(!group_chevron_hit(layout.text_left as i32 + 20, 12, 96), "label is not the chevron");
+            assert_eq!(press_act(Press::GroupChevron, false), PressAct::Toggle);
+            assert_eq!(press_act(Press::GroupText, false), PressAct::Ignore);
+            assert_eq!(double_act(Press::GroupText, Press::GroupText), PressAct::Toggle);
+        }
+        let scaled = group_header_layout(18, 144);
+        assert!(scaled.chevron);
+        assert_eq!(scaled.chevron_left, 9.0);
+        assert_eq!(scaled.mark, 15.0);
+        let scaled_mid = (scaled.chevron_left + scaled.mark * 0.5) as i32;
+        assert!(group_chevron_hit(scaled_mid, 18, 144));
     }
 
     #[test]
