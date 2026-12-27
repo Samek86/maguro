@@ -621,6 +621,10 @@ pub(crate) struct Flow {
     row_y: Vec<Vec<i32>>,
     /// Listing epoch this flow was built for. Zero until the window assigns it.
     pub built: u64,
+    /// List view: items fill down a column inside each group.
+    pub vertical: bool,
+    /// List view: items in one column. Other modes keep this unused.
+    pub down: usize,
 }
 
 impl Flow {
@@ -636,6 +640,8 @@ impl Flow {
             origin_x: 0,
             row_y: Vec::new(),
             built: 0,
+            vertical: false,
+            down: 1,
         }
     }
 
@@ -655,9 +661,9 @@ impl Flow {
 
     pub(crate) fn item_h(&self, item: usize) -> i32 {
         let Some(band) = self.band_of_item(item) else { return self.cell_h.max(1) };
-        let columns = self.columns.max(1);
         let start = self.bands.get(band).map(|item| item.item_start as usize).unwrap_or(0);
-        let row = item.saturating_sub(start) / columns;
+        let offset = item.saturating_sub(start);
+        let row = if self.vertical { offset % self.down.max(1) } else { offset / self.columns.max(1) };
         self.row_h_at(band, row)
     }
 
@@ -877,10 +883,18 @@ impl Flow {
             (local / self.cell_h) as usize
         };
         let col = (local_x / self.cell_w.max(1)) as usize;
-        if col >= self.columns {
-            return Place::Miss;
-        }
-        let offset = row.saturating_mul(self.columns).saturating_add(col);
+        let offset = if self.vertical {
+            let down = self.down.max(1);
+            if row >= down {
+                return Place::Miss;
+            }
+            col.saturating_mul(down).saturating_add(row)
+        } else {
+            if col >= self.columns {
+                return Place::Miss;
+            }
+            row.saturating_mul(self.columns).saturating_add(col)
+        };
         if offset >= self.bands[band].item_len as usize {
             return Place::Miss;
         }
@@ -894,8 +908,12 @@ impl Flow {
             return None;
         }
         let offset = item - self.bands[band].item_start as usize;
-        let col = offset % self.columns;
-        let row = offset / self.columns;
+        let (row, col) = if self.vertical {
+            let down = self.down.max(1);
+            (offset % down, offset / down)
+        } else {
+            (offset / self.columns, offset % self.columns)
+        };
         let x = self.origin_x.saturating_add(col as i32 * self.cell_w.max(1));
         let y = self.icon[band].saturating_add(self.group_h).saturating_add(self.row_y_at(band, row));
         Some((x, y))
@@ -958,9 +976,16 @@ impl Flow {
                 }
                 (first, ((last_y - grid_top) / self.cell_h) as usize)
             };
-            let start = band.item_start as usize + first.saturating_mul(self.columns);
-            let end = band.item_start as usize + (last + 1).saturating_mul(self.columns);
-            let end = end.min((band.item_start + band.item_len) as usize);
+            let (start, end) = if self.vertical {
+                // A List group is as tall as one column. Every item in the band
+                // shares that height, so a y-hit returns the whole group.
+                let start = band.item_start as usize;
+                (start, start + band.item_len as usize)
+            } else {
+                let start = band.item_start as usize + first.saturating_mul(self.columns);
+                let end = band.item_start as usize + (last + 1).saturating_mul(self.columns);
+                (start, end.min((band.item_start + band.item_len) as usize))
+            };
             let start = start.min(end);
             out.extend(start..end);
         }
@@ -1146,7 +1171,37 @@ pub(crate) fn layout(spec: GroupSpec, mut bands: Vec<Band>, collapsed: &HashSet<
         detail.push(rows);
         icon.push(y);
     }
-    Flow { bands, detail, icon, columns, cell_w, cell_h, group_h, origin_x: 0, row_y: Vec::new(), built: 0 }
+    Flow { bands, detail, icon, columns, cell_w, cell_h, group_h, origin_x: 0, row_y: Vec::new(), built: 0, vertical: false, down: 1 }
+}
+
+/// Grouped List: each band is a header plus a vertical-flow block `down` rows tall.
+pub(crate) fn layout_list(spec: GroupSpec, mut bands: Vec<Band>, collapsed: &HashSet<String>, down: usize, cell_w: i32, cell_h: i32, group_h: i32) -> Flow {
+    let down = down.max(1);
+    let cell_h = cell_h.max(1);
+    let cell_w = cell_w.max(1);
+    let group_h = group_h.max(1);
+    for band in &mut bands {
+        band.collapsed = is_collapsed(collapsed, spec.key, &band.id);
+    }
+    let mut detail = Vec::with_capacity(bands.len() + 1);
+    let mut icon = Vec::with_capacity(bands.len() + 1);
+    let mut rows = 0u32;
+    let mut y = 0i32;
+    detail.push(0);
+    icon.push(0);
+    for band in &bands {
+        rows = rows.saturating_add(1);
+        y = y.saturating_add(group_h);
+        if !band.collapsed {
+            rows = rows.saturating_add(band.item_len);
+            let shown = (band.item_len as usize).min(down).max(if band.item_len == 0 { 0 } else { 1 });
+            y = y.saturating_add((shown as i32).saturating_mul(cell_h));
+        }
+        detail.push(rows);
+        icon.push(y);
+    }
+    let columns = bands.iter().map(|band| (band.item_len as usize).div_ceil(down).max(1)).max().unwrap_or(1);
+    Flow { bands, detail, icon, columns, cell_w, cell_h, group_h, origin_x: 0, row_y: Vec::new(), built: 0, vertical: true, down }
 }
 
 /// Replace uniform icon rows with the flat grid's short/tall step.

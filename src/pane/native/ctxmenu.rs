@@ -129,8 +129,8 @@ pub(crate) fn parent_menu(label: &str) -> Option<ParentMenu> {
     }
 }
 
-/// Explorer View menu order. List, tiles, and content keep their shell modes
-/// so [`crate::pane::commit_pane_view`] can hand those folders back to Explorer.
+/// Explorer View menu order. Content keeps its shell mode so
+/// [`crate::pane::commit_pane_view`] can hand that folder back to Explorer.
 pub(crate) fn view_from_label(label: &str) -> Option<(i32, i32)> {
     match fold_label(label).as_str() {
         "extra large icons" | "아주 큰 아이콘" | "特大アイコン" | "très grandes icônes" | "extra große symbole" | "огромные значки" => {
@@ -911,6 +911,7 @@ mod tests {
         assert_eq!(view_from_index(5), Some((4, 16)));
         assert_eq!(view_from_index(7), Some((8, 32)));
         assert_eq!(super::super::grid::from_shell(4, 16), Some(super::super::grid::Mode::Details));
-        assert_eq!(super::super::grid::from_shell(3, 16), None);
+        assert_eq!(super::super::grid::from_shell(3, 16), Some(super::super::grid::Mode::List));
+        assert_eq!(super::super::grid::from_shell(6, 48), Some(super::super::grid::Mode::Tiles));
     }
 }
