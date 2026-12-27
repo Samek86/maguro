@@ -208,6 +208,7 @@ pub(crate) unsafe fn delete_font(font: HFONT) {
         return;
     }
     forget_line_metrics(font);
+    super::forget_crumb_ink(font);
     _ = DeleteObject(font.into());
 }
 
