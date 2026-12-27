@@ -354,10 +354,110 @@ fn latin_body_from_metrics(m: LineMetrics) -> InkSpan {
     InkSpan { from: leading, to: m.ascent.max(leading + 1) }
 }
 
-/// CJK ink of `s`. Latin letters in a mixed name stay on the CJK baseline and
-/// do not enlarge the box with a descender.
+/// True when the selected face actually contains `ch`. A missing glyph still
+/// returns a `.notdef` outline from `GetGlyphOutlineW`, which is not the ink
+/// DrawText paints through font linking.
+unsafe fn font_has_char(dc: HDC, ch: char) -> bool {
+    let mut wide = [0u16; 2];
+    let units = ch.encode_utf16(&mut wide);
+    let mut idx = [0u16; 2];
+    let got = GetGlyphIndicesW(dc, PCWSTR(units.as_ptr()), units.len() as i32, idx.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS);
+    got != u32::MAX && idx[..units.len()].iter().all(|&i| i != 0xFFFF)
+}
+
+/// CJK ink of `s` from outlines in the selected face. Missing glyphs are skipped
+/// so a `.notdef` box cannot stand in for a linked fallback face.
 unsafe fn cjk_run_span(dc: HDC, s: &str, ascent: i32) -> Option<InkSpan> {
-    span_of(dc, s.chars().filter(|c| is_cjk_ink(*c)), ascent)
+    let mut from = i32::MAX;
+    let mut to = i32::MIN;
+    for ch in s.chars().filter(|c| is_cjk_ink(*c)) {
+        if !font_has_char(dc, ch) {
+            continue;
+        }
+        if let Some(span) = glyph_span(dc, ch, ascent) {
+            from = from.min(span.from);
+            to = to.max(span.to);
+        }
+    }
+    (to > from).then_some(InkSpan { from, to })
+}
+
+/// True when any CJK character in `s` is absent from the selected face and will
+/// be drawn by font linking.
+unsafe fn cjk_needs_fallback(dc: HDC, s: &str) -> bool {
+    s.chars().any(|c| is_cjk_ink(c) && !font_has_char(dc, c))
+}
+
+/// Rasterized ink of the CJK characters in `s`, relative to the selected face's
+/// em top. DrawText linking is what the address bar paints, so the black box
+/// has to come from that same path when the UI face has no CJK outlines.
+unsafe fn rendered_cjk_span(dc: HDC, font: HFONT, s: &str, m: LineMetrics) -> Option<InkSpan> {
+    let cjk: String = s.chars().filter(|c| is_cjk_ink(*c)).collect();
+    if cjk.is_empty() || m.ascent <= 0 {
+        return None;
+    }
+    let mut words: Vec<u16> = cjk.encode_utf16().collect();
+    let pad = m.height().max(m.ascent) + 4;
+    let mut sz = SIZE::default();
+    let old_src = SelectObject(dc, font.into());
+    let _ = GetTextExtentPoint32W(dc, &words, &mut sz);
+    if !old_src.is_invalid() {
+        SelectObject(dc, old_src);
+    }
+    let w = (sz.cx + 8).max(16);
+    let h = pad * 2 + m.height().max(1);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits_ptr = std::ptr::null_mut();
+    let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0).ok()?;
+    let mem = CreateCompatibleDC(Some(dc));
+    if mem.is_invalid() || bits_ptr.is_null() {
+        let _ = DeleteObject(bmp.into());
+        if !mem.is_invalid() {
+            let _ = DeleteDC(mem);
+        }
+        return None;
+    }
+    let old_bmp = SelectObject(mem, bmp.into());
+    let old_font = SelectObject(mem, font.into());
+    fill(mem, RECT { left: 0, top: 0, right: w, bottom: h }, 0xFFFFFF);
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, cref(0));
+    let mut placed = RECT { left: 2, top: pad, right: w - 2, bottom: pad + m.height().max(1) };
+    DrawTextW(mem, &mut words, &mut placed, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_TOP | DT_NOCLIP);
+    let _ = GdiFlush();
+    let bits = std::slice::from_raw_parts(bits_ptr as *const u8, (w * h * 4) as usize);
+    let mut first = None;
+    let mut last = 0;
+    for y in 0..h {
+        let row = (y * w * 4) as usize;
+        let hit = (0..w).any(|x| {
+            let i = row + (x * 4) as usize;
+            (bits[i] as i32 - 255).abs() + (bits[i + 1] as i32 - 255).abs() + (bits[i + 2] as i32 - 255).abs() > 40
+        });
+        if hit {
+            if first.is_none() {
+                first = Some(y);
+            }
+            last = y;
+        }
+    }
+    SelectObject(mem, old_font);
+    SelectObject(mem, old_bmp);
+    let _ = DeleteDC(mem);
+    let _ = DeleteObject(bmp.into());
+    let top = first?;
+    Some(InkSpan { from: top - pad, to: last + 1 - pad })
 }
 
 /// This Latin/Cyrillic run's ink, with descenders clipped at the baseline.
@@ -489,7 +589,11 @@ unsafe fn crumb_ink_span(dc: HDC, font: HFONT, s: &str, m: LineMetrics) -> Optio
             if let Some(hit) = cached_run_ink(font, s) {
                 hit.or(Some(latin))
             } else {
-                let span = cjk_run_span(dc, s, m.ascent).or_else(|| run_span(dc, s, m.ascent));
+                let span = if cjk_needs_fallback(dc, s) {
+                    rendered_cjk_span(dc, font, s, m).or_else(|| cjk_run_span(dc, s, m.ascent))
+                } else {
+                    cjk_run_span(dc, s, m.ascent).or_else(|| run_span(dc, s, m.ascent))
+                };
                 remember_run_ink(font, s, span);
                 span.or(Some(latin))
             }
@@ -2494,7 +2598,7 @@ mod crumb_ink_center_tests {
         let descenders: &[&str] = &["AppData", "Русская папка", "Папка"];
         unsafe {
             for face in ["Segoe UI", "Yu Gothic UI", "Malgun Gothic"] {
-                for dpi in [96, 144, 192] {
+                for dpi in [96, 120, 144, 192] {
                     let px = (FONT_PX * dpi / 96).max(1);
                     let font = CreateFontIndirectW(&logfont(face, px));
                     assert!(!font.is_invalid(), "{face} {dpi}");
