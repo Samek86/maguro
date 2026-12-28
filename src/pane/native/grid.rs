@@ -110,8 +110,14 @@ pub(crate) fn from_shell(mode: i32, icon: i32) -> Option<Mode> {
         6 => Some(Mode::Tiles),
         5 => Some(Mode::ExtraLarge),
         1 => {
-            let icon = if icon <= 0 { 96 } else { icon };
-            if (icon - 48).abs() < (icon - 96).abs() { Some(Mode::Medium) } else { Some(Mode::Large) }
+            // Extra-large icons stay FVM_ICON on some Explorer builds and only
+            // change the image size. 192 sits between large (96) and extra (256).
+            if icon >= 192 {
+                Some(Mode::ExtraLarge)
+            } else {
+                let icon = if icon <= 0 { 96 } else { icon };
+                if (icon - 48).abs() < (icon - 96).abs() { Some(Mode::Medium) } else { Some(Mode::Large) }
+            }
         }
         _ => None,
     }
@@ -1674,6 +1680,7 @@ mod tests {
         assert_eq!(from_shell(1, 96), Some(Mode::Large));
         assert_eq!(from_shell(1, 0), Some(Mode::Large));
         assert_eq!(from_shell(1, 72), Some(Mode::Large));
+        assert_eq!(from_shell(1, 256), Some(Mode::ExtraLarge));
         assert_eq!(from_shell(5, 256), Some(Mode::ExtraLarge));
         assert_eq!(from_shell(3, 16), Some(Mode::List));
         assert_eq!(from_shell(6, 48), Some(Mode::Tiles));

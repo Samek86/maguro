@@ -359,7 +359,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "nav-back" | "nav-forward" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" | "theme" | "filter" | "chrome" | "refresh" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "nav-back" | "nav-forward" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" | "theme" | "filter" | "chrome" | "refresh" | "focus-list" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -455,6 +455,9 @@ fn handle_key(value: &Value) -> String {
     let alt = value.get("alt").and_then(|item| item.as_bool()).unwrap_or(false);
     let shift = value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false);
     let target = value.get("target").and_then(|item| item.as_str()).unwrap_or("list");
+    if target == "list" {
+        let _ = call_ui(r#"{"v":1,"cmd":"focus-list"}"#);
+    }
     let info = call_ui(r#"{"v":1,"cmd":"info"}"#);
     let mut hwnd = match hwnd_from_info(&info, target) {
         Ok(hwnd) => hwnd,
@@ -693,6 +696,7 @@ fn dispatch_ui(line: &str) -> String {
         "filter" => filter_reply(&value),
         "chrome" => chrome_reply(),
         "refresh" => refresh_reply(),
+        "focus-list" => focus_list_reply(),
         "reconnect" => reconnect_reply(&value),
         "jump-folders" => jump_folders_reply(),
         "dialog-menu" => dialog_menu_reply(&value),
@@ -1211,7 +1215,7 @@ fn post_mouse(hwnd: HWND, msg: u32, x: i32, y: i32, ctrl: bool, shift: bool, but
 }
 
 fn settle_state() -> String {
-    std::thread::sleep(Duration::from_millis(60));
+    std::thread::sleep(Duration::from_millis(140));
     call_ui(r#"{"v":1,"cmd":"state"}"#)
 }
 
@@ -1233,6 +1237,14 @@ fn focus_reply() -> String {
 }
 
 fn focus_act(value: &Value, select: bool) -> String {
+    if !showing(crate::active_pane()) {
+        let index = value.get("index").and_then(|item| item.as_i64());
+        let name = value.get("name").and_then(|item| item.as_str());
+        return match unsafe { crate::harness_shell::shell_focus(crate::active_pane(), index, name, select) } {
+            Ok(body) => finish(body),
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -1457,6 +1469,11 @@ fn chrome_reply() -> String {
 fn refresh_reply() -> String {
     unsafe { crate::harness_shell::refresh_pane(crate::active_pane()) };
     state_reply()
+}
+
+fn focus_list_reply() -> String {
+    unsafe { crate::harness_shell::focus_list(crate::active_pane()) };
+    chrome_reply()
 }
 
 fn nav_up_reply() -> String {
@@ -3095,7 +3112,7 @@ mod tests {
 
     #[test]
     fn explorer_pane_commands_are_known() {
-        for cmd in ["theme", "filter", "chrome", "refresh", "nav-back", "nav-forward", "dblclick", "wheel"] {
+        for cmd in ["theme", "filter", "chrome", "refresh", "nav-back", "nav-forward", "dblclick", "wheel", "focus-list"] {
             let line = format!(r#"{{"v":1,"cmd":"{cmd}"}}"#);
             let body: Value = serde_json::from_str(&handle_line(&line)).unwrap();
             let error = body["error"].as_str().unwrap_or("");

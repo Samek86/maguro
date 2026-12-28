@@ -160,14 +160,31 @@ function Find-RowIndex($State, [string]$Name) {
     return -1
 }
 
+function Reset-ListTop([string]$Pipe) {
+    try { [void](Invoke-H $Pipe @{ cmd = 'focus-list' }) } catch { }
+    try { [void](Invoke-H $Pipe @{ cmd = 'key'; vk = 36; target = 'list' }) } catch { }
+    try { [void](Invoke-H $Pipe @{ cmd = 'scroll'; index = 0 }) } catch { }
+    Start-Sleep -Milliseconds 200
+}
+
 function Find-RowIndexFresh([string]$Pipe, [string]$Name) {
+    Reset-ListTop $Pipe
     $state = Get-State $Pipe
     $idx = Find-RowIndex $state $Name
-    if ($idx -ge 0) { return $idx }
+    if ($idx -ge 0) {
+        try { [void](Invoke-H $Pipe @{ cmd = 'scroll'; name = $Name }) } catch { }
+        try { [void](Invoke-H $Pipe @{ cmd = 'focus'; name = $Name }) } catch { }
+        return $idx
+    }
     $visible = Invoke-H $Pipe @{ cmd = 'visible' }
     foreach ($row in @($visible.rows)) {
         if ($row.name -and ($row.name -eq $Name -or $row.name -like "$Name*")) { return [int]$row.index }
     }
+    try {
+        [void](Invoke-H $Pipe @{ cmd = 'scroll'; name = $Name })
+        $focused = Invoke-H $Pipe @{ cmd = 'focus'; name = $Name }
+        if ($null -ne (Get-Prop $focused 'index')) { return [int]$focused.index }
+    } catch { }
     throw "row not found: $Name"
 }
 
@@ -316,23 +333,36 @@ public static class PaneE2EClose {
 }
 
 function Close-Launched {
-    foreach ($proc in @($script:Launched)) {
-        if ($null -eq $proc) { continue }
-        $root = 0
-        try { $root = [int]$proc.Id } catch { continue }
+    $ids = New-Object System.Collections.Generic.List[int]
+    try {
+        foreach ($proc in $script:Launched) {
+            if ($null -eq $proc) { continue }
+            try { [void]$ids.Add([int]$proc.Id) } catch { }
+        }
+    } catch { }
+    try { $script:Launched.Clear() } catch {
+        $script:Launched = New-Object System.Collections.Generic.List[object]
+    }
+    foreach ($root in $ids) {
+        if ($root -le 0) { continue }
         if ($script:PrePids -contains $root) { continue }
         $alive = $true
-        try { $alive = -not $proc.HasExited } catch { $alive = $false }
+        try {
+            $live = Get-Process -Id $root -ErrorAction SilentlyContinue
+            if ($null -eq $live) { $alive = $false }
+        } catch { $alive = $false }
         if (-not $alive) { continue }
         try { [PaneE2EClose]::ClosePid([uint32]$root) } catch { }
-        $exited = $false
-        try { $exited = $proc.WaitForExit(8000) } catch { $exited = $true }
-        if (-not $exited) {
+        $deadline = (Get-Date).AddSeconds(8)
+        while ((Get-Date) -lt $deadline) {
+            $still = Get-Process -Id $root -ErrorAction SilentlyContinue
+            if ($null -eq $still) { break }
+            Start-Sleep -Milliseconds 200
+        }
+        if ($null -ne (Get-Process -Id $root -ErrorAction SilentlyContinue)) {
             try { Stop-Process -Id $root -Force -ErrorAction SilentlyContinue } catch { }
-            try { [void]$proc.WaitForExit(4000) } catch { }
         }
     }
-    $script:Launched.Clear()
 }
 
 function Connect-Pipe([string]$Leaf, $Proc) {
@@ -643,10 +673,13 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         if ([int]$reply.count -lt 1) { throw 'context menu had no items' }
         $labels = @($reply.labels | ForEach-Object { [string]$_ })
         $joined = ($labels -join ' | ')
-        if ($Need -and -not ($labels | Where-Object { $_ -match $Need })) {
-            # Explorer labels follow the UI language. A non-empty menu is still a pass
-            # when the expected English verb is missing, as long as the popup opened.
-            if ($labels.Count -lt 1) { throw "menu labels: $joined" }
+        $headerMenu = $labels | Where-Object { $_ -match 'Size Column|Size All Columns|해당 열|모든 열|列の幅|すべての列' }
+        $itemVerb = $labels | Where-Object { $_ -match 'Open|Copy|Cut|Paste|Rename|Delete|열기|복사|잘라내기|붙여넣기|이름 바꾸기|삭제|開く|コピー|切り取り|貼り付け|名前の変更|削除' }
+        if ($headerMenu -and -not $itemVerb) {
+            throw "right-click opened the column header menu: $joined"
+        }
+        if ($Need -and -not ($labels | Where-Object { $_ -match $Need }) -and -not $itemVerb) {
+            throw "menu labels: $joined"
         }
         if (-not $reply.closed) { throw 'menu did not close' }
         return $joined
@@ -688,13 +721,13 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 35; target = 'list' }) # End
         $end = Get-State $leaf
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 36; target = 'list' }) # Home
-        $home = Get-State $leaf
+        $homeState = Get-State $leaf
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 34; target = 'list' }) # PageDown
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 33; target = 'list' }) # PageUp
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 39; target = 'list' }) # Right
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 37; target = 'list' }) # Left
         if ($null -eq $down.focus -and $null -eq $down.focus_name) { throw 'Down did not move focus' }
-        "home=$($home.focus_name) end=$($end.focus_name) start=$($start.focus_name)"
+        "home=$($homeState.focus_name) end=$($end.focus_name) start=$($start.focus_name)"
     }
 
     Invoke-Case $ModeName $ThemeName 'key.shift-arrows' {
@@ -782,21 +815,34 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
     Invoke-Case $ModeName $ThemeName 'key.rename.apply' {
         $idx = Find-RowIndexFresh $leaf 'rename-me.txt'
         [void](Invoke-H $leaf @{ cmd = 'click'; index = $idx })
+        [void](Invoke-H $leaf @{ cmd = 'focus-list' })
         [void](Invoke-H $leaf @{ cmd = 'rename' })
-        Start-Sleep -Milliseconds 200
+        $opened = $false
+        for ($n = 0; $n -lt 20; $n++) {
+            Start-Sleep -Milliseconds 100
+            $state = Get-State $leaf
+            if ((Get-Prop $state 'rename') -and (Get-Prop $state.rename 'open')) { $opened = $true; break }
+        }
+        if (-not $opened) { throw 'inline rename did not open' }
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 65; ctrl = $true; target = 'list' })
         [void](Invoke-H $leaf @{ cmd = 'char'; text = 'renamed-ok.txt' })
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 13; target = 'list' })
-        Start-Sleep -Milliseconds 400
+        $deadline = (Get-Date).AddSeconds(4)
+        while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath (Join-Path $sandbox 'renamed-ok.txt'))) {
+            Start-Sleep -Milliseconds 150
+        }
         if (-not (Test-Path -LiteralPath (Join-Path $sandbox 'renamed-ok.txt'))) { throw 'rename did not create renamed-ok.txt' }
         $idx = Find-RowIndexFresh $leaf 'renamed-ok.txt'
         [void](Invoke-H $leaf @{ cmd = 'click'; index = $idx })
         [void](Invoke-H $leaf @{ cmd = 'rename' })
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 250
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 65; ctrl = $true; target = 'list' })
         [void](Invoke-H $leaf @{ cmd = 'char'; text = 'rename-me.txt' })
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 13; target = 'list' })
-        Start-Sleep -Milliseconds 400
+        $deadline = (Get-Date).AddSeconds(4)
+        while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath (Join-Path $sandbox 'rename-me.txt'))) {
+            Start-Sleep -Milliseconds 150
+        }
         if (-not (Test-Path -LiteralPath (Join-Path $sandbox 'rename-me.txt'))) { throw 'rename back failed' }
         'renamed and restored'
     }
@@ -952,12 +998,12 @@ try {
             } catch {
                 Add-Result $modeName $themeName 'launch' 'FAIL' $_.Exception.Message
             } finally {
-                Close-Launched
+                try { Close-Launched } catch { Add-Result $modeName $themeName 'cleanup' 'FAIL' $_.Exception.Message }
             }
         }
     }
 } finally {
-    Close-Launched
+    try { Close-Launched } catch { Add-Result 'cleanup' '-' 'close' 'FAIL' $_.Exception.Message }
     $after = Get-FileSha256 $script:AppDataJson
     if ($script:AppDataHashBefore -ne $after) {
         Add-Result 'isolation' '-' 'appdata.hash' 'FAIL' "APPDATA maguro.json hash changed ($($script:AppDataHashBefore) -> $after)"
@@ -971,7 +1017,7 @@ try {
     }
     Write-Reports $OutDir
     if (-not $KeepArtifacts) {
-        foreach ($root in @($script:TempRoots)) {
+        foreach ($root in $script:TempRoots) {
             try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue } catch { }
         }
     }
