@@ -1102,17 +1102,9 @@ fn handle_click(value: &Value) -> String {
     let Some((x, y)) = point_xy(&point) else { return point };
     let anchor = if shift && !ctrl { state_focus_index() } else { None };
     apply_mods(ctrl, shift, false);
-    if shift && !ctrl {
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_SHIFT.0 as usize), LPARAM(1)) };
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_LSHIFT.0 as usize), LPARAM(1)) };
-    }
     let clicked = post_click(hwnd, x, y, ctrl, shift);
     std::thread::sleep(Duration::from_millis(120));
     let mut state = settle_state();
-    if shift && !ctrl {
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_LSHIFT.0 as usize), LPARAM(1)) };
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_SHIFT.0 as usize), LPARAM(1)) };
-    }
     restore_mods();
     if !clicked {
         return fail("the click could not be posted");
@@ -1301,13 +1293,30 @@ fn handle_wheel(value: &Value) -> String {
         return posted;
     }
     std::thread::sleep(Duration::from_millis(220));
-    let after = state_with_scroll();
+    let mut after = state_with_scroll();
+    if scroll_percent(&after) <= 0.0 && delta < 0 {
+        let pane = crate::active_pane();
+        let list = unsafe { crate::harness_shell::shown_hwnd(pane) };
+        let _ = explorer_uia_page(list, true);
+        std::thread::sleep(Duration::from_millis(220));
+        after = state_with_scroll();
+    } else if delta > 0 && scroll_percent(&before) > 0.0 && scroll_percent(&after) >= scroll_percent(&before) {
+        let pane = crate::active_pane();
+        let list = unsafe { crate::harness_shell::shown_hwnd(pane) };
+        let _ = explorer_uia_page(list, false);
+        std::thread::sleep(Duration::from_millis(220));
+        after = state_with_scroll();
+    }
     if !scroll_moved(&before, &after) {
         let _ = call_ui(&json!({"v": 1, "cmd": "vscroll", "down": delta < 0}).to_string());
         std::thread::sleep(Duration::from_millis(220));
         return state_with_scroll();
     }
     after
+}
+
+fn scroll_percent(state: &str) -> f64 {
+    serde_json::from_str::<Value>(state).ok().and_then(|body| body.get("scroll_percent").and_then(|item| item.as_f64())).unwrap_or(0.0)
 }
 
 fn scroll_moved(before: &str, after: &str) -> bool {
@@ -2247,7 +2256,7 @@ fn merge_explorer_scroll(reply: String) -> String {
     if let Some(map) = body.as_object_mut() {
         map.insert("item0_y".into(), json!(item_top));
         map.insert("scroll_percent".into(), json!(percent));
-        let derived = if percent > 0.05 { (percent * 10.0).round() as i64 } else { 0 };
+        let derived = if percent > 0.05 { (percent * 100.0).round() as i64 } else { 0 };
         let current = map.get("scroll_pos").and_then(|item| item.as_i64()).unwrap_or(0);
         if derived > current {
             map.insert("scroll_pos".into(), json!(derived));
@@ -2272,23 +2281,21 @@ fn explorer_uia_scroll(list: HWND) -> Option<(i32, f64)> {
         let auto: windows::Win32::UI::Accessibility::IUIAutomation =
             CoCreateInstance(&windows::Win32::UI::Accessibility::CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
         let root = auto.ElementFromHandle(list).ok()?;
-        let mut percent = root
-            .GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationScrollPattern>(windows::Win32::UI::Accessibility::UIA_ScrollPatternId)
-            .ok()
+        let scroll_el = find_scroll_element(&auto, &root);
+        let mut percent = scroll_el
+            .as_ref()
+            .and_then(|el| {
+                el.GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationScrollPattern>(windows::Win32::UI::Accessibility::UIA_ScrollPatternId)
+                    .ok()
+            })
             .and_then(|pattern| pattern.CurrentVerticalScrollPercent().ok())
             .unwrap_or(-1.0);
         if percent < 0.0 {
-            let mut control = uia_i4(windows::Win32::UI::Accessibility::UIA_ListControlTypeId.0);
-            if let Ok(cond) = auto.CreatePropertyCondition(windows::Win32::UI::Accessibility::UIA_ControlTypePropertyId, &control) {
-                if let Ok(list_el) = root.FindFirst(windows::Win32::UI::Accessibility::TreeScope_Descendants, &cond) {
-                    percent = list_el
-                        .GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationScrollPattern>(windows::Win32::UI::Accessibility::UIA_ScrollPatternId)
-                        .ok()
-                        .and_then(|pattern| pattern.CurrentVerticalScrollPercent().ok())
-                        .unwrap_or(-1.0);
-                }
-            }
-            let _ = VariantClear(&mut control);
+            percent = root
+                .GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationScrollPattern>(windows::Win32::UI::Accessibility::UIA_ScrollPatternId)
+                .ok()
+                .and_then(|pattern| pattern.CurrentVerticalScrollPercent().ok())
+                .unwrap_or(-1.0);
         }
         let mut item_cond = uia_i4(windows::Win32::UI::Accessibility::UIA_ListItemControlTypeId.0);
         let item_top = auto
@@ -2304,6 +2311,80 @@ fn explorer_uia_scroll(list: HWND) -> Option<(i32, f64)> {
             .unwrap_or(0);
         let _ = VariantClear(&mut item_cond);
         Some((item_top, if percent < 0.0 { 0.0 } else { percent }))
+    }
+}
+
+fn find_scroll_element(
+    auto: &windows::Win32::UI::Accessibility::IUIAutomation,
+    root: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    unsafe {
+        let mut available = uia_bool(true);
+        let found = auto
+            .CreatePropertyCondition(windows::Win32::UI::Accessibility::UIA_IsScrollPatternAvailablePropertyId, &available)
+            .ok()
+            .and_then(|cond| root.FindFirst(windows::Win32::UI::Accessibility::TreeScope_Subtree, &cond).ok());
+        let _ = VariantClear(&mut available);
+        if found.is_some() {
+            return found;
+        }
+        let mut class = uia_bstr("UIItemsView");
+        let found = auto
+            .CreatePropertyCondition(windows::Win32::UI::Accessibility::UIA_ClassNamePropertyId, &class)
+            .ok()
+            .and_then(|cond| root.FindFirst(windows::Win32::UI::Accessibility::TreeScope_Descendants, &cond).ok());
+        let _ = VariantClear(&mut class);
+        found
+    }
+}
+
+fn explorer_uia_page(list: HWND, down: bool) -> bool {
+    if list.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(auto) = CoCreateInstance::<_, windows::Win32::UI::Accessibility::IUIAutomation>(
+            &windows::Win32::UI::Accessibility::CUIAutomation,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) else {
+            return false;
+        };
+        let Ok(root) = auto.ElementFromHandle(list) else { return false };
+        let Some(el) = find_scroll_element(&auto, &root) else { return false };
+        let Ok(pattern) = el.GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationScrollPattern>(
+            windows::Win32::UI::Accessibility::UIA_ScrollPatternId,
+        ) else {
+            return false;
+        };
+        let vertical = if down {
+            windows::Win32::UI::Accessibility::ScrollAmount_LargeIncrement
+        } else {
+            windows::Win32::UI::Accessibility::ScrollAmount_LargeDecrement
+        };
+        pattern.Scroll(windows::Win32::UI::Accessibility::ScrollAmount_NoAmount, vertical).is_ok()
+    }
+}
+
+fn uia_bool(value: bool) -> VARIANT {
+    unsafe {
+        let mut variant: VARIANT = std::mem::zeroed();
+        let bytes = &mut variant as *mut VARIANT as *mut u8;
+        (bytes as *mut u16).write(windows::Win32::System::Variant::VT_BOOL.0);
+        bytes.add(8).cast::<i16>().write(if value { -1 } else { 0 });
+        variant
+    }
+}
+
+fn uia_bstr(text: &str) -> VARIANT {
+    let raw = windows::core::BSTR::from(text).into_raw();
+    unsafe {
+        let mut variant: VARIANT = std::mem::zeroed();
+        let bytes = &mut variant as *mut VARIANT as *mut u8;
+        (bytes as *mut u16).write(windows::Win32::System::Variant::VT_BSTR.0);
+        bytes.add(8).cast::<*const u16>().write(raw);
+        variant
     }
 }
 

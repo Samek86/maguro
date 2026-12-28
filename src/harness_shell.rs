@@ -162,9 +162,24 @@ pub(crate) unsafe fn rename_edit_key(vk: u16) -> std::result::Result<(), String>
     if edit.0.is_null() || !IsWindow(Some(edit)).as_bool() {
         return Err("inline rename is not open".to_string());
     }
-    let _ = PostMessageW(Some(edit), WM_KEYDOWN, WPARAM(vk as usize), LPARAM(1));
-    let _ = PostMessageW(Some(edit), WM_KEYUP, WPARAM(vk as usize), LPARAM(1));
+    let _ = SetFocus(Some(edit));
+    let down = key_lparam(vk, false);
+    let up = key_lparam(vk, true);
+    let ch = if vk == VK_ESCAPE.0 { 0x1B } else if vk == VK_RETURN.0 { 0x0D } else { vk as usize };
+    let _ = PostMessageW(Some(edit), WM_KEYDOWN, WPARAM(vk as usize), LPARAM(down));
+    let _ = PostMessageW(Some(edit), WM_CHAR, WPARAM(ch), LPARAM(down));
+    let _ = PostMessageW(Some(edit), WM_KEYUP, WPARAM(vk as usize), LPARAM(up));
     Ok(())
+}
+
+fn key_lparam(vk: u16, up: bool) -> isize {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as isize;
+    let mut lp = 1 | (scan << 16);
+    if up {
+        lp |= 1 << 30;
+        lp |= 1 << 31;
+    }
+    lp
 }
 
 pub(crate) unsafe fn send_wheel(pane: usize, delta: i32) -> bool {
@@ -222,13 +237,9 @@ pub(crate) unsafe fn send_shift_click(pane: usize, x: i32, y: i32) -> bool {
     set_mods(false, true, false, false);
     let lp = ((y as u16 as u32) << 16) | (x as u16 as u32);
     let down = (MK_LBUTTON.0 | MK_SHIFT.0) as usize;
-    let _ = PostMessageW(Some(list), WM_KEYDOWN, WPARAM(VK_SHIFT.0 as usize), LPARAM(1));
-    let _ = PostMessageW(Some(list), WM_KEYDOWN, WPARAM(VK_LSHIFT.0 as usize), LPARAM(1));
     let _ = PostMessageW(Some(list), WM_MOUSEMOVE, WPARAM(MK_SHIFT.0 as usize), LPARAM(lp as isize));
     let _ = PostMessageW(Some(list), WM_LBUTTONDOWN, WPARAM(down), LPARAM(lp as isize));
     let _ = PostMessageW(Some(list), WM_LBUTTONUP, WPARAM(MK_SHIFT.0 as usize), LPARAM(lp as isize));
-    let _ = PostMessageW(Some(list), WM_KEYUP, WPARAM(VK_LSHIFT.0 as usize), LPARAM(1));
-    let _ = PostMessageW(Some(list), WM_KEYUP, WPARAM(VK_SHIFT.0 as usize), LPARAM(1));
     set_mods(false, false, false, true);
     true
 }
