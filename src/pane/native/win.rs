@@ -3990,11 +3990,12 @@ fn band_ids(hwnd: HWND, st: &State, rect: select::Rect) -> Vec<u32> {
         let header_h = m.header_h;
         let row_h = m.row_h;
         let row_left = detail_strip(st);
+        let row_right = detail_row_right(st);
         let flow = &st.flow;
         select::visual_hits_var(
             top,
             flow.detail_len(),
-            width,
+            row_right,
             row_left,
             rect,
             |visual| (flow.detail_screen_y(visual, top, header_h, row_h, gh), flow.detail_px_h(visual, row_h, gh)),
@@ -4008,7 +4009,7 @@ fn band_ids(hwnd: HWND, st: &State, rect: select::Rect) -> Vec<u32> {
         icon_band_hits(&g.rows, st.top, width, g.body_h, rect)
     } else {
         let m = metrics(st.dpi);
-        select::details_hits(st.top, st.rows.len(), m.header_h, m.row_h, width, detail_strip(st), rect)
+        select::details_hits(st.top, st.rows.len(), m.header_h, m.row_h, detail_row_right(st), detail_strip(st), rect)
     };
     views.into_iter().filter_map(|view| st.rows.get(view).copied()).collect()
 }
@@ -6805,6 +6806,11 @@ fn detail_strip(st: &State) -> i32 {
     layout::detail_hit_margin_px(st.dpi)
 }
 
+/// Last visible details column's right edge, in client pixels.
+fn detail_row_right(st: &State) -> i32 {
+    layout::detail_columns_right(&st.widths, shown_of(st), st.scroll_x)
+}
+
 fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
     if st.icon() {
         if st.grouped() {
@@ -6835,10 +6841,11 @@ fn hit_of(hwnd: HWND, st: &State, x: i32, y: i32) -> Hit {
     } else {
         hit_columns(st, x, y, st.rows.len())
     };
-    // Both themes: the left strip is empty space, so a press there clears and a
-    // drag starts a marquee. The column header and a group band are not the
-    // strip. Both themes paint the selection from x=14 DIP.
-    layout::detail_margin_hit(hit, x, detail_strip(st))
+    // Both themes: the left strip and the whitespace past the last column are
+    // empty space, so a press there clears and a drag starts a marquee. The
+    // column header and a group band are not that space. Both themes paint
+    // the selection from x=14 DIP out to the last column.
+    layout::detail_bounds_hit(hit, x, detail_strip(st), detail_row_right(st))
 }
 
 fn shown_of(st: &State) -> &[Column] {
