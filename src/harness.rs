@@ -1310,6 +1310,12 @@ fn handle_wheel(value: &Value) -> String {
     if !scroll_moved(&before, &after) {
         let _ = call_ui(&json!({"v": 1, "cmd": "vscroll", "down": delta < 0}).to_string());
         std::thread::sleep(Duration::from_millis(220));
+        after = state_with_scroll();
+    }
+    if !scroll_moved(&before, &after) {
+        let vk = if delta < 0 { 34 } else { 33 };
+        let _ = handle_key(&json!({"vk": vk, "target": "list"}));
+        std::thread::sleep(Duration::from_millis(220));
         return state_with_scroll();
     }
     after
@@ -2297,7 +2303,7 @@ fn explorer_uia_scroll(list: HWND) -> Option<(i32, f64)> {
                 .and_then(|pattern| pattern.CurrentVerticalScrollPercent().ok())
                 .unwrap_or(-1.0);
         }
-        let mut item_cond = uia_i4(windows::Win32::UI::Accessibility::UIA_ListItemControlTypeId.0);
+        let mut item_cond = VARIANT::from(windows::Win32::UI::Accessibility::UIA_ListItemControlTypeId.0);
         let item_top = auto
             .CreatePropertyCondition(windows::Win32::UI::Accessibility::UIA_ControlTypePropertyId, &item_cond)
             .ok()
@@ -2319,7 +2325,7 @@ fn find_scroll_element(
     root: &windows::Win32::UI::Accessibility::IUIAutomationElement,
 ) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
     unsafe {
-        let mut available = uia_bool(true);
+        let mut available = VARIANT::from(true);
         let found = auto
             .CreatePropertyCondition(windows::Win32::UI::Accessibility::UIA_IsScrollPatternAvailablePropertyId, &available)
             .ok()
@@ -2328,7 +2334,7 @@ fn find_scroll_element(
         if found.is_some() {
             return found;
         }
-        let mut class = uia_bstr("UIItemsView");
+        let mut class = VARIANT::from("UIItemsView");
         let found = auto
             .CreatePropertyCondition(windows::Win32::UI::Accessibility::UIA_ClassNamePropertyId, &class)
             .ok()
@@ -2364,37 +2370,6 @@ fn explorer_uia_page(list: HWND, down: bool) -> bool {
             windows::Win32::UI::Accessibility::ScrollAmount_LargeDecrement
         };
         pattern.Scroll(windows::Win32::UI::Accessibility::ScrollAmount_NoAmount, vertical).is_ok()
-    }
-}
-
-fn uia_bool(value: bool) -> VARIANT {
-    unsafe {
-        let mut variant: VARIANT = std::mem::zeroed();
-        let bytes = &mut variant as *mut VARIANT as *mut u8;
-        (bytes as *mut u16).write(windows::Win32::System::Variant::VT_BOOL.0);
-        bytes.add(8).cast::<i16>().write(if value { -1 } else { 0 });
-        variant
-    }
-}
-
-fn uia_bstr(text: &str) -> VARIANT {
-    let raw = windows::core::BSTR::from(text).into_raw();
-    unsafe {
-        let mut variant: VARIANT = std::mem::zeroed();
-        let bytes = &mut variant as *mut VARIANT as *mut u8;
-        (bytes as *mut u16).write(windows::Win32::System::Variant::VT_BSTR.0);
-        bytes.add(8).cast::<*const u16>().write(raw);
-        variant
-    }
-}
-
-fn uia_i4(value: i32) -> VARIANT {
-    unsafe {
-        let mut variant: VARIANT = std::mem::zeroed();
-        let bytes = &mut variant as *mut VARIANT as *mut u8;
-        (bytes as *mut u16).write(VT_I4.0);
-        bytes.add(8).cast::<i32>().write(value);
-        variant
     }
 }
 

@@ -309,30 +309,39 @@ pub(crate) unsafe fn shown_rename_edit() -> HWND {
     if crate::pane::native::showing(pane) {
         return crate::pane::native::rename_hwnd().unwrap_or_default();
     }
-    let focus = GetFocus();
-    if !focus.0.is_null() && class_name(focus) == "Edit" && IsWindowVisible(focus).as_bool() {
-        return focus;
-    }
     let view = shell_view_hwnd(pane);
     let list = shown_hwnd(pane);
+    let focus = GetFocus();
+    if rename_edit_in_view(focus, view, list) {
+        return focus;
+    }
     if crate::is_sys_list(list) {
         let edit = HWND(SendMessageW(list, LVM_GETEDITCONTROL, None, None).0 as _);
-        if !edit.0.is_null() && IsWindowVisible(edit).as_bool() {
+        if rename_edit_in_view(edit, view, list) {
             return edit;
         }
     }
-    let pane_hwnd = crate::app(|app| app.panes.get(pane).and_then(|slot| slot.as_ref()).map(|slot| slot.hwnd).unwrap_or_default());
-    for root in [view, list, pane_hwnd] {
+    // Address bar and filter boxes are also Edit controls. Only the Shell view
+    // and DirectUIHWND can host Explorer's inline rename edit.
+    for root in [view, list] {
         let found = find_visible_edit(root, 0);
-        if !found.0.is_null() {
+        if rename_edit_in_view(found, view, list) {
             return found;
         }
         let found = enum_edit(root);
-        if !found.0.is_null() {
+        if rename_edit_in_view(found, view, list) {
             return found;
         }
     }
     HWND::default()
+}
+
+unsafe fn rename_edit_in_view(edit: HWND, view: HWND, list: HWND) -> bool {
+    if edit.0.is_null() || !IsWindowVisible(edit).as_bool() || class_name(edit) != "Edit" {
+        return false;
+    }
+    (!view.0.is_null() && (edit == view || IsChild(view, edit).as_bool()))
+        || (!list.0.is_null() && (edit == list || IsChild(list, edit).as_bool()))
 }
 
 unsafe fn enum_edit(root: HWND) -> HWND {

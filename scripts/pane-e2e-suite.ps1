@@ -784,8 +784,18 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
     }
 
     Invoke-Case $ModeName $ThemeName 'mouse.menu.background' {
-        [void](Invoke-H $leaf @{ cmd = 'click'; empty = $true })
-        Open-MenuCase $leaf @{ cmd = 'menu'; bg = $true } (Join-Path $shotDir 'menu-background.png') 'Paste|New|View'
+        try {
+            Go-Sandbox $leaf (Join-Path $sandbox 'folder-a')
+            [void](Invoke-H $leaf @{ cmd = 'view'; mode = 'details' })
+            [void](Invoke-H $leaf @{ cmd = 'click'; empty = $true })
+            $labels = Open-MenuCase $leaf @{ cmd = 'menu'; bg = $true } (Join-Path $shotDir 'menu-background.png') 'Paste|New|View|새로|보기|정렬|貼り付け|新規|表示'
+            if ($labels -match '열기|Open|開く' -and $labels -notmatch '새로|New|新規|보기|View|表示|정렬|Sort') {
+                throw "background click opened a file menu: $labels"
+            }
+            $labels
+        } finally {
+            Go-Sandbox $leaf $sandbox
+        }
     }
 
     Invoke-Case $ModeName $ThemeName 'key.nav' {
