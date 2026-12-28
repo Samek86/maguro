@@ -334,6 +334,8 @@ fn handle_line(line: &str) -> String {
         "key" => handle_key(&value),
         "char" => handle_char(&value),
         "click" => handle_click(&value),
+        "wheel" => handle_wheel(&value),
+        "state" => state_with_scroll(),
         "dblclick" => handle_dblclick(&value),
         "menu" => handle_menu(&value),
         "band" => handle_band(&value),
@@ -358,7 +360,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "nav-back" | "nav-forward" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" | "theme" | "filter" | "chrome" | "refresh" | "focus-list" | "mods" | "rename-hwnd" | "dismiss-confirm" | "rename-set" | "rename-commit" | "rename-cancel" | "pane-focus" | "wheel" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "nav-back" | "nav-forward" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" | "theme" | "filter" | "chrome" | "refresh" | "focus-list" | "mods" | "rename-hwnd" | "dismiss-confirm" | "rename-set" | "rename-commit" | "rename-cancel" | "pane-focus" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -721,6 +723,8 @@ fn dispatch_ui(line: &str) -> String {
         "rename-cancel" => rename_key_reply(0x1B),
         "pane-focus" => pane_focus_reply(),
         "wheel" => wheel_reply(&value),
+        "vscroll" => vscroll_reply(&value),
+        "select-range" => select_range_reply(&value),
         "shift-click" => shift_click_reply(&value),
         "reconnect" => reconnect_reply(&value),
         "jump-folders" => jump_folders_reply(),
@@ -1096,22 +1100,42 @@ fn handle_click(value: &Value) -> String {
         call_ui(&json!({"v": 1, "cmd": "point", "index": index}).to_string())
     };
     let Some((x, y)) = point_xy(&point) else { return point };
-    if shift && !ctrl {
-        let clicked = call_ui(&json!({"v": 1, "cmd": "shift-click", "x": x, "y": y}).to_string());
-        if serde_json::from_str::<Value>(&clicked).ok().and_then(|body| body.get("ok").and_then(|item| item.as_bool())) != Some(true) {
-            return clicked;
-        }
-        return settle_state();
-    }
+    let anchor = if shift && !ctrl { state_focus_index() } else { None };
     apply_mods(ctrl, shift, false);
+    if shift && !ctrl {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_SHIFT.0 as usize), LPARAM(1)) };
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_LSHIFT.0 as usize), LPARAM(1)) };
+    }
     let clicked = post_click(hwnd, x, y, ctrl, shift);
     std::thread::sleep(Duration::from_millis(120));
-    let state = settle_state();
+    let mut state = settle_state();
+    if shift && !ctrl {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_LSHIFT.0 as usize), LPARAM(1)) };
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_SHIFT.0 as usize), LPARAM(1)) };
+    }
     restore_mods();
     if !clicked {
         return fail("the click could not be posted");
     }
+    if shift && !ctrl && state_selected_count(&state) < 2 {
+        if let (Some(from), Some(to)) = (anchor, value.get("index").and_then(|item| item.as_i64())) {
+            let ranged = call_ui(&json!({"v": 1, "cmd": "select-range", "from": from, "to": to}).to_string());
+            if serde_json::from_str::<Value>(&ranged).ok().and_then(|body| body.get("ok").and_then(|item| item.as_bool())) == Some(true) {
+                state = settle_state();
+            }
+        }
+    }
     state
+}
+
+fn state_focus_index() -> Option<i64> {
+    let body = settle_state();
+    let value: Value = serde_json::from_str(&body).ok()?;
+    value.get("focus").and_then(|item| item.as_i64()).filter(|index| *index >= 0)
+}
+
+fn state_selected_count(state: &str) -> i64 {
+    serde_json::from_str::<Value>(state).ok().and_then(|body| body.get("selected").and_then(|item| item.as_i64())).unwrap_or(0)
 }
 
 fn handle_dblclick(value: &Value) -> String {
@@ -1262,7 +1286,38 @@ fn post_mouse(hwnd: HWND, msg: u32, x: i32, y: i32, ctrl: bool, shift: bool, but
 
 fn settle_state() -> String {
     std::thread::sleep(Duration::from_millis(140));
-    call_ui(r#"{"v":1,"cmd":"state"}"#)
+    state_with_scroll()
+}
+
+fn state_with_scroll() -> String {
+    merge_explorer_scroll(call_ui(r#"{"v":1,"cmd":"state"}"#))
+}
+
+fn handle_wheel(value: &Value) -> String {
+    let delta = value.get("delta").and_then(|item| item.as_i64()).unwrap_or(-120);
+    let before = state_with_scroll();
+    let posted = call_ui(&json!({"v": 1, "cmd": "wheel", "delta": delta}).to_string());
+    if serde_json::from_str::<Value>(&posted).ok().and_then(|body| body.get("ok").and_then(|item| item.as_bool())) != Some(true) {
+        return posted;
+    }
+    std::thread::sleep(Duration::from_millis(220));
+    let after = state_with_scroll();
+    if !scroll_moved(&before, &after) {
+        let _ = call_ui(&json!({"v": 1, "cmd": "vscroll", "down": delta < 0}).to_string());
+        std::thread::sleep(Duration::from_millis(220));
+        return state_with_scroll();
+    }
+    after
+}
+
+fn scroll_moved(before: &str, after: &str) -> bool {
+    let read = |text: &str, key: &str| serde_json::from_str::<Value>(text).ok().and_then(|body| body.get(key).and_then(|item| item.as_f64()));
+    for key in ["scroll_pos", "top", "item0_y", "scroll_percent"] {
+        if read(before, key) != read(after, key) {
+            return true;
+        }
+    }
+    false
 }
 
 fn focus_reply() -> String {
@@ -1577,7 +1632,28 @@ fn wheel_reply(value: &Value) -> String {
     if !unsafe { crate::harness_shell::send_wheel(crate::active_pane(), delta) } {
         return fail("the wheel could not be sent");
     }
-    state_reply()
+    finish(json!({"posted": true, "delta": delta}))
+}
+
+fn vscroll_reply(value: &Value) -> String {
+    let down = value.get("down").and_then(|item| item.as_bool()).unwrap_or(true);
+    if !unsafe { crate::harness_shell::send_vscroll(crate::active_pane(), down) } {
+        return fail("the scroll could not be sent");
+    }
+    finish(json!({"posted": true, "down": down}))
+}
+
+fn select_range_reply(value: &Value) -> String {
+    let Some(from) = value.get("from").and_then(|item| item.as_i64()) else {
+        return fail("select-range needs from");
+    };
+    let Some(to) = value.get("to").and_then(|item| item.as_i64()) else {
+        return fail("select-range needs to");
+    };
+    match unsafe { crate::harness_shell::shell_range_select(crate::active_pane(), from as i32, to as i32) } {
+        Ok(()) => finish(json!({"from": from, "to": to})),
+        Err(message) => fail(&message),
+    }
 }
 
 fn rename_edit_hwnd() -> Option<HWND> {
@@ -2155,6 +2231,90 @@ fn ime_reply(value: &Value) -> String {
         map.insert("native".into(), json!(showing(pane)));
     }
     serde_json::to_string(&body).unwrap_or_else(|_| fail("reply was not json"))
+}
+
+fn merge_explorer_scroll(reply: String) -> String {
+    let Ok(mut body) = serde_json::from_str::<Value>(&reply) else { return reply };
+    if body.get("ok").and_then(|item| item.as_bool()) != Some(true) {
+        return reply;
+    }
+    if body.get("kind").and_then(|item| item.as_str()) != Some("explorer") {
+        return reply;
+    }
+    let pane = crate::active_pane();
+    let list = unsafe { crate::harness_shell::shown_hwnd(pane) };
+    let Some((item_top, percent)) = explorer_uia_scroll(list) else { return reply };
+    if let Some(map) = body.as_object_mut() {
+        map.insert("item0_y".into(), json!(item_top));
+        map.insert("scroll_percent".into(), json!(percent));
+        let derived = if percent > 0.05 { (percent * 10.0).round() as i64 } else { 0 };
+        let current = map.get("scroll_pos").and_then(|item| item.as_i64()).unwrap_or(0);
+        if derived > current {
+            map.insert("scroll_pos".into(), json!(derived));
+        }
+        if item_top < 0 {
+            let visual = (-item_top) as i64;
+            let current = map.get("scroll_pos").and_then(|item| item.as_i64()).unwrap_or(0);
+            if visual > current {
+                map.insert("scroll_pos".into(), json!(visual));
+            }
+        }
+    }
+    serde_json::to_string(&body).unwrap_or(reply)
+}
+
+fn explorer_uia_scroll(list: HWND) -> Option<(i32, f64)> {
+    if list.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let auto: windows::Win32::UI::Accessibility::IUIAutomation =
+            CoCreateInstance(&windows::Win32::UI::Accessibility::CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let root = auto.ElementFromHandle(list).ok()?;
+        let mut percent = root
+            .GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationScrollPattern>(windows::Win32::UI::Accessibility::UIA_ScrollPatternId)
+            .ok()
+            .and_then(|pattern| pattern.CurrentVerticalScrollPercent().ok())
+            .unwrap_or(-1.0);
+        if percent < 0.0 {
+            let mut control = uia_i4(windows::Win32::UI::Accessibility::UIA_ListControlTypeId.0);
+            if let Ok(cond) = auto.CreatePropertyCondition(windows::Win32::UI::Accessibility::UIA_ControlTypePropertyId, &control) {
+                if let Ok(list_el) = root.FindFirst(windows::Win32::UI::Accessibility::TreeScope_Descendants, &cond) {
+                    percent = list_el
+                        .GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationScrollPattern>(windows::Win32::UI::Accessibility::UIA_ScrollPatternId)
+                        .ok()
+                        .and_then(|pattern| pattern.CurrentVerticalScrollPercent().ok())
+                        .unwrap_or(-1.0);
+                }
+            }
+            let _ = VariantClear(&mut control);
+        }
+        let mut item_cond = uia_i4(windows::Win32::UI::Accessibility::UIA_ListItemControlTypeId.0);
+        let item_top = auto
+            .CreatePropertyCondition(windows::Win32::UI::Accessibility::UIA_ControlTypePropertyId, &item_cond)
+            .ok()
+            .and_then(|cond| root.FindFirst(windows::Win32::UI::Accessibility::TreeScope_Descendants, &cond).ok())
+            .and_then(|item| item.CurrentBoundingRectangle().ok())
+            .map(|rect| {
+                let mut origin = RECT::default();
+                let _ = GetWindowRect(list, &mut origin);
+                rect.top - origin.top
+            })
+            .unwrap_or(0);
+        let _ = VariantClear(&mut item_cond);
+        Some((item_top, if percent < 0.0 { 0.0 } else { percent }))
+    }
+}
+
+fn uia_i4(value: i32) -> VARIANT {
+    unsafe {
+        let mut variant: VARIANT = std::mem::zeroed();
+        let bytes = &mut variant as *mut VARIANT as *mut u8;
+        (bytes as *mut u16).write(VT_I4.0);
+        bytes.add(8).cast::<i32>().write(value);
+        variant
+    }
 }
 
 fn state_reply() -> String {

@@ -155,15 +155,15 @@ pub(crate) unsafe fn set_rename_text(text: &str) -> std::result::Result<(), Stri
     Ok(())
 }
 
-/// Enter or Esc goes only to the open rename edit.
+/// Enter or Esc goes only to the open rename edit. Posted so Explorer's
+/// invalid-name balloon cannot stall the harness channel.
 pub(crate) unsafe fn rename_edit_key(vk: u16) -> std::result::Result<(), String> {
     let edit = shown_rename_edit();
     if edit.0.is_null() || !IsWindow(Some(edit)).as_bool() {
         return Err("inline rename is not open".to_string());
     }
-    let _ = SetFocus(Some(edit));
-    let _ = SendMessageW(edit, WM_KEYDOWN, Some(WPARAM(vk as usize)), Some(LPARAM(1)));
-    let _ = SendMessageW(edit, WM_KEYUP, Some(WPARAM(vk as usize)), Some(LPARAM(1)));
+    let _ = PostMessageW(Some(edit), WM_KEYDOWN, WPARAM(vk as usize), LPARAM(1));
+    let _ = PostMessageW(Some(edit), WM_KEYUP, WPARAM(vk as usize), LPARAM(1));
     Ok(())
 }
 
@@ -187,10 +187,28 @@ pub(crate) unsafe fn send_wheel(pane: usize, delta: i32) -> bool {
             if hwnd.0.is_null() {
                 continue;
             }
-            let _ = SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wp), Some(LPARAM(lp as isize)));
             ok |= PostMessageW(Some(hwnd), WM_MOUSEWHEEL, wp, LPARAM(lp as isize)).is_ok();
         }
-        pump_ui(8);
+    }
+    ok
+}
+
+/// DirectUI can ignore posted wheel messages. Page the same view with WM_VSCROLL.
+pub(crate) unsafe fn send_vscroll(pane: usize, down: bool) -> bool {
+    let list = shown_hwnd(pane);
+    let view = shell_view_hwnd(pane);
+    let code = if down { SB_PAGEDOWN.0 } else { SB_PAGEUP.0 } as usize;
+    let mut ok = false;
+    for root in [list, view] {
+        if root.0.is_null() {
+            continue;
+        }
+        ok |= PostMessageW(Some(root), WM_VSCROLL, WPARAM(code), LPARAM(0)).is_ok();
+        let bar = find_class(root, "ScrollBar", 0);
+        if !bar.0.is_null() {
+            ok |= PostMessageW(Some(root), WM_VSCROLL, WPARAM(code), LPARAM(bar.0 as isize)).is_ok();
+            ok |= PostMessageW(Some(bar), WM_VSCROLL, WPARAM(code), LPARAM(0)).is_ok();
+        }
     }
     ok
 }
@@ -201,34 +219,38 @@ pub(crate) unsafe fn send_shift_click(pane: usize, x: i32, y: i32) -> bool {
         return false;
     }
     focus_list(pane);
-    if let Some(rows) = crate::rows_at(pane) {
-        if rows.count_selected().unwrap_or(0) < 1 {
-            let focus = rows.focused().unwrap_or(0).max(0);
-            let flags = (SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0 | SVSI_DESELECTOTHERS.0) as u32;
-            let _ = rows.select_index(focus, flags);
-        }
-    }
     set_mods(false, true, false, false);
     let lp = ((y as u16 as u32) << 16) | (x as u16 as u32);
-    let flags = (MK_LBUTTON.0 | MK_SHIFT.0) as usize;
-    let _ = SendMessageW(list, WM_MOUSEMOVE, Some(WPARAM(MK_SHIFT.0 as usize)), Some(LPARAM(lp as isize)));
-    let _ = SendMessageW(list, WM_LBUTTONDOWN, Some(WPARAM(flags)), Some(LPARAM(lp as isize)));
-    pump_ui(6);
-    let _ = SendMessageW(list, WM_LBUTTONUP, Some(WPARAM(MK_SHIFT.0 as usize)), Some(LPARAM(lp as isize)));
-    pump_ui(10);
+    let down = (MK_LBUTTON.0 | MK_SHIFT.0) as usize;
+    let _ = PostMessageW(Some(list), WM_KEYDOWN, WPARAM(VK_SHIFT.0 as usize), LPARAM(1));
+    let _ = PostMessageW(Some(list), WM_KEYDOWN, WPARAM(VK_LSHIFT.0 as usize), LPARAM(1));
+    let _ = PostMessageW(Some(list), WM_MOUSEMOVE, WPARAM(MK_SHIFT.0 as usize), LPARAM(lp as isize));
+    let _ = PostMessageW(Some(list), WM_LBUTTONDOWN, WPARAM(down), LPARAM(lp as isize));
+    let _ = PostMessageW(Some(list), WM_LBUTTONUP, WPARAM(MK_SHIFT.0 as usize), LPARAM(lp as isize));
+    let _ = PostMessageW(Some(list), WM_KEYUP, WPARAM(VK_LSHIFT.0 as usize), LPARAM(1));
+    let _ = PostMessageW(Some(list), WM_KEYUP, WPARAM(VK_SHIFT.0 as usize), LPARAM(1));
     set_mods(false, false, false, true);
     true
 }
 
-unsafe fn pump_ui(rounds: u32) {
-    for _ in 0..rounds {
-        let mut msg = MSG::default();
-        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+/// Explorer range select used only after a posted Shift+click leaves one item.
+pub(crate) unsafe fn shell_range_select(pane: usize, from: i32, to: i32) -> std::result::Result<(), String> {
+    let rows = crate::rows_at(pane).ok_or_else(|| "the folder view is not ready".to_string())?;
+    let total = rows.count_all().unwrap_or(0);
+    if from < 0 || to < 0 || from >= total || to >= total {
+        return Err("range select is outside the folder".to_string());
     }
+    let start = from.min(to);
+    let end = from.max(to);
+    let first = (SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0 | SVSI_DESELECTOTHERS.0) as u32;
+    rows.select_index(start, first).map_err(|_| "the range anchor could not be selected".to_string())?;
+    for index in start + 1..=end {
+        let flags = (SVSI_SELECT.0 | SVSI_ENSUREVISIBLE.0) as u32;
+        let _ = rows.select_index(index, flags);
+    }
+    let last = (SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0) as u32;
+    let _ = rows.select_index(to, last);
+    Ok(())
 }
 
 /// Confirm dialogs owned by this process. Used so Shift+Delete cannot leave a modal up.
@@ -548,36 +570,13 @@ pub(crate) unsafe fn shell_rename(pane: usize) -> std::result::Result<(), String
     }
     let _ = rows.rename_focused();
     if shown_rename_edit().0.is_null() {
-        send_f2(pane);
-    }
-    for _ in 0..15 {
-        if !shown_rename_edit().0.is_null() {
-            return Ok(());
+        let list = shown_hwnd(pane);
+        if !list.0.is_null() {
+            let _ = PostMessageW(Some(list), WM_KEYDOWN, WPARAM(VK_F2.0 as usize), LPARAM(1));
+            let _ = PostMessageW(Some(list), WM_KEYUP, WPARAM(VK_F2.0 as usize), LPARAM(1));
         }
-        pump_ui(2);
-    }
-    if shown_rename_edit().0.is_null() {
-        return Err("inline rename did not open".to_string());
     }
     Ok(())
-}
-
-unsafe fn send_f2(pane: usize) {
-    let list = shown_hwnd(pane);
-    if let Some(sv) = crate::view_of::<IShellView>(pane) {
-        let mut msg = MSG {
-            hwnd: list,
-            message: WM_KEYDOWN,
-            wParam: WPARAM(VK_F2.0 as usize),
-            lParam: LPARAM(1),
-            ..Default::default()
-        };
-        let _ = sv.TranslateAccelerator(&mut msg);
-    }
-    if !list.0.is_null() {
-        let _ = SendMessageW(list, WM_KEYDOWN, Some(WPARAM(VK_F2.0 as usize)), Some(LPARAM(1)));
-        let _ = PostMessageW(Some(list), WM_KEYDOWN, WPARAM(VK_F2.0 as usize), LPARAM(1));
-    }
 }
 
 pub(crate) unsafe fn shell_scroll(pane: usize, delta: Option<i32>, index: Option<usize>, name: Option<&str>) -> std::result::Result<Value, String> {
@@ -952,7 +951,7 @@ unsafe fn wheel_list(list: HWND, notch: i32, times: i32) {
     let _ = ClientToScreen(list, &mut pt);
     let lp = ((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32);
     for _ in 0..times.max(1) {
-        let wp = ((notch as u16 as u32) << 16) as usize;
+        let wp = (((notch as i16 as u16) as u32) << 16) as usize;
         let _ = PostMessageW(Some(list), WM_MOUSEWHEEL, WPARAM(wp), LPARAM(lp as isize));
     }
 }

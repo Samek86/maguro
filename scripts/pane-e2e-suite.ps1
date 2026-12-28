@@ -142,6 +142,25 @@ function Get-State([string]$Pipe) {
     return (Invoke-H $Pipe @{ cmd = 'state' })
 }
 
+function Wait-RenameOpen([string]$Pipe, [int]$Tries = 25) {
+    for ($n = 0; $n -lt $Tries; $n++) {
+        Start-Sleep -Milliseconds 120
+        $edit = Invoke-H $Pipe @{ cmd = 'rename-hwnd' }
+        if ($edit.open) { return $true }
+        if ($n -eq 10) { try { [void](Invoke-H $Pipe @{ cmd = 'rename' }) } catch { } }
+    }
+    return $false
+}
+
+function Wait-RenameClosed([string]$Pipe, [int]$Tries = 25) {
+    for ($n = 0; $n -lt $Tries; $n++) {
+        $edit = Invoke-H $Pipe @{ cmd = 'rename-hwnd' }
+        if (-not $edit.open) { return $true }
+        Start-Sleep -Milliseconds 120
+    }
+    return $false
+}
+
 function Get-Info([string]$Pipe) {
     return (Invoke-H $Pipe @{ cmd = 'info' })
 }
@@ -681,6 +700,8 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         if ($null -ne $before.scroll_pos) { $top0 = [int]$before.scroll_pos }
         $y0 = 0
         if ($null -ne (Get-Prop $before 'item0_y')) { $y0 = [int]$before.item0_y }
+        $p0 = 0
+        if ($null -ne (Get-Prop $before 'scroll_percent')) { $p0 = [int][double]$before.scroll_percent }
         [void](Invoke-H $leaf @{ cmd = 'focus-list' })
         1..5 | ForEach-Object { [void](Invoke-H $leaf @{ cmd = 'wheel'; delta = -120 }) }
         Start-Sleep -Milliseconds 250
@@ -690,13 +711,15 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         if ($null -ne $down.scroll_pos) { $top1 = [int]$down.scroll_pos }
         $y1 = $y0
         if ($null -ne (Get-Prop $down 'item0_y')) { $y1 = [int]$down.item0_y }
+        $p1 = $p0
+        if ($null -ne (Get-Prop $down 'scroll_percent')) { $p1 = [int][double]$down.scroll_percent }
         1..5 | ForEach-Object { [void](Invoke-H $leaf @{ cmd = 'wheel'; delta = 120 }) }
         Start-Sleep -Milliseconds 250
         $up = Get-State $leaf
         $top2 = 0
         if ($null -ne $up.top) { $top2 = [int]$up.top }
         if ($null -ne $up.scroll_pos) { $top2 = [int]$up.scroll_pos }
-        if ($top1 -eq $top0 -and $top2 -eq $top1 -and $y1 -eq $y0) {
+        if ($top1 -eq $top0 -and $top2 -eq $top1 -and $y1 -eq $y0 -and $p1 -eq $p0) {
             [void](Invoke-H $leaf @{ cmd = 'scroll'; delta = 6 })
             $scrolled = Get-State $leaf
             $top3 = [int]$scrolled.top
@@ -826,30 +849,31 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
     }
 
     Invoke-Case $ModeName $ThemeName 'key.rename.invalid' {
-        $idx = Find-RowIndexFresh $leaf 'rename-me.txt'
-        [void](Invoke-H $leaf @{ cmd = 'click'; index = $idx })
-        [void](Invoke-H $leaf @{ cmd = 'rename' })
-        Start-Sleep -Milliseconds 250
-        $edit = Invoke-H $leaf @{ cmd = 'rename-hwnd' }
-        if (-not $edit.open) { throw 'inline rename did not open' }
-        [void](Invoke-H $leaf @{ cmd = 'rename-set'; text = 'rename-me:.txt' })
-        try { [void](Invoke-H $leaf @{ cmd = 'rename-commit' }) } catch { }
-        Start-Sleep -Milliseconds 250
-        if (-not (Test-Path -LiteralPath (Join-Path $sandbox 'rename-me.txt'))) { throw 'invalid rename changed the file on disk' }
-        try { [void](Invoke-H $leaf @{ cmd = 'rename-cancel' }) } catch { }
-        'invalid character did not rename the file'
+        try {
+            $idx = Find-RowIndexFresh $leaf 'rename-me.txt'
+            [void](Invoke-H $leaf @{ cmd = 'click'; index = $idx })
+            [void](Invoke-H $leaf @{ cmd = 'rename' })
+            if (-not (Wait-RenameOpen $leaf)) { throw 'inline rename did not open' }
+            [void](Invoke-H $leaf @{ cmd = 'rename-set'; text = 'rename-me:.txt' })
+            try { [void](Invoke-H $leaf @{ cmd = 'rename-commit' }) } catch { }
+            Start-Sleep -Milliseconds 250
+            if (-not (Test-Path -LiteralPath (Join-Path $sandbox 'rename-me.txt'))) { throw 'invalid rename changed the file on disk' }
+            'invalid character did not rename the file'
+        } finally {
+            try { [void](Invoke-H $leaf @{ cmd = 'rename-cancel' }) } catch { }
+            try { [void](Invoke-H $leaf @{ cmd = 'dismiss-confirm' }) } catch { }
+            [void](Wait-RenameClosed $leaf)
+        }
     }
 
     Invoke-Case $ModeName $ThemeName 'key.rename.cancel' {
         $idx = Find-RowIndexFresh $leaf 'rename-me.txt'
         [void](Invoke-H $leaf @{ cmd = 'click'; index = $idx })
         [void](Invoke-H $leaf @{ cmd = 'rename' })
-        Start-Sleep -Milliseconds 200
-        $edit = Invoke-H $leaf @{ cmd = 'rename-hwnd' }
-        if (-not $edit.open) { throw 'inline rename did not open' }
+        if (-not (Wait-RenameOpen $leaf)) { throw 'inline rename did not open' }
         [void](Invoke-H $leaf @{ cmd = 'rename-set'; text = 'zzz.txt' })
         [void](Invoke-H $leaf @{ cmd = 'rename-cancel' })
-        Start-Sleep -Milliseconds 200
+        if (-not (Wait-RenameClosed $leaf)) { throw 'rename edit stayed open after Esc' }
         if (-not (Test-Path -LiteralPath (Join-Path $sandbox 'rename-me.txt'))) { throw 'Esc rename removed the original file' }
         if (Test-Path -LiteralPath (Join-Path $sandbox 'zzz.txt')) { throw 'Esc rename applied the new name' }
         'Esc cancelled rename'
@@ -871,6 +895,7 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         $edit = Invoke-H $leaf @{ cmd = 'rename-hwnd' }
         if (-not $edit.open) { throw 'rename edit closed before Enter' }
         [void](Invoke-H $leaf @{ cmd = 'rename-commit' })
+        [void](Wait-RenameClosed $leaf)
         $deadline = (Get-Date).AddSeconds(4)
         while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath (Join-Path $sandbox 'renamed-ok.txt'))) {
             Start-Sleep -Milliseconds 150
@@ -884,6 +909,7 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         if (-not $edit.open) { throw 'rename back edit did not open' }
         [void](Invoke-H $leaf @{ cmd = 'rename-set'; text = 'rename-me.txt' })
         [void](Invoke-H $leaf @{ cmd = 'rename-commit' })
+        [void](Wait-RenameClosed $leaf)
         $deadline = (Get-Date).AddSeconds(4)
         while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath (Join-Path $sandbox 'rename-me.txt'))) {
             Start-Sleep -Milliseconds 150
