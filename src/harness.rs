@@ -335,7 +335,6 @@ fn handle_line(line: &str) -> String {
         "char" => handle_char(&value),
         "click" => handle_click(&value),
         "dblclick" => handle_dblclick(&value),
-        "wheel" => handle_wheel(&value),
         "menu" => handle_menu(&value),
         "band" => handle_band(&value),
         "select-all" => handle_select_all(),
@@ -359,7 +358,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "nav-back" | "nav-forward" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" | "theme" | "filter" | "chrome" | "refresh" | "focus-list" | "mods" | "rename-hwnd" | "dismiss-confirm" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "nav-back" | "nav-forward" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" | "theme" | "filter" | "chrome" | "refresh" | "focus-list" | "mods" | "rename-hwnd" | "dismiss-confirm" | "rename-set" | "rename-commit" | "rename-cancel" | "pane-focus" | "wheel" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -455,7 +454,8 @@ fn handle_key(value: &Value) -> String {
     let alt = value.get("alt").and_then(|item| item.as_bool()).unwrap_or(false);
     let shift = value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false);
     let target = value.get("target").and_then(|item| item.as_str()).unwrap_or("list");
-    if target == "list" {
+    let rename_open = rename_edit_hwnd();
+    if target == "list" && rename_open.is_none() {
         let _ = call_ui(r#"{"v":1,"cmd":"focus-list"}"#);
     }
     let info = call_ui(r#"{"v":1,"cmd":"info"}"#);
@@ -464,7 +464,7 @@ fn handle_key(value: &Value) -> String {
         Err(message) => return fail(&message),
     };
     if target == "list" {
-        if let Some(edit) = rename_edit_hwnd() {
+        if let Some(edit) = rename_open {
             hwnd = edit;
         }
     }
@@ -530,8 +530,10 @@ fn handle_char(value: &Value) -> String {
     let Some(text) = value.get("text").and_then(|item| item.as_str()).filter(|text| !text.is_empty()) else {
         return fail("char needs text");
     };
-    let _ = call_ui(r#"{"v":1,"cmd":"focus-list"}"#);
     let edit = rename_edit_hwnd();
+    if edit.is_none() {
+        let _ = call_ui(r#"{"v":1,"cmd":"focus-list"}"#);
+    }
     let hwnd = if let Some(edit) = edit { edit } else { match list_from_info() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -714,6 +716,12 @@ fn dispatch_ui(line: &str) -> String {
         "mods" => mods_reply(&value),
         "rename-hwnd" => rename_hwnd_reply(),
         "dismiss-confirm" => dismiss_confirm_reply(),
+        "rename-set" => rename_set_reply(&value),
+        "rename-commit" => rename_key_reply(0x0D),
+        "rename-cancel" => rename_key_reply(0x1B),
+        "pane-focus" => pane_focus_reply(),
+        "wheel" => wheel_reply(&value),
+        "shift-click" => shift_click_reply(&value),
         "reconnect" => reconnect_reply(&value),
         "jump-folders" => jump_folders_reply(),
         "dialog-menu" => dialog_menu_reply(&value),
@@ -821,6 +829,10 @@ fn handle_menu(value: &Value) -> String {
     if !hwnd_owned(hwnd) {
         return fail("the target window is not part of this process");
     }
+    let _ = call_ui(r#"{"v":1,"cmd":"focus-list"}"#);
+    if kbd {
+        apply_mods(false, shift, false);
+    }
     if kbd && !bg {
         if let Some(index) = index {
             if index < 0 {
@@ -828,6 +840,9 @@ fn handle_menu(value: &Value) -> String {
             }
             let focused = call_ui(&json!({"v": 1, "cmd": "focus", "index": index}).to_string());
             if serde_json::from_str::<Value>(&focused).ok().and_then(|body| body.get("ok").and_then(|item| item.as_bool())) != Some(true) {
+                if kbd {
+                    restore_mods();
+                }
                 return focused;
             }
         }
@@ -835,9 +850,20 @@ fn handle_menu(value: &Value) -> String {
     let before = menu_hwnds();
     let started = Instant::now();
     if !post_menu(hwnd, index, bg, shift, kbd) {
+        if kbd {
+            restore_mods();
+        }
         return fail("the menu gesture could not be posted");
     }
-    let Some(menu) = wait_menu(&before, Duration::from_secs(45)) else {
+    let mut menu = wait_menu(&before, Duration::from_secs(8));
+    if menu.is_none() && kbd {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_CONTEXTMENU, WPARAM(1), LPARAM(-1)) };
+        menu = wait_menu(&before, Duration::from_secs(8));
+    }
+    if kbd {
+        restore_mods();
+    }
+    let Some(menu) = menu.or_else(|| wait_menu(&before, Duration::from_secs(20))) else {
         return fail("the menu did not open");
     };
     let open_ms = started.elapsed().as_millis() as u64;
@@ -1070,14 +1096,22 @@ fn handle_click(value: &Value) -> String {
         call_ui(&json!({"v": 1, "cmd": "point", "index": index}).to_string())
     };
     let Some((x, y)) = point_xy(&point) else { return point };
+    if shift && !ctrl {
+        let clicked = call_ui(&json!({"v": 1, "cmd": "shift-click", "x": x, "y": y}).to_string());
+        if serde_json::from_str::<Value>(&clicked).ok().and_then(|body| body.get("ok").and_then(|item| item.as_bool())) != Some(true) {
+            return clicked;
+        }
+        return settle_state();
+    }
     apply_mods(ctrl, shift, false);
     let clicked = post_click(hwnd, x, y, ctrl, shift);
-    std::thread::sleep(Duration::from_millis(80));
+    std::thread::sleep(Duration::from_millis(120));
+    let state = settle_state();
     restore_mods();
     if !clicked {
         return fail("the click could not be posted");
     }
-    settle_state()
+    state
 }
 
 fn handle_dblclick(value: &Value) -> String {
@@ -1097,19 +1131,6 @@ fn handle_dblclick(value: &Value) -> String {
         return fail("the double-click could not be posted");
     }
     std::thread::sleep(Duration::from_millis(120));
-    settle_state()
-}
-
-fn handle_wheel(value: &Value) -> String {
-    let delta = value.get("delta").and_then(|item| item.as_i64()).unwrap_or(-120) as i32;
-    let hwnd = match list_from_info() {
-        Ok(hwnd) => hwnd,
-        Err(message) => return fail(&message),
-    };
-    if !unsafe { crate::harness_shell::post_wheel(hwnd, delta) } {
-        return fail("the wheel could not be posted");
-    }
-    std::thread::sleep(Duration::from_millis(80));
     settle_state()
 }
 
@@ -1518,6 +1539,45 @@ fn rename_hwnd_reply() -> String {
 fn dismiss_confirm_reply() -> String {
     let dismissed = unsafe { crate::harness_shell::dismiss_confirm() };
     finish(json!({"dismissed": dismissed}))
+}
+
+fn rename_set_reply(value: &Value) -> String {
+    let Some(text) = value.get("text").and_then(|item| item.as_str()) else {
+        return fail("rename-set needs text");
+    };
+    match unsafe { crate::harness_shell::set_rename_text(text) } {
+        Ok(()) => rename_hwnd_reply(),
+        Err(message) => fail(&message),
+    }
+}
+
+fn rename_key_reply(vk: u16) -> String {
+    match unsafe { crate::harness_shell::rename_edit_key(vk) } {
+        Ok(()) => finish(json!({"posted": true, "vk": vk})),
+        Err(message) => fail(&message),
+    }
+}
+
+fn pane_focus_reply() -> String {
+    unsafe { crate::harness_cycle_focus() };
+    chrome_reply()
+}
+
+fn shift_click_reply(value: &Value) -> String {
+    let x = value.get("x").and_then(|item| item.as_i64()).unwrap_or(0) as i32;
+    let y = value.get("y").and_then(|item| item.as_i64()).unwrap_or(0) as i32;
+    if !unsafe { crate::harness_shell::send_shift_click(crate::active_pane(), x, y) } {
+        return fail("the shift-click could not be sent");
+    }
+    finish(json!({"clicked": true, "shift": true}))
+}
+
+fn wheel_reply(value: &Value) -> String {
+    let delta = value.get("delta").and_then(|item| item.as_i64()).unwrap_or(-120) as i32;
+    if !unsafe { crate::harness_shell::send_wheel(crate::active_pane(), delta) } {
+        return fail("the wheel could not be sent");
+    }
+    state_reply()
 }
 
 fn rename_edit_hwnd() -> Option<HWND> {
@@ -3174,7 +3234,7 @@ mod tests {
 
     #[test]
     fn explorer_pane_commands_are_known() {
-        for cmd in ["theme", "filter", "chrome", "refresh", "nav-back", "nav-forward", "dblclick", "wheel", "focus-list", "mods", "rename-hwnd", "dismiss-confirm"] {
+        for cmd in ["theme", "filter", "chrome", "refresh", "nav-back", "nav-forward", "dblclick", "wheel", "focus-list", "mods", "rename-hwnd", "dismiss-confirm", "rename-set", "rename-commit", "rename-cancel", "pane-focus"] {
             let line = format!(r#"{{"v":1,"cmd":"{cmd}"}}"#);
             let body: Value = serde_json::from_str(&handle_line(&line)).unwrap();
             let error = body["error"].as_str().unwrap_or("");

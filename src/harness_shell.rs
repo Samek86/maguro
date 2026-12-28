@@ -142,6 +142,66 @@ pub(crate) unsafe fn rename_edit_bits() -> i64 {
     if edit.0.is_null() { 0 } else { edit.0 as isize as i64 }
 }
 
+/// Replace the inline rename text on the edit itself. Does not focus the list.
+pub(crate) unsafe fn set_rename_text(text: &str) -> std::result::Result<(), String> {
+    let edit = shown_rename_edit();
+    if edit.0.is_null() || !IsWindow(Some(edit)).as_bool() {
+        return Err("inline rename is not open".to_string());
+    }
+    let _ = SetFocus(Some(edit));
+    let _ = SendMessageW(edit, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1))); // EM_SETSEL
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let _ = SendMessageW(edit, 0x00C2, Some(WPARAM(1)), Some(LPARAM(wide.as_ptr() as isize))); // EM_REPLACESEL
+    Ok(())
+}
+
+/// Enter or Esc goes only to the open rename edit.
+pub(crate) unsafe fn rename_edit_key(vk: u16) -> std::result::Result<(), String> {
+    let edit = shown_rename_edit();
+    if edit.0.is_null() || !IsWindow(Some(edit)).as_bool() {
+        return Err("inline rename is not open".to_string());
+    }
+    let _ = SetFocus(Some(edit));
+    let _ = SendMessageW(edit, WM_KEYDOWN, Some(WPARAM(vk as usize)), Some(LPARAM(1)));
+    let _ = SendMessageW(edit, WM_KEYUP, Some(WPARAM(vk as usize)), Some(LPARAM(1)));
+    Ok(())
+}
+
+pub(crate) unsafe fn send_wheel(pane: usize, delta: i32) -> bool {
+    focus_list(pane);
+    let list = shown_hwnd(pane);
+    let view = shell_view_hwnd(pane);
+    let mut pt = POINT { x: 16, y: 40 };
+    let target = if !list.0.is_null() { list } else { view };
+    if target.0.is_null() {
+        return false;
+    }
+    let _ = ClientToScreen(target, &mut pt);
+    let lp = ((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32);
+    let wp = ((delta as u16 as u32) << 16) as usize;
+    let mut ok = SendMessageW(target, WM_MOUSEWHEEL, Some(WPARAM(wp)), Some(LPARAM(lp as isize))).0 != 0
+        || PostMessageW(Some(target), WM_MOUSEWHEEL, WPARAM(wp), LPARAM(lp as isize)).is_ok();
+    if !view.0.is_null() && view != target {
+        ok |= PostMessageW(Some(view), WM_MOUSEWHEEL, WPARAM(wp), LPARAM(lp as isize)).is_ok();
+    }
+    ok
+}
+
+pub(crate) unsafe fn send_shift_click(pane: usize, x: i32, y: i32) -> bool {
+    let list = shown_hwnd(pane);
+    if list.0.is_null() {
+        return false;
+    }
+    set_mods(false, true, false, false);
+    let lp = ((y as u16 as u32) << 16) | (x as u16 as u32);
+    let flags = (MK_LBUTTON.0 | MK_SHIFT.0) as usize;
+    let _ = SendMessageW(list, WM_LBUTTONDOWN, Some(WPARAM(flags)), Some(LPARAM(lp as isize)));
+    let _ = SendMessageW(list, WM_MOUSEMOVE, Some(WPARAM(flags)), Some(LPARAM(lp as isize)));
+    let _ = SendMessageW(list, WM_LBUTTONUP, Some(WPARAM(MK_SHIFT.0 as usize)), Some(LPARAM(lp as isize)));
+    set_mods(false, false, false, true);
+    true
+}
+
 /// Confirm dialogs owned by this process. Used so Shift+Delete cannot leave a modal up.
 pub(crate) unsafe fn dismiss_confirm() -> bool {
     let mut found = HWND::default();
@@ -771,17 +831,6 @@ unsafe fn wheel_list(list: HWND, notch: i32, times: i32) {
         let wp = ((notch as u16 as u32) << 16) as usize;
         let _ = PostMessageW(Some(list), WM_MOUSEWHEEL, WPARAM(wp), LPARAM(lp as isize));
     }
-}
-
-pub(crate) unsafe fn post_wheel(list: HWND, delta: i32) -> bool {
-    if list.0.is_null() {
-        return false;
-    }
-    let mut pt = POINT { x: 12, y: 36 };
-    let _ = ClientToScreen(list, &mut pt);
-    let lp = ((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32);
-    let wp = ((delta as u16 as u32) << 16) as usize;
-    PostMessageW(Some(list), WM_MOUSEWHEEL, WPARAM(wp), LPARAM(lp as isize)).is_ok()
 }
 
 #[cfg(test)]

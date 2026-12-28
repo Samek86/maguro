@@ -1439,6 +1439,10 @@ pub(crate) fn tree_input_after(prev: bool, in_tree: bool, used: bool) -> bool {
     !used && (prev || in_tree)
 }
 
+pub(crate) unsafe fn harness_cycle_focus() {
+    cycle_focus(false);
+}
+
 unsafe fn cycle_focus(back: bool) {
     let a = active_pane();
     let f = GetFocus();
