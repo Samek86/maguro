@@ -208,22 +208,31 @@ pub(crate) unsafe fn send_wheel(pane: usize, delta: i32) -> bool {
     ok
 }
 
-/// DirectUI can ignore posted wheel messages. Page the same view with WM_VSCROLL.
+/// DirectUI can ignore posted wheel messages. Page the same view with WM_VSCROLL
+/// on the vertical scrollbar's parent, then Page Down / Page Up on DirectUIHWND.
 pub(crate) unsafe fn send_vscroll(pane: usize, down: bool) -> bool {
     let list = shown_hwnd(pane);
     let view = shell_view_hwnd(pane);
     let code = if down { SB_PAGEDOWN.0 } else { SB_PAGEUP.0 } as usize;
     let mut ok = false;
+    let bar = find_vert_scrollbar(view).or_else_hwnd(|| find_vert_scrollbar(list));
+    if !bar.0.is_null() {
+        let parent = GetParent(bar).unwrap_or(view);
+        if !parent.0.is_null() {
+            ok |= PostMessageW(Some(parent), WM_VSCROLL, WPARAM(code), LPARAM(bar.0 as isize)).is_ok();
+        }
+        ok |= PostMessageW(Some(bar), WM_VSCROLL, WPARAM(code), LPARAM(0)).is_ok();
+    }
     for root in [list, view] {
         if root.0.is_null() {
             continue;
         }
         ok |= PostMessageW(Some(root), WM_VSCROLL, WPARAM(code), LPARAM(0)).is_ok();
-        let bar = find_class(root, "ScrollBar", 0);
-        if !bar.0.is_null() {
-            ok |= PostMessageW(Some(root), WM_VSCROLL, WPARAM(code), LPARAM(bar.0 as isize)).is_ok();
-            ok |= PostMessageW(Some(bar), WM_VSCROLL, WPARAM(code), LPARAM(0)).is_ok();
-        }
+    }
+    if !list.0.is_null() {
+        let vk = if down { VK_NEXT.0 } else { VK_PRIOR.0 };
+        ok |= PostMessageW(Some(list), WM_KEYDOWN, WPARAM(vk as usize), LPARAM(1)).is_ok();
+        ok |= PostMessageW(Some(list), WM_KEYUP, WPARAM(vk as usize), LPARAM(1)).is_ok();
     }
     ok
 }
@@ -764,26 +773,48 @@ unsafe fn item0_y(fv: &IFolderView2, list: HWND) -> i32 {
 }
 
 unsafe fn scroll_pos(list: HWND, view: HWND) -> i32 {
+    let bar = find_vert_scrollbar(view).or_else_hwnd(|| find_vert_scrollbar(list));
+    if !bar.0.is_null() {
+        let mut info = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
+        if GetScrollInfo(bar, SB_CTL, &mut info).is_ok() {
+            return info.nPos;
+        }
+    }
     for root in [list, view] {
         if root.0.is_null() {
             continue;
         }
-        let mut info = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_POS | SIF_RANGE | SIF_PAGE, ..Default::default() };
-        if GetScrollInfo(root, SB_VERT, &mut info).is_ok() && (info.nPos != 0 || info.nMax > 0) {
+        let mut info = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
+        if GetScrollInfo(root, SB_VERT, &mut info).is_ok() && info.nPos > 0 {
             return info.nPos;
-        }
-        let bar = find_class(root, "ScrollBar", 0);
-        if !bar.0.is_null() {
-            let mut info = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_POS | SIF_RANGE | SIF_PAGE, ..Default::default() };
-            if GetScrollInfo(bar, SB_CTL, &mut info).is_ok() {
-                return info.nPos;
-            }
-            if GetScrollInfo(bar, SB_VERT, &mut info).is_ok() {
-                return info.nPos;
-            }
         }
     }
     0
+}
+
+unsafe fn find_vert_scrollbar(root: HWND) -> HWND {
+    if root.0.is_null() {
+        return HWND::default();
+    }
+    let mut found = HWND::default();
+    let _ = EnumChildWindows(Some(root), Some(enum_vert_scrollbar), LPARAM(&mut found as *mut HWND as isize));
+    found
+}
+
+unsafe extern "system" fn enum_vert_scrollbar(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let slot = &mut *(lp.0 as *mut HWND);
+    if class_name(hwnd) != "ScrollBar" || !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut rc = RECT::default();
+    if GetWindowRect(hwnd, &mut rc).is_err() {
+        return BOOL(1);
+    }
+    if (rc.bottom - rc.top) > (rc.right - rc.left) {
+        *slot = hwnd;
+        return BOOL(0);
+    }
+    BOOL(1)
 }
 
 unsafe fn first_visible(fv: &IFolderView2, list: HWND) -> i32 {

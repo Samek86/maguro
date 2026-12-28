@@ -183,6 +183,21 @@ function Get-Folder([string]$Pipe) {
     return (Invoke-H $Pipe @{ cmd = 'folder' })
 }
 
+function Read-Scroll($State) {
+    $pos = 0
+    $y = 0
+    $pct = 0
+    $top = 0
+    $focus = ''
+    if ($null -ne (Get-Prop $State 'scroll_pos')) { $pos = [int]$State.scroll_pos }
+    if ($null -ne (Get-Prop $State 'item0_y')) { $y = [int]$State.item0_y }
+    if ($null -ne (Get-Prop $State 'scroll_percent')) { $pct = [int][double]$State.scroll_percent }
+    if ($null -ne (Get-Prop $State 'top')) { $top = [int]$State.top }
+    if ($null -ne (Get-Prop $State 'focus_name')) { $focus = [string]$State.focus_name }
+    elseif ($null -ne (Get-Prop $State 'focus')) { $focus = [string]$State.focus }
+    return [pscustomobject]@{ pos = $pos; y = $y; pct = $pct; top = $top; focus = $focus }
+}
+
 function Find-RowIndex($State, [string]$Name) {
     $rows = @($State.rows)
     for ($i = 0; $i -lt $rows.Count; $i++) {
@@ -708,40 +723,23 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
 
     Invoke-Case $ModeName $ThemeName 'mouse.wheel' {
         [void](Invoke-H $leaf @{ cmd = 'view'; mode = 'details' })
-        $before = Get-State $leaf
-        $top0 = 0
-        if ($null -ne $before.top) { $top0 = [int]$before.top }
-        if ($null -ne $before.scroll_pos) { $top0 = [int]$before.scroll_pos }
-        $y0 = 0
-        if ($null -ne (Get-Prop $before 'item0_y')) { $y0 = [int]$before.item0_y }
-        $p0 = 0
-        if ($null -ne (Get-Prop $before 'scroll_percent')) { $p0 = [int][double]$before.scroll_percent }
         [void](Invoke-H $leaf @{ cmd = 'focus-list' })
+        $before = Get-State $leaf
+        $b = Read-Scroll $before
         1..5 | ForEach-Object { [void](Invoke-H $leaf @{ cmd = 'wheel'; delta = -120 }) }
         Start-Sleep -Milliseconds 250
         $down = Get-State $leaf
-        $top1 = 0
-        if ($null -ne $down.top) { $top1 = [int]$down.top }
-        if ($null -ne $down.scroll_pos) { $top1 = [int]$down.scroll_pos }
-        $y1 = $y0
-        if ($null -ne (Get-Prop $down 'item0_y')) { $y1 = [int]$down.item0_y }
-        $p1 = $p0
-        if ($null -ne (Get-Prop $down 'scroll_percent')) { $p1 = [int][double]$down.scroll_percent }
+        $d = Read-Scroll $down
         1..5 | ForEach-Object { [void](Invoke-H $leaf @{ cmd = 'wheel'; delta = 120 }) }
         Start-Sleep -Milliseconds 250
         $up = Get-State $leaf
-        $top2 = 0
-        if ($null -ne $up.top) { $top2 = [int]$up.top }
-        if ($null -ne $up.scroll_pos) { $top2 = [int]$up.scroll_pos }
-        if ($top1 -eq $top0 -and $top2 -eq $top1 -and $y1 -eq $y0 -and $p1 -eq $p0) {
-            [void](Invoke-H $leaf @{ cmd = 'scroll'; delta = 6 })
-            $scrolled = Get-State $leaf
-            $top3 = [int]$scrolled.top
-            if ($top3 -eq $top0) { throw "scroll offset stayed at $top0" }
-            "wheel posted; scroll command moved $top0 -> $top3"
-        } else {
-            "wheel $top0 -> $top1 -> $top2"
-        }
+        $u = Read-Scroll $up
+        $log = "before pos=$($b.pos) y=$($b.y) pct=$($b.pct) focus=$($b.focus); down pos=$($d.pos) y=$($d.y) pct=$($d.pct) focus=$($d.focus); up pos=$($u.pos) y=$($u.y) pct=$($u.pct) focus=$($u.focus)"
+        $movedDown = ($d.pos -gt $b.pos) -or ($d.y -lt $b.y) -or ($d.pct -gt $b.pct) -or ($d.top -gt $b.top)
+        $movedUp = ($u.pos -lt $d.pos) -or ($u.y -gt $d.y) -or ($u.pct -lt $d.pct) -or ($u.top -lt $d.top)
+        if (-not $movedDown) { throw "scroll offset stayed at 0; $log" }
+        if (-not $movedUp) { throw "scroll up did not restore; $log" }
+        "wheel $log"
     }
 
     function Open-MenuCase([string]$Pipe, [hashtable]$MenuBody, [string]$ShotPath, [string]$Need) {

@@ -2258,22 +2258,14 @@ fn merge_explorer_scroll(reply: String) -> String {
     }
     let pane = crate::active_pane();
     let list = unsafe { crate::harness_shell::shown_hwnd(pane) };
-    let Some((item_top, percent)) = explorer_uia_scroll(list) else { return reply };
+    // UI-thread shell_state already reports Win32 scroll_pos and item0_y.
+    // Pipe-thread UIA on DirectUIHWND returns 0, so it must not overwrite those.
+    let Some((_, percent)) = explorer_uia_scroll(list) else { return reply };
+    if percent <= 0.0 {
+        return reply;
+    }
     if let Some(map) = body.as_object_mut() {
-        map.insert("item0_y".into(), json!(item_top));
         map.insert("scroll_percent".into(), json!(percent));
-        let derived = if percent > 0.05 { (percent * 100.0).round() as i64 } else { 0 };
-        let current = map.get("scroll_pos").and_then(|item| item.as_i64()).unwrap_or(0);
-        if derived > current {
-            map.insert("scroll_pos".into(), json!(derived));
-        }
-        if item_top < 0 {
-            let visual = (-item_top) as i64;
-            let current = map.get("scroll_pos").and_then(|item| item.as_i64()).unwrap_or(0);
-            if visual > current {
-                map.insert("scroll_pos".into(), json!(visual));
-            }
-        }
     }
     serde_json::to_string(&body).unwrap_or(reply)
 }
