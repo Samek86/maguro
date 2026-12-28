@@ -609,6 +609,9 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         $a = Find-RowIndexFresh $leaf 'alpha.txt'
         $b = Find-RowIndexFresh $leaf 'delta.json'
         [void](Invoke-H $leaf @{ cmd = 'click'; index = $a })
+        $anchor = Get-State $leaf
+        if ([int]$anchor.selected -lt 1) { throw 'shift-click anchor was not selected' }
+        Start-Sleep -Milliseconds 150
         $state = Invoke-H $leaf @{ cmd = 'click'; index = $b; shift = $true }
         if ([int]$state.selected -lt 2) { throw "shift-click selected $($state.selected)" }
         "shift-click selected $($state.selected)"
@@ -679,7 +682,7 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         $y0 = 0
         if ($null -ne (Get-Prop $before 'item0_y')) { $y0 = [int]$before.item0_y }
         [void](Invoke-H $leaf @{ cmd = 'focus-list' })
-        [void](Invoke-H $leaf @{ cmd = 'wheel'; delta = -120 })
+        1..5 | ForEach-Object { [void](Invoke-H $leaf @{ cmd = 'wheel'; delta = -120 }) }
         Start-Sleep -Milliseconds 250
         $down = Get-State $leaf
         $top1 = 0
@@ -687,7 +690,7 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         if ($null -ne $down.scroll_pos) { $top1 = [int]$down.scroll_pos }
         $y1 = $y0
         if ($null -ne (Get-Prop $down 'item0_y')) { $y1 = [int]$down.item0_y }
-        [void](Invoke-H $leaf @{ cmd = 'wheel'; delta = 120 })
+        1..5 | ForEach-Object { [void](Invoke-H $leaf @{ cmd = 'wheel'; delta = 120 }) }
         Start-Sleep -Milliseconds 250
         $up = Get-State $leaf
         $top2 = 0

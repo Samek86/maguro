@@ -171,18 +171,26 @@ pub(crate) unsafe fn send_wheel(pane: usize, delta: i32) -> bool {
     focus_list(pane);
     let list = shown_hwnd(pane);
     let view = shell_view_hwnd(pane);
-    let mut pt = POINT { x: 16, y: 40 };
+    let mut pt = POINT { x: 24, y: 48 };
     let target = if !list.0.is_null() { list } else { view };
     if target.0.is_null() {
         return false;
     }
     let _ = ClientToScreen(target, &mut pt);
+    let child = ChildWindowFromPoint(target, POINT { x: 24, y: 48 });
     let lp = ((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32);
-    let wp = ((delta as u16 as u32) << 16) as usize;
-    let mut ok = SendMessageW(target, WM_MOUSEWHEEL, Some(WPARAM(wp)), Some(LPARAM(lp as isize))).0 != 0
-        || PostMessageW(Some(target), WM_MOUSEWHEEL, WPARAM(wp), LPARAM(lp as isize)).is_ok();
-    if !view.0.is_null() && view != target {
-        ok |= PostMessageW(Some(view), WM_MOUSEWHEEL, WPARAM(wp), LPARAM(lp as isize)).is_ok();
+    let packed = ((delta as i16 as u16) as u32) << 16;
+    let wp = WPARAM(packed as usize);
+    let mut ok = false;
+    for _ in 0..5 {
+        for hwnd in [target, view, child] {
+            if hwnd.0.is_null() {
+                continue;
+            }
+            let _ = SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wp), Some(LPARAM(lp as isize)));
+            ok |= PostMessageW(Some(hwnd), WM_MOUSEWHEEL, wp, LPARAM(lp as isize)).is_ok();
+        }
+        pump_ui(8);
     }
     ok
 }
@@ -192,14 +200,35 @@ pub(crate) unsafe fn send_shift_click(pane: usize, x: i32, y: i32) -> bool {
     if list.0.is_null() {
         return false;
     }
+    focus_list(pane);
+    if let Some(rows) = crate::rows_at(pane) {
+        if rows.count_selected().unwrap_or(0) < 1 {
+            let focus = rows.focused().unwrap_or(0).max(0);
+            let flags = (SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0 | SVSI_DESELECTOTHERS.0) as u32;
+            let _ = rows.select_index(focus, flags);
+        }
+    }
     set_mods(false, true, false, false);
     let lp = ((y as u16 as u32) << 16) | (x as u16 as u32);
     let flags = (MK_LBUTTON.0 | MK_SHIFT.0) as usize;
+    let _ = SendMessageW(list, WM_MOUSEMOVE, Some(WPARAM(MK_SHIFT.0 as usize)), Some(LPARAM(lp as isize)));
     let _ = SendMessageW(list, WM_LBUTTONDOWN, Some(WPARAM(flags)), Some(LPARAM(lp as isize)));
-    let _ = SendMessageW(list, WM_MOUSEMOVE, Some(WPARAM(flags)), Some(LPARAM(lp as isize)));
+    pump_ui(6);
     let _ = SendMessageW(list, WM_LBUTTONUP, Some(WPARAM(MK_SHIFT.0 as usize)), Some(LPARAM(lp as isize)));
+    pump_ui(10);
     set_mods(false, false, false, true);
     true
+}
+
+unsafe fn pump_ui(rounds: u32) {
+    for _ in 0..rounds {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Confirm dialogs owned by this process. Used so Shift+Delete cannot leave a modal up.
@@ -247,10 +276,11 @@ pub(crate) unsafe fn shown_rename_edit() -> HWND {
     if crate::pane::native::showing(pane) {
         return crate::pane::native::rename_hwnd().unwrap_or_default();
     }
-    let view = shell_view_hwnd(pane);
-    if view.0.is_null() {
-        return HWND::default();
+    let focus = GetFocus();
+    if !focus.0.is_null() && class_name(focus) == "Edit" && IsWindowVisible(focus).as_bool() {
+        return focus;
     }
+    let view = shell_view_hwnd(pane);
     let list = shown_hwnd(pane);
     if crate::is_sys_list(list) {
         let edit = HWND(SendMessageW(list, LVM_GETEDITCONTROL, None, None).0 as _);
@@ -258,7 +288,36 @@ pub(crate) unsafe fn shown_rename_edit() -> HWND {
             return edit;
         }
     }
-    find_visible_edit(view, 0)
+    let pane_hwnd = crate::app(|app| app.panes.get(pane).and_then(|slot| slot.as_ref()).map(|slot| slot.hwnd).unwrap_or_default());
+    for root in [view, list, pane_hwnd] {
+        let found = find_visible_edit(root, 0);
+        if !found.0.is_null() {
+            return found;
+        }
+        let found = enum_edit(root);
+        if !found.0.is_null() {
+            return found;
+        }
+    }
+    HWND::default()
+}
+
+unsafe fn enum_edit(root: HWND) -> HWND {
+    if root.0.is_null() {
+        return HWND::default();
+    }
+    let mut found = HWND::default();
+    let _ = EnumChildWindows(Some(root), Some(enum_edit_child), LPARAM(&mut found as *mut HWND as isize));
+    found
+}
+
+unsafe extern "system" fn enum_edit_child(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let slot = &mut *(lp.0 as *mut HWND);
+    if IsWindowVisible(hwnd).as_bool() && class_name(hwnd) == "Edit" {
+        *slot = hwnd;
+        return BOOL(0);
+    }
+    BOOL(1)
 }
 
 unsafe fn find_visible_edit(parent: HWND, depth: u8) -> HWND {
@@ -345,6 +404,7 @@ pub(crate) unsafe fn shell_state(pane: usize) -> std::result::Result<Value, Stri
     let (client_w, client_h) = client_size(list);
     let columns_right = columns_right(list, header);
     let top = first_visible(&fv, list);
+    let scroll = scroll_pos(list, view_hwnd).max(top);
     let mut names = Vec::new();
     let mut items = Vec::new();
     let cap = total.min(80);
@@ -391,7 +451,7 @@ pub(crate) unsafe fn shell_state(pane: usize) -> std::result::Result<Value, Stri
         "columns_right": columns_right,
         "client_w": client_w,
         "client_h": client_h,
-        "scroll_pos": top,
+        "scroll_pos": scroll,
         "rename": rename,
         "filter": filter,
         "address": address,
@@ -481,7 +541,43 @@ pub(crate) unsafe fn shell_focus(pane: usize, index: Option<i64>, name: Option<&
 pub(crate) unsafe fn shell_rename(pane: usize) -> std::result::Result<(), String> {
     focus_list(pane);
     let rows = crate::rows_at(pane).ok_or_else(|| "the folder view is not ready".to_string())?;
-    rows.rename_focused().map_err(|_| "rename could not start".to_string())
+    let focus = rows.focused().unwrap_or(-1);
+    if focus >= 0 {
+        let flags = (SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0) as u32;
+        let _ = rows.select_index(focus, flags);
+    }
+    let _ = rows.rename_focused();
+    if shown_rename_edit().0.is_null() {
+        send_f2(pane);
+    }
+    for _ in 0..15 {
+        if !shown_rename_edit().0.is_null() {
+            return Ok(());
+        }
+        pump_ui(2);
+    }
+    if shown_rename_edit().0.is_null() {
+        return Err("inline rename did not open".to_string());
+    }
+    Ok(())
+}
+
+unsafe fn send_f2(pane: usize) {
+    let list = shown_hwnd(pane);
+    if let Some(sv) = crate::view_of::<IShellView>(pane) {
+        let mut msg = MSG {
+            hwnd: list,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_F2.0 as usize),
+            lParam: LPARAM(1),
+            ..Default::default()
+        };
+        let _ = sv.TranslateAccelerator(&mut msg);
+    }
+    if !list.0.is_null() {
+        let _ = SendMessageW(list, WM_KEYDOWN, Some(WPARAM(VK_F2.0 as usize)), Some(LPARAM(1)));
+        let _ = PostMessageW(Some(list), WM_KEYDOWN, WPARAM(VK_F2.0 as usize), LPARAM(1));
+    }
 }
 
 pub(crate) unsafe fn shell_scroll(pane: usize, delta: Option<i32>, index: Option<usize>, name: Option<&str>) -> std::result::Result<Value, String> {
@@ -638,9 +734,37 @@ unsafe fn item0_y(fv: &IFolderView2, list: HWND) -> i32 {
         }
     }
     let Ok(pidl) = fv.Item(0) else { return 0 };
-    let pt = fv.cast::<IFolderView>().ok().and_then(|view| view.GetItemPosition(pidl).ok());
+    let mut pt = fv.cast::<IFolderView>().ok().and_then(|view| view.GetItemPosition(pidl).ok()).unwrap_or_default();
     CoTaskMemFree(Some(pidl as _));
-    pt.map(|pt| pt.y).unwrap_or(0)
+    let view = fv.cast::<IShellView>().and_then(|sv| sv.GetWindow()).unwrap_or_default();
+    if !view.0.is_null() && !list.0.is_null() {
+        let _ = ClientToScreen(view, &mut pt);
+        let _ = ScreenToClient(list, &mut pt);
+    }
+    pt.y
+}
+
+unsafe fn scroll_pos(list: HWND, view: HWND) -> i32 {
+    for root in [list, view] {
+        if root.0.is_null() {
+            continue;
+        }
+        let mut info = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_POS | SIF_RANGE | SIF_PAGE, ..Default::default() };
+        if GetScrollInfo(root, SB_VERT, &mut info).is_ok() && (info.nPos != 0 || info.nMax > 0) {
+            return info.nPos;
+        }
+        let bar = find_class(root, "ScrollBar", 0);
+        if !bar.0.is_null() {
+            let mut info = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_POS | SIF_RANGE | SIF_PAGE, ..Default::default() };
+            if GetScrollInfo(bar, SB_CTL, &mut info).is_ok() {
+                return info.nPos;
+            }
+            if GetScrollInfo(bar, SB_VERT, &mut info).is_ok() {
+                return info.nPos;
+            }
+        }
+    }
+    0
 }
 
 unsafe fn first_visible(fv: &IFolderView2, list: HWND) -> i32 {
