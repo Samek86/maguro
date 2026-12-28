@@ -785,6 +785,8 @@ mod tests {
         "pane/recent.rs",
         "shell/listsync.rs",
         "shell/warmup.rs",
+        // Test-only harness answers for the hosted Explorer list.
+        "harness_shell.rs",
     ];
 
     fn explorer_view_file(rel: &str) -> bool {
@@ -830,6 +832,7 @@ mod tests {
     #[test]
     fn explorer_modules_may_name_the_browser() {
         assert!(explorer_view_file("pane/nav.rs"));
+        assert!(explorer_view_file("harness_shell.rs"));
         assert!(explorer_view_file("pane/marks_overlay/geom.rs"));
         assert!(explorer_view_file("pane\\marks_overlay\\mod.rs"));
         assert_eq!(seam_hit("pane/nav.rs", "IExplorerBrowser::BrowseToIDList"), None);

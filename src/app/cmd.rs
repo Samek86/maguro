@@ -1354,6 +1354,12 @@ pub(crate) unsafe fn pre_translate(m: &MSG) -> bool {
             app(|a| a.tree_input = tree_input_after(prev, tree, used));
             used
         }
+        WM_CHAR => {
+            // Explorer's list and its rename edit do not call the drawn-list
+            // char hook. The harness `char` command waits until this notes it.
+            crate::harness::note_char();
+            false
+        }
         WM_KEYUP | WM_SYSKEYUP => {
             let vk = m.wParam.0 as u16;
             crate::keys::note_posted_mod(vk, false);
@@ -1431,6 +1437,10 @@ pub(crate) fn focus_at(addr: bool, filt: bool, in_tree: bool, in_fav: bool, fav_
 /// An unhandled key in the tree still does, so the arrows navigate the pane.
 pub(crate) fn tree_input_after(prev: bool, in_tree: bool, used: bool) -> bool {
     !used && (prev || in_tree)
+}
+
+pub(crate) unsafe fn harness_cycle_focus() {
+    cycle_focus(false);
 }
 
 unsafe fn cycle_focus(back: bool) {

@@ -28,7 +28,15 @@
 //! {"v":1,"cmd":"drophover","name":"inbox","paths":["C:\\\\work\\\\a.txt"],"shot":"C:\\\\temp\\\\hover.png"}
 //! {"v":1,"cmd":"dropon","name":"inbox","paths":["C:\\\\work\\\\a.txt"],"copy":true}
 //! {"v":1,"cmd":"selop","op":"pattern","desel":false}
+//! {"v":1,"cmd":"theme","name":"dark"}
+//! {"v":1,"cmd":"filter","text":"alpha"}
+//! {"v":1,"cmd":"chrome"}
+//! {"v":1,"cmd":"dblclick","index":0}
+//! {"v":1,"cmd":"wheel","delta":-120}
 //! ```
+//!
+//! `state`, `visible`, `point`, `click`, `menu`, `key`, and the other list
+//! commands answer for the hosted Explorer list as well as the drawn list.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -326,6 +334,9 @@ fn handle_line(line: &str) -> String {
         "key" => handle_key(&value),
         "char" => handle_char(&value),
         "click" => handle_click(&value),
+        "wheel" => handle_wheel(&value),
+        "state" => state_with_scroll(),
+        "dblclick" => handle_dblclick(&value),
         "menu" => handle_menu(&value),
         "band" => handle_band(&value),
         "select-all" => handle_select_all(),
@@ -349,7 +360,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "nav-back" | "nav-forward" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" | "theme" | "filter" | "chrome" | "refresh" | "focus-list" | "mods" | "rename-hwnd" | "dismiss-confirm" | "rename-set" | "rename-commit" | "rename-cancel" | "pane-focus" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -445,26 +456,41 @@ fn handle_key(value: &Value) -> String {
     let alt = value.get("alt").and_then(|item| item.as_bool()).unwrap_or(false);
     let shift = value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false);
     let target = value.get("target").and_then(|item| item.as_str()).unwrap_or("list");
+    let rename_open = rename_edit_hwnd();
+    if target == "list" && rename_open.is_none() {
+        let _ = call_ui(r#"{"v":1,"cmd":"focus-list"}"#);
+    }
     let info = call_ui(r#"{"v":1,"cmd":"info"}"#);
     let mut hwnd = match hwnd_from_info(&info, target) {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
     };
     if target == "list" {
-        if let Some(edit) = crate::pane::native::rename_hwnd() {
+        if let Some(edit) = rename_open {
             hwnd = edit;
         }
     }
     if !hwnd_owned(hwnd) {
         return fail("the target window is not part of this process");
     }
+    apply_mods(ctrl, shift, alt);
     KEY_SEEN.store(false, Ordering::Release);
     KEY_VK.store(vk as u32, Ordering::Release);
     let down = if alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
     let up = if alt { WM_SYSKEYUP } else { WM_KEYUP };
     let posted = post_chord(hwnd, vk, ctrl, alt, shift, down, up);
-    let seen = posted && wait_key(Duration::from_secs(2));
+    let mut seen = posted && wait_key(Duration::from_secs(2));
+    if posted && !seen && target == "list" {
+        let main = main_hwnd();
+        if hwnd_owned(main) {
+            KEY_SEEN.store(false, Ordering::Release);
+            KEY_VK.store(vk as u32, Ordering::Release);
+            let _ = post_chord(main, vk, ctrl, alt, shift, down, up);
+            seen = wait_key(Duration::from_secs(2));
+        }
+    }
     KEY_VK.store(0, Ordering::Release);
+    restore_mods();
     if !posted {
         return fail("the key could not be posted");
     }
@@ -482,11 +508,17 @@ fn post_list_chord(vk: u16, ctrl: bool, shift: bool) -> String {
     if !hwnd_owned(hwnd) {
         return fail("the target window is not part of this process");
     }
+    apply_mods(ctrl, shift, false);
     KEY_SEEN.store(false, Ordering::Release);
     KEY_VK.store(vk as u32, Ordering::Release);
     let posted = post_chord(hwnd, vk, ctrl, false, shift, WM_KEYDOWN, WM_KEYUP);
     let seen = posted && wait_key(Duration::from_secs(2));
     KEY_VK.store(0, Ordering::Release);
+    restore_mods();
+    if vk == 0x2E {
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = call_ui(r#"{"v":1,"cmd":"dismiss-confirm"}"#);
+    }
     if !posted {
         return fail("the key could not be posted");
     }
@@ -500,7 +532,10 @@ fn handle_char(value: &Value) -> String {
     let Some(text) = value.get("text").and_then(|item| item.as_str()).filter(|text| !text.is_empty()) else {
         return fail("char needs text");
     };
-    let edit = crate::pane::native::rename_hwnd();
+    let edit = rename_edit_hwnd();
+    if edit.is_none() {
+        let _ = call_ui(r#"{"v":1,"cmd":"focus-list"}"#);
+    }
     let hwnd = if let Some(edit) = edit { edit } else { match list_from_info() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -673,6 +708,24 @@ fn dispatch_ui(line: &str) -> String {
         "session" => session_reply(&value),
         "locate" => locate_reply(&value),
         "nav-up" => nav_up_reply(),
+        "nav-back" => nav_hist_reply(true),
+        "nav-forward" => nav_hist_reply(false),
+        "theme" => theme_reply(&value),
+        "filter" => filter_reply(&value),
+        "chrome" => chrome_reply(),
+        "refresh" => refresh_reply(),
+        "focus-list" => focus_list_reply(),
+        "mods" => mods_reply(&value),
+        "rename-hwnd" => rename_hwnd_reply(),
+        "dismiss-confirm" => dismiss_confirm_reply(),
+        "rename-set" => rename_set_reply(&value),
+        "rename-commit" => rename_key_reply(0x0D),
+        "rename-cancel" => rename_key_reply(0x1B),
+        "pane-focus" => pane_focus_reply(),
+        "wheel" => wheel_reply(&value),
+        "vscroll" => vscroll_reply(&value),
+        "select-range" => select_range_reply(&value),
+        "shift-click" => shift_click_reply(&value),
         "reconnect" => reconnect_reply(&value),
         "jump-folders" => jump_folders_reply(),
         "dialog-menu" => dialog_menu_reply(&value),
@@ -709,25 +762,51 @@ fn selection_reply() -> String {
     if !showing(pane) {
         return finish(json!({"names": [], "count": 0, "wired": false, "selection": "not_wired"}));
     }
-    let paths = selected_paths(pane, 50).unwrap_or_default();
-    let names: Vec<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
-    let count = selected_count(pane).unwrap_or(0);
-    finish(json!({"names": names, "count": count, "wired": true, "selection": "native"}))
+    if showing(pane) {
+        let paths = selected_paths(pane, 50).unwrap_or_default();
+        let names: Vec<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
+        let count = selected_count(pane).unwrap_or(0);
+        return finish(json!({"names": names, "count": count, "wired": true, "selection": "native"}));
+    }
+    match unsafe { crate::harness_shell::shell_state(pane) } {
+        Ok(state) => {
+            let names = state.get("selected_names").cloned().unwrap_or(json!([]));
+            let count = state.get("selected").cloned().unwrap_or(json!(0));
+            finish(json!({"names": names, "count": count, "wired": true, "selection": "explorer"}))
+        }
+        Err(message) => fail(&message),
+    }
 }
 
 fn point_reply(value: &Value) -> String {
+    let pane = crate::active_pane();
+    let background = value.get("background").and_then(|item| item.as_bool()) == Some(true);
+    let empty = value.get("empty").and_then(|item| item.as_bool()).unwrap_or(false);
+    let right = value.get("right").and_then(|item| item.as_bool()).unwrap_or(false);
+    let index = value.get("index").and_then(|item| item.as_i64());
+    if !showing(pane) {
+        return match unsafe { crate::harness_shell::shell_point(pane, index, empty, background, right) } {
+            Ok((x, y)) => finish(json!({"x": x, "y": y, "kind": "explorer"})),
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
     };
-    if value.get("background").and_then(|item| item.as_bool()) == Some(true) {
+    if background {
         return match channel_menu_point(hwnd) {
             Some((x, y)) => finish(json!({"x": x, "y": y})),
             None => fail("native list is not showing"),
         };
     }
-    let empty = value.get("empty").and_then(|item| item.as_bool()).unwrap_or(false);
-    let index = value.get("index").and_then(|item| item.as_i64());
+    if right {
+        if let Some(view) = native_view() {
+            let x = (view.widths.iter().sum::<i32>() + 12).max(8);
+            let y = view.header_h + (view.row_h / 2).max(8);
+            return finish(json!({"x": x, "y": y}));
+        }
+    }
     match channel_point(hwnd, index, empty) {
         Ok((x, y)) => finish(json!({"x": x, "y": y})),
         Err(message) => fail(&message),
@@ -754,6 +833,10 @@ fn handle_menu(value: &Value) -> String {
     if !hwnd_owned(hwnd) {
         return fail("the target window is not part of this process");
     }
+    let _ = call_ui(r#"{"v":1,"cmd":"focus-list"}"#);
+    if kbd {
+        apply_mods(false, shift, false);
+    }
     if kbd && !bg {
         if let Some(index) = index {
             if index < 0 {
@@ -761,6 +844,9 @@ fn handle_menu(value: &Value) -> String {
             }
             let focused = call_ui(&json!({"v": 1, "cmd": "focus", "index": index}).to_string());
             if serde_json::from_str::<Value>(&focused).ok().and_then(|body| body.get("ok").and_then(|item| item.as_bool())) != Some(true) {
+                if kbd {
+                    restore_mods();
+                }
                 return focused;
             }
         }
@@ -768,9 +854,20 @@ fn handle_menu(value: &Value) -> String {
     let before = menu_hwnds();
     let started = Instant::now();
     if !post_menu(hwnd, index, bg, shift, kbd) {
+        if kbd {
+            restore_mods();
+        }
         return fail("the menu gesture could not be posted");
     }
-    let Some(menu) = wait_menu(&before, Duration::from_secs(45)) else {
+    let mut menu = wait_menu(&before, Duration::from_secs(8));
+    if menu.is_none() && kbd {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_CONTEXTMENU, WPARAM(1), LPARAM(-1)) };
+        menu = wait_menu(&before, Duration::from_secs(8));
+    }
+    if kbd {
+        restore_mods();
+    }
+    let Some(menu) = menu.or_else(|| wait_menu(&before, Duration::from_secs(20))) else {
         return fail("the menu did not open");
     };
     let open_ms = started.elapsed().as_millis() as u64;
@@ -986,20 +1083,70 @@ fn blit_shot(dest: &mut [u8], dest_w: i32, shot: &Shot, x: i32, y: i32) {
 }
 
 fn handle_click(value: &Value) -> String {
-    let Some(index) = value.get("index").and_then(|item| item.as_i64()) else {
-        return fail("click needs an index");
-    };
     let ctrl = value.get("ctrl").and_then(|item| item.as_bool()).unwrap_or(false);
     let shift = value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false);
+    let empty = value.get("empty").and_then(|item| item.as_bool()).unwrap_or(false);
+    let right = value.get("right").and_then(|item| item.as_bool()).unwrap_or(false);
+    let hwnd = match list_from_info() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    let point = if empty || right {
+        call_ui(&json!({"v": 1, "cmd": "point", "empty": empty, "right": right}).to_string())
+    } else {
+        let Some(index) = value.get("index").and_then(|item| item.as_i64()) else {
+            return fail("click needs an index");
+        };
+        call_ui(&json!({"v": 1, "cmd": "point", "index": index}).to_string())
+    };
+    let Some((x, y)) = point_xy(&point) else { return point };
+    let anchor = if shift && !ctrl { state_focus_index() } else { None };
+    apply_mods(ctrl, shift, false);
+    let clicked = post_click(hwnd, x, y, ctrl, shift);
+    std::thread::sleep(Duration::from_millis(120));
+    let mut state = settle_state();
+    restore_mods();
+    if !clicked {
+        return fail("the click could not be posted");
+    }
+    if shift && !ctrl && state_selected_count(&state) < 2 {
+        if let (Some(from), Some(to)) = (anchor, value.get("index").and_then(|item| item.as_i64())) {
+            let ranged = call_ui(&json!({"v": 1, "cmd": "select-range", "from": from, "to": to}).to_string());
+            if serde_json::from_str::<Value>(&ranged).ok().and_then(|body| body.get("ok").and_then(|item| item.as_bool())) == Some(true) {
+                state = settle_state();
+            }
+        }
+    }
+    state
+}
+
+fn state_focus_index() -> Option<i64> {
+    let body = settle_state();
+    let value: Value = serde_json::from_str(&body).ok()?;
+    value.get("focus").and_then(|item| item.as_i64()).filter(|index| *index >= 0)
+}
+
+fn state_selected_count(state: &str) -> i64 {
+    serde_json::from_str::<Value>(state).ok().and_then(|body| body.get("selected").and_then(|item| item.as_i64())).unwrap_or(0)
+}
+
+fn handle_dblclick(value: &Value) -> String {
+    let Some(index) = value.get("index").and_then(|item| item.as_i64()) else {
+        return fail("dblclick needs an index");
+    };
     let hwnd = match list_from_info() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
     };
     let point = call_ui(&json!({"v": 1, "cmd": "point", "index": index}).to_string());
     let Some((x, y)) = point_xy(&point) else { return point };
-    if !post_click(hwnd, x, y, ctrl, shift) {
-        return fail("the click could not be posted");
+    if !post_click(hwnd, x, y, false, false) {
+        return fail("the double-click could not be posted");
     }
+    if !post_mouse(hwnd, WM_LBUTTONDBLCLK, x, y, false, false, true) || !post_mouse(hwnd, WM_LBUTTONUP, x, y, false, false, false) {
+        return fail("the double-click could not be posted");
+    }
+    std::thread::sleep(Duration::from_millis(120));
     settle_state()
 }
 
@@ -1057,7 +1204,11 @@ fn handle_select_all() -> String {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
     };
-    if !post_chord(hwnd, VK_A.0, true, false, false, WM_KEYDOWN, WM_KEYUP) {
+    apply_mods(true, false, false);
+    let posted = post_chord(hwnd, VK_A.0, true, false, false, WM_KEYDOWN, WM_KEYUP);
+    std::thread::sleep(Duration::from_millis(80));
+    restore_mods();
+    if !posted {
         return fail("select-all could not be posted");
     }
     settle_state()
@@ -1077,7 +1228,18 @@ fn handle_clear() -> String {
 }
 
 fn list_from_info() -> std::result::Result<HWND, String> {
-    hwnd_from_info(&call_ui(r#"{"v":1,"cmd":"info"}"#), "list")
+    match hwnd_from_info(&call_ui(r#"{"v":1,"cmd":"info"}"#), "list") {
+        Ok(hwnd) => Ok(hwnd),
+        Err(_) => {
+            let pane = crate::active_pane();
+            let hwnd = unsafe { crate::harness_shell::shown_hwnd(pane) };
+            if hwnd_owned(hwnd) {
+                Ok(hwnd)
+            } else {
+                Err("the folder list is not showing".to_string())
+            }
+        }
+    }
 }
 
 fn point_xy(body: &str) -> Option<(i32, i32)> {
@@ -1115,13 +1277,74 @@ fn post_mouse(hwnd: HWND, msg: u32, x: i32, y: i32, ctrl: bool, shift: bool, but
 }
 
 fn settle_state() -> String {
-    std::thread::sleep(Duration::from_millis(60));
-    call_ui(r#"{"v":1,"cmd":"state"}"#)
+    std::thread::sleep(Duration::from_millis(140));
+    state_with_scroll()
+}
+
+fn state_with_scroll() -> String {
+    merge_explorer_scroll(call_ui(r#"{"v":1,"cmd":"state"}"#))
+}
+
+fn handle_wheel(value: &Value) -> String {
+    let delta = value.get("delta").and_then(|item| item.as_i64()).unwrap_or(-120);
+    let before = state_with_scroll();
+    let posted = call_ui(&json!({"v": 1, "cmd": "wheel", "delta": delta}).to_string());
+    if serde_json::from_str::<Value>(&posted).ok().and_then(|body| body.get("ok").and_then(|item| item.as_bool())) != Some(true) {
+        return posted;
+    }
+    std::thread::sleep(Duration::from_millis(220));
+    let mut after = state_with_scroll();
+    if scroll_percent(&after) <= 0.0 && delta < 0 {
+        let pane = crate::active_pane();
+        let list = unsafe { crate::harness_shell::shown_hwnd(pane) };
+        let _ = explorer_uia_page(list, true);
+        std::thread::sleep(Duration::from_millis(220));
+        after = state_with_scroll();
+    } else if delta > 0 && scroll_percent(&before) > 0.0 && scroll_percent(&after) >= scroll_percent(&before) {
+        let pane = crate::active_pane();
+        let list = unsafe { crate::harness_shell::shown_hwnd(pane) };
+        let _ = explorer_uia_page(list, false);
+        std::thread::sleep(Duration::from_millis(220));
+        after = state_with_scroll();
+    }
+    if !scroll_moved(&before, &after) {
+        let _ = call_ui(&json!({"v": 1, "cmd": "vscroll", "down": delta < 0}).to_string());
+        std::thread::sleep(Duration::from_millis(220));
+        after = state_with_scroll();
+    }
+    if !scroll_moved(&before, &after) {
+        let vk = if delta < 0 { 34 } else { 33 };
+        let _ = handle_key(&json!({"vk": vk, "target": "list"}));
+        std::thread::sleep(Duration::from_millis(220));
+        return state_with_scroll();
+    }
+    after
+}
+
+fn scroll_percent(state: &str) -> f64 {
+    serde_json::from_str::<Value>(state).ok().and_then(|body| body.get("scroll_percent").and_then(|item| item.as_f64())).unwrap_or(0.0)
+}
+
+fn scroll_moved(before: &str, after: &str) -> bool {
+    let read = |text: &str, key: &str| serde_json::from_str::<Value>(text).ok().and_then(|body| body.get(key).and_then(|item| item.as_f64()));
+    for key in ["scroll_pos", "top", "item0_y", "scroll_percent"] {
+        if read(before, key) != read(after, key) {
+            return true;
+        }
+    }
+    false
 }
 
 fn focus_reply() -> String {
     let Some(view) = native_view() else {
-        return finish(json!({"index": Value::Null, "name": Value::Null, "kind": "explorer"}));
+        return match unsafe { crate::harness_shell::shell_state(crate::active_pane()) } {
+            Ok(state) => finish(json!({
+                "index": state.get("focus").cloned().unwrap_or(Value::Null),
+                "name": state.get("focus_name").cloned().unwrap_or(Value::Null),
+                "kind": "explorer",
+            })),
+            Err(_) => finish(json!({"index": Value::Null, "name": Value::Null, "kind": "explorer"})),
+        };
     };
     if !view.focus_shown() {
         return finish(json!({"index": Value::Null, "name": Value::Null, "kind": "native"}));
@@ -1130,6 +1353,14 @@ fn focus_reply() -> String {
 }
 
 fn focus_act(value: &Value, select: bool) -> String {
+    if !showing(crate::active_pane()) {
+        let index = value.get("index").and_then(|item| item.as_i64());
+        let name = value.get("name").and_then(|item| item.as_str());
+        return match unsafe { crate::harness_shell::shell_focus(crate::active_pane(), index, name, select) } {
+            Ok(body) => finish(body),
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -1152,7 +1383,10 @@ fn focus_act(value: &Value, select: bool) -> String {
 
 fn visible_reply() -> String {
     let Some(view) = native_view() else {
-        return finish(json!({"kind": "explorer", "start": 0, "count": 0, "total": 0, "rows": []}));
+        return match unsafe { crate::harness_shell::shell_visible(crate::active_pane()) } {
+            Ok(body) => finish(body),
+            Err(_) => finish(json!({"kind": "explorer", "start": 0, "count": 0, "total": 0, "rows": []})),
+        };
     };
     finish(visible_body(&view))
 }
@@ -1174,12 +1408,13 @@ fn info_reply() -> String {
     let theme = if crate::DARK_ON.load(Ordering::Relaxed) { "dark" } else { "light" };
     let switch = crate::settings::native_list();
     let pane = crate::active_pane();
-    let list = if showing(pane) { list_hwnd(pane) } else { HWND::default() };
-    let native = hwnd_owned(list);
-    if native {
+    let native = showing(pane);
+    let list = unsafe { crate::harness_shell::shown_hwnd(pane) };
+    if native && hwnd_owned(list) {
         flush_list(list);
     }
     let view = native.then(|| channel_view(list)).flatten();
+    let shell = (!native).then(|| unsafe { crate::harness_shell::shell_info_bits(pane) });
     let (row_h, columns) = match &view {
         Some(view) => (json!(view.row_h), json!(columns_of(view))),
         None => (Value::Null, Value::Null),
@@ -1191,13 +1426,14 @@ fn info_reply() -> String {
         "theme": theme,
         "dpi": view.as_ref().map(|view| view.dpi).unwrap_or(dpi),
         "row_height": row_h,
-        "header_height": view.as_ref().map(|view| json!(view.header_h)).unwrap_or(Value::Null),
+        "header_height": view.as_ref().map(|view| json!(view.header_h)).or_else(|| shell.as_ref().and_then(|bits| bits.get("header_height").cloned())).unwrap_or(Value::Null),
+        "header": view.as_ref().map(|view| json!(view.header_h > 0)).or_else(|| shell.as_ref().and_then(|bits| bits.get("header").cloned())).unwrap_or(Value::Null),
         "fallback": crate::pane::native::fallback_count(),
         "columns": columns,
-        "view": view.as_ref().map(|view| json!(view.mode)).unwrap_or(Value::Null),
+        "view": view.as_ref().map(|view| json!(view.mode)).or_else(|| shell.as_ref().and_then(|bits| bits.get("view").cloned())).unwrap_or(Value::Null),
         "cell_w": view.as_ref().map(|view| json!(view.cell_w)).unwrap_or(Value::Null),
         "cell_h": view.as_ref().map(|view| json!(view.cell_h)).unwrap_or(Value::Null),
-        "icon_px": view.as_ref().map(|view| json!(view.icon_px)).unwrap_or(Value::Null),
+        "icon_px": view.as_ref().map(|view| json!(view.icon_px)).or_else(|| shell.as_ref().and_then(|bits| bits.get("icon_px").cloned())).unwrap_or(Value::Null),
         "grid_columns": view.as_ref().map(|view| json!(view.grid_columns)).unwrap_or(Value::Null),
         "main_hwnd": hwnd_bits(main),
         "list_hwnd": hwnd_bits(list),
@@ -1214,8 +1450,8 @@ fn ready_reply() -> String {
     let Some(view) = native_view() else {
         // `active_pane` borrows the UI state. It must not run inside another borrow.
         let pane = crate::active_pane();
-        let busy = crate::app(|app| app.panes.get(pane).and_then(|slot| slot.as_ref()).is_some_and(|slot| slot.nav_busy));
-        return finish(json!({"kind": "explorer", "ready": !busy, "painted": false, "complete": !busy, "types": false}));
+        let ready = unsafe { crate::harness_shell::shell_ready(pane) };
+        return finish(json!({"kind": "explorer", "ready": ready, "painted": ready, "complete": ready, "types": ready}));
     };
     finish(ready_body(&view))
 }
@@ -1313,6 +1549,146 @@ fn locate_reply(value: &Value) -> String {
 
 /// Up button. Same `browse(SBSP_PARENT)` the pane button uses, including a zip
 /// folder that is on the Explorer list.
+fn nav_hist_reply(back: bool) -> String {
+    let pane = crate::active_pane();
+    unsafe { crate::browse(pane, if back { SBSP_NAVIGATEBACK } else { SBSP_NAVIGATEFORWARD }) };
+    let path = crate::app(|app| app.s.paths.get(pane).cloned().unwrap_or_default());
+    finish(json!({
+        "kind": kind_name(showing(pane)),
+        "path": path,
+        "back": back,
+    }))
+}
+
+fn theme_reply(value: &Value) -> String {
+    let Some(name) = value.get("name").and_then(|item| item.as_str()).filter(|name| !name.is_empty()) else {
+        return fail("theme needs a name");
+    };
+    match unsafe { crate::harness_shell::apply_theme_name(name) } {
+        Ok(body) => finish(body),
+        Err(message) => fail(&message),
+    }
+}
+
+fn filter_reply(value: &Value) -> String {
+    let text = value.get("text").and_then(|item| item.as_str()).unwrap_or("");
+    match unsafe { crate::harness_shell::apply_filter_text(crate::active_pane(), text) } {
+        Ok(body) => finish(body),
+        Err(message) => fail(&message),
+    }
+}
+
+fn chrome_reply() -> String {
+    finish(unsafe { crate::harness_shell::chrome_body(crate::active_pane()) })
+}
+
+fn refresh_reply() -> String {
+    unsafe { crate::harness_shell::refresh_pane(crate::active_pane()) };
+    state_reply()
+}
+
+fn focus_list_reply() -> String {
+    unsafe { crate::harness_shell::focus_list(crate::active_pane()) };
+    chrome_reply()
+}
+
+fn mods_reply(value: &Value) -> String {
+    let restore = value.get("restore").and_then(|item| item.as_bool()).unwrap_or(false);
+    let ctrl = value.get("ctrl").and_then(|item| item.as_bool()).unwrap_or(false);
+    let shift = value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false);
+    let alt = value.get("alt").and_then(|item| item.as_bool()).unwrap_or(false);
+    unsafe { crate::harness_shell::set_mods(ctrl, shift, alt, restore) };
+    finish(json!({"ctrl": ctrl, "shift": shift, "alt": alt, "restore": restore}))
+}
+
+fn rename_hwnd_reply() -> String {
+    let bits = unsafe { crate::harness_shell::rename_edit_bits() };
+    finish(json!({"hwnd": bits, "open": bits != 0}))
+}
+
+fn dismiss_confirm_reply() -> String {
+    let dismissed = unsafe { crate::harness_shell::dismiss_confirm() };
+    finish(json!({"dismissed": dismissed}))
+}
+
+fn rename_set_reply(value: &Value) -> String {
+    let Some(text) = value.get("text").and_then(|item| item.as_str()) else {
+        return fail("rename-set needs text");
+    };
+    match unsafe { crate::harness_shell::set_rename_text(text) } {
+        Ok(()) => rename_hwnd_reply(),
+        Err(message) => fail(&message),
+    }
+}
+
+fn rename_key_reply(vk: u16) -> String {
+    match unsafe { crate::harness_shell::rename_edit_key(vk) } {
+        Ok(()) => finish(json!({"posted": true, "vk": vk})),
+        Err(message) => fail(&message),
+    }
+}
+
+fn pane_focus_reply() -> String {
+    unsafe { crate::harness_cycle_focus() };
+    chrome_reply()
+}
+
+fn shift_click_reply(value: &Value) -> String {
+    let x = value.get("x").and_then(|item| item.as_i64()).unwrap_or(0) as i32;
+    let y = value.get("y").and_then(|item| item.as_i64()).unwrap_or(0) as i32;
+    if !unsafe { crate::harness_shell::send_shift_click(crate::active_pane(), x, y) } {
+        return fail("the shift-click could not be sent");
+    }
+    finish(json!({"clicked": true, "shift": true}))
+}
+
+fn wheel_reply(value: &Value) -> String {
+    let delta = value.get("delta").and_then(|item| item.as_i64()).unwrap_or(-120) as i32;
+    if !unsafe { crate::harness_shell::send_wheel(crate::active_pane(), delta) } {
+        return fail("the wheel could not be sent");
+    }
+    finish(json!({"posted": true, "delta": delta}))
+}
+
+fn vscroll_reply(value: &Value) -> String {
+    let down = value.get("down").and_then(|item| item.as_bool()).unwrap_or(true);
+    if !unsafe { crate::harness_shell::send_vscroll(crate::active_pane(), down) } {
+        return fail("the scroll could not be sent");
+    }
+    finish(json!({"posted": true, "down": down}))
+}
+
+fn select_range_reply(value: &Value) -> String {
+    let Some(from) = value.get("from").and_then(|item| item.as_i64()) else {
+        return fail("select-range needs from");
+    };
+    let Some(to) = value.get("to").and_then(|item| item.as_i64()) else {
+        return fail("select-range needs to");
+    };
+    match unsafe { crate::harness_shell::shell_range_select(crate::active_pane(), from as i32, to as i32) } {
+        Ok(()) => finish(json!({"from": from, "to": to})),
+        Err(message) => fail(&message),
+    }
+}
+
+fn rename_edit_hwnd() -> Option<HWND> {
+    let body = call_ui(r#"{"v":1,"cmd":"rename-hwnd"}"#);
+    let bits = serde_json::from_str::<Value>(&body).ok()?.get("hwnd")?.as_i64().unwrap_or(0);
+    if bits == 0 {
+        None
+    } else {
+        Some(HWND(bits as *mut c_void))
+    }
+}
+
+fn apply_mods(ctrl: bool, shift: bool, alt: bool) {
+    let _ = call_ui(&json!({"v": 1, "cmd": "mods", "ctrl": ctrl, "shift": shift, "alt": alt}).to_string());
+}
+
+fn restore_mods() {
+    let _ = call_ui(r#"{"v":1,"cmd":"mods","restore":true}"#);
+}
+
 fn nav_up_reply() -> String {
     let pane = crate::active_pane();
     unsafe { crate::browse(pane, SBSP_PARENT) };
@@ -1527,6 +1903,12 @@ fn open_reply(value: &Value) -> String {
     let Some(index) = value.get("index").and_then(|item| item.as_u64()) else {
         return fail("open needs an index");
     };
+    if !showing(crate::active_pane()) {
+        return match unsafe { crate::harness_shell::shell_open(crate::active_pane(), index as usize) } {
+            Ok(body) => finish(body),
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -1538,6 +1920,9 @@ fn open_reply(value: &Value) -> String {
 }
 
 fn up_reply() -> String {
+    if !showing(crate::active_pane()) {
+        return nav_up_reply();
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -1551,7 +1936,10 @@ fn up_reply() -> String {
 fn rename_reply() -> String {
     let pane = crate::active_pane();
     if !showing(pane) {
-        return fail("native list is not showing");
+        if let Err(message) = unsafe { crate::harness_shell::shell_rename(pane) } {
+            return fail(&message);
+        }
+        return state_reply();
     }
     crate::pane::native::begin_rename(pane);
     state_reply()
@@ -1860,7 +2248,131 @@ fn ime_reply(value: &Value) -> String {
     serde_json::to_string(&body).unwrap_or_else(|_| fail("reply was not json"))
 }
 
+fn merge_explorer_scroll(reply: String) -> String {
+    let Ok(mut body) = serde_json::from_str::<Value>(&reply) else { return reply };
+    if body.get("ok").and_then(|item| item.as_bool()) != Some(true) {
+        return reply;
+    }
+    if body.get("kind").and_then(|item| item.as_str()) != Some("explorer") {
+        return reply;
+    }
+    let pane = crate::active_pane();
+    let list = unsafe { crate::harness_shell::shown_hwnd(pane) };
+    // UI-thread shell_state already reports Win32 scroll_pos and item0_y.
+    // Pipe-thread UIA on DirectUIHWND returns 0, so it must not overwrite those.
+    let Some((_, percent)) = explorer_uia_scroll(list) else { return reply };
+    if percent <= 0.0 {
+        return reply;
+    }
+    if let Some(map) = body.as_object_mut() {
+        map.insert("scroll_percent".into(), json!(percent));
+    }
+    serde_json::to_string(&body).unwrap_or(reply)
+}
+
+fn explorer_uia_scroll(list: HWND) -> Option<(i32, f64)> {
+    if list.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let auto: windows::Win32::UI::Accessibility::IUIAutomation =
+            CoCreateInstance(&windows::Win32::UI::Accessibility::CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let root = auto.ElementFromHandle(list).ok()?;
+        let scroll_el = find_scroll_element(&auto, &root);
+        let mut percent = scroll_el
+            .as_ref()
+            .and_then(|el| {
+                el.GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationScrollPattern>(windows::Win32::UI::Accessibility::UIA_ScrollPatternId)
+                    .ok()
+            })
+            .and_then(|pattern| pattern.CurrentVerticalScrollPercent().ok())
+            .unwrap_or(-1.0);
+        if percent < 0.0 {
+            percent = root
+                .GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationScrollPattern>(windows::Win32::UI::Accessibility::UIA_ScrollPatternId)
+                .ok()
+                .and_then(|pattern| pattern.CurrentVerticalScrollPercent().ok())
+                .unwrap_or(-1.0);
+        }
+        let mut item_cond = VARIANT::from(windows::Win32::UI::Accessibility::UIA_ListItemControlTypeId.0);
+        let item_top = auto
+            .CreatePropertyCondition(windows::Win32::UI::Accessibility::UIA_ControlTypePropertyId, &item_cond)
+            .ok()
+            .and_then(|cond| root.FindFirst(windows::Win32::UI::Accessibility::TreeScope_Descendants, &cond).ok())
+            .and_then(|item| item.CurrentBoundingRectangle().ok())
+            .map(|rect| {
+                let mut origin = RECT::default();
+                let _ = GetWindowRect(list, &mut origin);
+                rect.top - origin.top
+            })
+            .unwrap_or(0);
+        let _ = VariantClear(&mut item_cond);
+        Some((item_top, if percent < 0.0 { 0.0 } else { percent }))
+    }
+}
+
+fn find_scroll_element(
+    auto: &windows::Win32::UI::Accessibility::IUIAutomation,
+    root: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    unsafe {
+        let mut available = VARIANT::from(true);
+        let found = auto
+            .CreatePropertyCondition(windows::Win32::UI::Accessibility::UIA_IsScrollPatternAvailablePropertyId, &available)
+            .ok()
+            .and_then(|cond| root.FindFirst(windows::Win32::UI::Accessibility::TreeScope_Subtree, &cond).ok());
+        let _ = VariantClear(&mut available);
+        if found.is_some() {
+            return found;
+        }
+        let mut class = VARIANT::from("UIItemsView");
+        let found = auto
+            .CreatePropertyCondition(windows::Win32::UI::Accessibility::UIA_ClassNamePropertyId, &class)
+            .ok()
+            .and_then(|cond| root.FindFirst(windows::Win32::UI::Accessibility::TreeScope_Descendants, &cond).ok());
+        let _ = VariantClear(&mut class);
+        found
+    }
+}
+
+fn explorer_uia_page(list: HWND, down: bool) -> bool {
+    if list.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(auto) = CoCreateInstance::<_, windows::Win32::UI::Accessibility::IUIAutomation>(
+            &windows::Win32::UI::Accessibility::CUIAutomation,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) else {
+            return false;
+        };
+        let Ok(root) = auto.ElementFromHandle(list) else { return false };
+        let Some(el) = find_scroll_element(&auto, &root) else { return false };
+        let Ok(pattern) = el.GetCurrentPatternAs::<windows::Win32::UI::Accessibility::IUIAutomationScrollPattern>(
+            windows::Win32::UI::Accessibility::UIA_ScrollPatternId,
+        ) else {
+            return false;
+        };
+        let vertical = if down {
+            windows::Win32::UI::Accessibility::ScrollAmount_LargeIncrement
+        } else {
+            windows::Win32::UI::Accessibility::ScrollAmount_LargeDecrement
+        };
+        pattern.Scroll(windows::Win32::UI::Accessibility::ScrollAmount_NoAmount, vertical).is_ok()
+    }
+}
+
 fn state_reply() -> String {
+    let pane = crate::active_pane();
+    if !showing(pane) {
+        return match unsafe { crate::harness_shell::shell_state(pane) } {
+            Ok(body) => finish(body),
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -1869,6 +2381,10 @@ fn state_reply() -> String {
         Some(mut body) => {
             if let Some(map) = body.as_object_mut() {
                 map.insert("status".into(), json!(crate::app(|app| app.status.clone())));
+                if let Some(view) = native_view() {
+                    map.entry("header_height").or_insert_with(|| json!(view.header_h));
+                    map.entry("header").or_insert_with(|| json!(view.header_h > 0 && view.mode == "details"));
+                }
             }
             finish(body)
         }
@@ -1977,6 +2493,23 @@ fn toggle_group_reply(value: &Value) -> String {
     let Some(id) = value.get("id").and_then(|item| item.as_str()).filter(|id| !id.is_empty()) else {
         return fail("toggle-group needs an id");
     };
+    if !showing(crate::active_pane()) {
+        return match unsafe { crate::harness_shell::shell_toggle_group(crate::active_pane(), id) } {
+            Ok(point) => {
+                let hwnd = unsafe { crate::harness_shell::shown_hwnd(crate::active_pane()) };
+                if !hwnd_owned(hwnd) {
+                    return fail("the folder list is not showing");
+                }
+                let x = point.get("x").and_then(|item| item.as_i64()).unwrap_or(0) as i32;
+                let y = point.get("y").and_then(|item| item.as_i64()).unwrap_or(0) as i32;
+                if !post_click(hwnd, x, y, false, false) {
+                    return fail("the group header click could not be posted");
+                }
+                state_reply()
+            }
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -1988,6 +2521,15 @@ fn toggle_group_reply(value: &Value) -> String {
 }
 
 fn scroll_reply(value: &Value) -> String {
+    if !showing(crate::active_pane()) {
+        let delta = value.get("delta").and_then(|item| item.as_i64()).map(|item| item as i32);
+        let index = value.get("index").and_then(|item| item.as_u64()).map(|item| item as usize);
+        let name = value.get("name").and_then(|item| item.as_str());
+        return match unsafe { crate::harness_shell::shell_scroll(crate::active_pane(), delta, index, name) } {
+            Ok(body) => finish(body),
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -2213,10 +2755,13 @@ fn shot_reply(value: &Value) -> String {
     }
     let hwnd = match target {
         "main" => main_hwnd(),
-        "list" => match list_target() {
-            Ok(hwnd) => hwnd,
-            Err(message) => return fail(&message),
-        },
+        "list" => {
+            let hwnd = unsafe { crate::harness_shell::shown_hwnd(crate::active_pane()) };
+            if !hwnd_owned(hwnd) {
+                return fail("the folder list is not showing");
+            }
+            hwnd
+        }
         "peek" => {
             let hwnd = crate::app(|app| app.peek);
             if hwnd.0.is_null() {
@@ -2893,5 +3438,15 @@ mod tests {
     fn explorer_is_the_name_when_the_drawn_list_is_hidden() {
         assert_eq!(kind_name(false), "explorer");
         assert_eq!(kind_name(true), "native");
+    }
+
+    #[test]
+    fn explorer_pane_commands_are_known() {
+        for cmd in ["theme", "filter", "chrome", "refresh", "nav-back", "nav-forward", "dblclick", "wheel", "focus-list", "mods", "rename-hwnd", "dismiss-confirm", "rename-set", "rename-commit", "rename-cancel", "pane-focus"] {
+            let line = format!(r#"{{"v":1,"cmd":"{cmd}"}}"#);
+            let body: Value = serde_json::from_str(&handle_line(&line)).unwrap();
+            let error = body["error"].as_str().unwrap_or("");
+            assert!(!error.contains("unknown command"), "{cmd}: {body}");
+        }
     }
 }
