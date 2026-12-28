@@ -104,6 +104,83 @@ pub(crate) unsafe fn focus_list(pane: usize) {
     }
 }
 
+thread_local! {
+    static SAVED_KEYS: std::cell::RefCell<Option<[u8; 256]>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Thread-local Ctrl/Shift/Alt for Explorer's DirectUIHWND, which reads `GetKeyState`.
+/// This never calls `SendInput` and never changes another process.
+pub(crate) unsafe fn set_mods(ctrl: bool, shift: bool, alt: bool, restore: bool) {
+    if restore {
+        if let Some(saved) = SAVED_KEYS.with(|slot| slot.borrow_mut().take()) {
+            let _ = SetKeyboardState(&saved);
+        }
+        return;
+    }
+    let mut state = [0u8; 256];
+    let _ = GetKeyboardState(&mut state);
+    SAVED_KEYS.with(|slot| {
+        let mut saved = slot.borrow_mut();
+        if saved.is_none() {
+            *saved = Some(state);
+        }
+    });
+    let paint = |state: &mut [u8; 256], vk: u16, on: bool| {
+        state[vk as usize] = if on { 0x80 } else { 0 };
+    };
+    paint(&mut state, VK_CONTROL.0, ctrl);
+    paint(&mut state, VK_LCONTROL.0, ctrl);
+    paint(&mut state, VK_SHIFT.0, shift);
+    paint(&mut state, VK_LSHIFT.0, shift);
+    paint(&mut state, VK_MENU.0, alt);
+    paint(&mut state, VK_LMENU.0, alt);
+    let _ = SetKeyboardState(&state);
+}
+
+pub(crate) unsafe fn rename_edit_bits() -> i64 {
+    let edit = shown_rename_edit();
+    if edit.0.is_null() { 0 } else { edit.0 as isize as i64 }
+}
+
+/// Confirm dialogs owned by this process. Used so Shift+Delete cannot leave a modal up.
+pub(crate) unsafe fn dismiss_confirm() -> bool {
+    let mut found = HWND::default();
+    let _ = EnumWindows(Some(enum_confirm), LPARAM(&mut found as *mut HWND as isize));
+    if found.0.is_null() {
+        return false;
+    }
+    let affirm = GetDlgItem(Some(found), 1).unwrap_or_default();
+    if !affirm.0.is_null() {
+        let _ = SendMessageW(affirm, 0x00F5, None, None);
+    } else {
+        let _ = PostMessageW(Some(found), WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(1));
+        let _ = PostMessageW(Some(found), WM_KEYUP, WPARAM(VK_RETURN.0 as usize), LPARAM(1));
+    }
+    true
+}
+
+unsafe extern "system" fn enum_confirm(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let slot = &mut *(lp.0 as *mut HWND);
+    if !hwnd_owned_local(hwnd) || !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let class = class_name(hwnd);
+    if class == "MaguroConfirm" || class == "#32770" {
+        *slot = hwnd;
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+fn hwnd_owned_local(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid != 0 && pid == unsafe { windows::Win32::System::Threading::GetCurrentProcessId() }
+}
+
 /// In-place rename edit of whichever list is showing.
 pub(crate) unsafe fn shown_rename_edit() -> HWND {
     let pane = crate::active_pane();
@@ -239,6 +316,7 @@ pub(crate) unsafe fn shell_state(pane: usize) -> std::result::Result<Value, Stri
         "focus": if focus >= 0 { json!(focus) } else { Value::Null },
         "focus_name": focus_name,
         "top": top,
+        "item0_y": item0_y(&fv, list),
         "total": total,
         "selected": selected,
         "selected_names": names,
@@ -277,6 +355,18 @@ pub(crate) unsafe fn shell_point(pane: usize, index: Option<i64>, empty: bool, b
     let details = view_name(mode.0, icon) == "details";
     if empty || background || right_strip {
         let mut point = empty_point(client_w, client_h, header_h, columns_right(list, header_hwnd(list, shell_view_hwnd(pane))), details || right_strip);
+        if let Ok(total) = fv.ItemCount(SVGIO_ALLVIEW) {
+            if total > 0 {
+                if let Ok((_, last_y)) = item_point(&fv, list, total - 1) {
+                    let below = last_y + 18;
+                    if below < client_h - 4 {
+                        point = (point.0, below);
+                    } else {
+                        point = ((client_w - 8).max(4), (client_h - 8).max(header_h + 8));
+                    }
+                }
+            }
+        }
         if background {
             point.1 = (client_h - 10).max(header_h + 8);
         }
@@ -475,6 +565,22 @@ unsafe fn item_point(fv: &IFolderView2, list: HWND, index: i32) -> std::result::
     let row_h = 22;
     let y = header_h + (index - top).max(0) * row_h + row_h / 2;
     Ok((36, y))
+}
+
+unsafe fn item0_y(fv: &IFolderView2, list: HWND) -> i32 {
+    if fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0) <= 0 {
+        return 0;
+    }
+    if crate::is_sys_list(list) {
+        let mut rc = RECT { left: LVIR_BOUNDS, ..Default::default() };
+        if SendMessageW(list, LVM_GETITEMRECT, Some(WPARAM(0)), Some(LPARAM(&mut rc as *mut _ as isize))).0 != 0 {
+            return rc.top;
+        }
+    }
+    let Ok(pidl) = fv.Item(0) else { return 0 };
+    let pt = fv.cast::<IFolderView>().ok().and_then(|view| view.GetItemPosition(pidl).ok());
+    CoTaskMemFree(Some(pidl as _));
+    pt.map(|pt| pt.y).unwrap_or(0)
 }
 
 unsafe fn first_visible(fv: &IFolderView2, list: HWND) -> i32 {

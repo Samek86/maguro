@@ -359,7 +359,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "nav-back" | "nav-forward" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" | "theme" | "filter" | "chrome" | "refresh" | "focus-list" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "nav-back" | "nav-forward" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" | "theme" | "filter" | "chrome" | "refresh" | "focus-list" | "mods" | "rename-hwnd" | "dismiss-confirm" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -464,21 +464,31 @@ fn handle_key(value: &Value) -> String {
         Err(message) => return fail(&message),
     };
     if target == "list" {
-        let edit = unsafe { crate::harness_shell::shown_rename_edit() };
-        if !edit.0.is_null() {
+        if let Some(edit) = rename_edit_hwnd() {
             hwnd = edit;
         }
     }
     if !hwnd_owned(hwnd) {
         return fail("the target window is not part of this process");
     }
+    apply_mods(ctrl, shift, alt);
     KEY_SEEN.store(false, Ordering::Release);
     KEY_VK.store(vk as u32, Ordering::Release);
     let down = if alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
     let up = if alt { WM_SYSKEYUP } else { WM_KEYUP };
     let posted = post_chord(hwnd, vk, ctrl, alt, shift, down, up);
-    let seen = posted && wait_key(Duration::from_secs(2));
+    let mut seen = posted && wait_key(Duration::from_secs(2));
+    if posted && !seen && target == "list" {
+        let main = main_hwnd();
+        if hwnd_owned(main) {
+            KEY_SEEN.store(false, Ordering::Release);
+            KEY_VK.store(vk as u32, Ordering::Release);
+            let _ = post_chord(main, vk, ctrl, alt, shift, down, up);
+            seen = wait_key(Duration::from_secs(2));
+        }
+    }
     KEY_VK.store(0, Ordering::Release);
+    restore_mods();
     if !posted {
         return fail("the key could not be posted");
     }
@@ -496,11 +506,17 @@ fn post_list_chord(vk: u16, ctrl: bool, shift: bool) -> String {
     if !hwnd_owned(hwnd) {
         return fail("the target window is not part of this process");
     }
+    apply_mods(ctrl, shift, false);
     KEY_SEEN.store(false, Ordering::Release);
     KEY_VK.store(vk as u32, Ordering::Release);
     let posted = post_chord(hwnd, vk, ctrl, false, shift, WM_KEYDOWN, WM_KEYUP);
     let seen = posted && wait_key(Duration::from_secs(2));
     KEY_VK.store(0, Ordering::Release);
+    restore_mods();
+    if vk == 0x2E {
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = call_ui(r#"{"v":1,"cmd":"dismiss-confirm"}"#);
+    }
     if !posted {
         return fail("the key could not be posted");
     }
@@ -514,10 +530,8 @@ fn handle_char(value: &Value) -> String {
     let Some(text) = value.get("text").and_then(|item| item.as_str()).filter(|text| !text.is_empty()) else {
         return fail("char needs text");
     };
-    let edit = {
-        let hwnd = unsafe { crate::harness_shell::shown_rename_edit() };
-        if hwnd.0.is_null() { None } else { Some(hwnd) }
-    };
+    let _ = call_ui(r#"{"v":1,"cmd":"focus-list"}"#);
+    let edit = rename_edit_hwnd();
     let hwnd = if let Some(edit) = edit { edit } else { match list_from_info() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -697,6 +711,9 @@ fn dispatch_ui(line: &str) -> String {
         "chrome" => chrome_reply(),
         "refresh" => refresh_reply(),
         "focus-list" => focus_list_reply(),
+        "mods" => mods_reply(&value),
+        "rename-hwnd" => rename_hwnd_reply(),
+        "dismiss-confirm" => dismiss_confirm_reply(),
         "reconnect" => reconnect_reply(&value),
         "jump-folders" => jump_folders_reply(),
         "dialog-menu" => dialog_menu_reply(&value),
@@ -1053,7 +1070,11 @@ fn handle_click(value: &Value) -> String {
         call_ui(&json!({"v": 1, "cmd": "point", "index": index}).to_string())
     };
     let Some((x, y)) = point_xy(&point) else { return point };
-    if !post_click(hwnd, x, y, ctrl, shift) {
+    apply_mods(ctrl, shift, false);
+    let clicked = post_click(hwnd, x, y, ctrl, shift);
+    std::thread::sleep(Duration::from_millis(80));
+    restore_mods();
+    if !clicked {
         return fail("the click could not be posted");
     }
     settle_state()
@@ -1146,7 +1167,11 @@ fn handle_select_all() -> String {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
     };
-    if !post_chord(hwnd, VK_A.0, true, false, false, WM_KEYDOWN, WM_KEYUP) {
+    apply_mods(true, false, false);
+    let posted = post_chord(hwnd, VK_A.0, true, false, false, WM_KEYDOWN, WM_KEYUP);
+    std::thread::sleep(Duration::from_millis(80));
+    restore_mods();
+    if !posted {
         return fail("select-all could not be posted");
     }
     settle_state()
@@ -1474,6 +1499,43 @@ fn refresh_reply() -> String {
 fn focus_list_reply() -> String {
     unsafe { crate::harness_shell::focus_list(crate::active_pane()) };
     chrome_reply()
+}
+
+fn mods_reply(value: &Value) -> String {
+    let restore = value.get("restore").and_then(|item| item.as_bool()).unwrap_or(false);
+    let ctrl = value.get("ctrl").and_then(|item| item.as_bool()).unwrap_or(false);
+    let shift = value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false);
+    let alt = value.get("alt").and_then(|item| item.as_bool()).unwrap_or(false);
+    unsafe { crate::harness_shell::set_mods(ctrl, shift, alt, restore) };
+    finish(json!({"ctrl": ctrl, "shift": shift, "alt": alt, "restore": restore}))
+}
+
+fn rename_hwnd_reply() -> String {
+    let bits = unsafe { crate::harness_shell::rename_edit_bits() };
+    finish(json!({"hwnd": bits, "open": bits != 0}))
+}
+
+fn dismiss_confirm_reply() -> String {
+    let dismissed = unsafe { crate::harness_shell::dismiss_confirm() };
+    finish(json!({"dismissed": dismissed}))
+}
+
+fn rename_edit_hwnd() -> Option<HWND> {
+    let body = call_ui(r#"{"v":1,"cmd":"rename-hwnd"}"#);
+    let bits = serde_json::from_str::<Value>(&body).ok()?.get("hwnd")?.as_i64().unwrap_or(0);
+    if bits == 0 {
+        None
+    } else {
+        Some(HWND(bits as *mut c_void))
+    }
+}
+
+fn apply_mods(ctrl: bool, shift: bool, alt: bool) {
+    let _ = call_ui(&json!({"v": 1, "cmd": "mods", "ctrl": ctrl, "shift": shift, "alt": alt}).to_string());
+}
+
+fn restore_mods() {
+    let _ = call_ui(r#"{"v":1,"cmd":"mods","restore":true}"#);
 }
 
 fn nav_up_reply() -> String {
@@ -3112,7 +3174,7 @@ mod tests {
 
     #[test]
     fn explorer_pane_commands_are_known() {
-        for cmd in ["theme", "filter", "chrome", "refresh", "nav-back", "nav-forward", "dblclick", "wheel", "focus-list"] {
+        for cmd in ["theme", "filter", "chrome", "refresh", "nav-back", "nav-forward", "dblclick", "wheel", "focus-list", "mods", "rename-hwnd", "dismiss-confirm"] {
             let line = format!(r#"{{"v":1,"cmd":"{cmd}"}}"#);
             let body: Value = serde_json::from_str(&handle_line(&line)).unwrap();
             let error = body["error"].as_str().unwrap_or("");

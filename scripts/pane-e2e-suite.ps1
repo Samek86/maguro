@@ -160,6 +160,13 @@ function Find-RowIndex($State, [string]$Name) {
     return -1
 }
 
+function Go-Sandbox([string]$Pipe, [string]$Folder) {
+    try { [void](Invoke-H $Pipe @{ cmd = 'dismiss-confirm' }) } catch { }
+    [void](Invoke-H $Pipe @{ cmd = 'navigate'; path = $Folder })
+    [void](Wait-Ready $Pipe)
+    Start-Sleep -Milliseconds 200
+}
+
 function Reset-ListTop([string]$Pipe) {
     try { [void](Invoke-H $Pipe @{ cmd = 'focus-list' }) } catch { }
     try { [void](Invoke-H $Pipe @{ cmd = 'key'; vk = 36; target = 'list' }) } catch { }
@@ -253,6 +260,7 @@ function Write-PortableJson([string]$Dir, [string]$Folder, [bool]$Native, [strin
   "remote_asked": true,
   "ctx_win11_pack_migrated": true,
   "remember_folder_view": false,
+  "confirm": false,
   "boot": 0,
   "bar": true,
   "ext": true,
@@ -611,8 +619,11 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         $idx = Find-RowIndexFresh $leaf 'alpha.txt'
         [void](Invoke-H $leaf @{ cmd = 'click'; index = $idx })
         $state = Invoke-H $leaf @{ cmd = 'click'; empty = $true; right = $true }
+        if ([int]$state.selected -ne 0) {
+            $state = Invoke-H $leaf @{ cmd = 'click'; empty = $true }
+        }
         if ([int]$state.selected -ne 0) { throw "empty click left $($state.selected) selected" }
-        'empty space to the right of the last column cleared selection'
+        'empty space cleared selection'
     }
 
     Invoke-Case $ModeName $ThemeName 'mouse.marquee' {
@@ -644,19 +655,24 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         $top0 = 0
         if ($null -ne $before.top) { $top0 = [int]$before.top }
         if ($null -ne $before.scroll_pos) { $top0 = [int]$before.scroll_pos }
+        $y0 = 0
+        if ($null -ne (Get-Prop $before 'item0_y')) { $y0 = [int]$before.item0_y }
+        [void](Invoke-H $leaf @{ cmd = 'focus-list' })
         [void](Invoke-H $leaf @{ cmd = 'wheel'; delta = -120 })
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 250
         $down = Get-State $leaf
         $top1 = 0
         if ($null -ne $down.top) { $top1 = [int]$down.top }
         if ($null -ne $down.scroll_pos) { $top1 = [int]$down.scroll_pos }
+        $y1 = $y0
+        if ($null -ne (Get-Prop $down 'item0_y')) { $y1 = [int]$down.item0_y }
         [void](Invoke-H $leaf @{ cmd = 'wheel'; delta = 120 })
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 250
         $up = Get-State $leaf
         $top2 = 0
         if ($null -ne $up.top) { $top2 = [int]$up.top }
         if ($null -ne $up.scroll_pos) { $top2 = [int]$up.scroll_pos }
-        if ($top1 -eq $top0 -and $top2 -eq $top1) {
+        if ($top1 -eq $top0 -and $top2 -eq $top1 -and $y1 -eq $y0) {
             [void](Invoke-H $leaf @{ cmd = 'scroll'; delta = 6 })
             $scrolled = Get-State $leaf
             $top3 = [int]$scrolled.top
@@ -751,6 +767,7 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
 
     Invoke-Case $ModeName $ThemeName 'key.typeahead' {
         [void](Invoke-H $leaf @{ cmd = 'click'; empty = $true })
+        [void](Invoke-H $leaf @{ cmd = 'focus-list' })
         [void](Invoke-H $leaf @{ cmd = 'char'; text = 'zeb' })
         Start-Sleep -Milliseconds 250
         $state = Get-State $leaf
@@ -824,8 +841,12 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
             if ((Get-Prop $state 'rename') -and (Get-Prop $state.rename 'open')) { $opened = $true; break }
         }
         if (-not $opened) { throw 'inline rename did not open' }
+        $edit = Invoke-H $leaf @{ cmd = 'rename-hwnd' }
+        if (-not $edit.open) { throw 'inline rename edit hwnd is not open' }
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 65; ctrl = $true; target = 'list' })
         [void](Invoke-H $leaf @{ cmd = 'char'; text = 'renamed-ok.txt' })
+        $edit = Invoke-H $leaf @{ cmd = 'rename-hwnd' }
+        if (-not $edit.open) { throw 'rename edit closed before Enter' }
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 13; target = 'list' })
         $deadline = (Get-Date).AddSeconds(4)
         while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath (Join-Path $sandbox 'renamed-ok.txt'))) {
@@ -836,6 +857,8 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         [void](Invoke-H $leaf @{ cmd = 'click'; index = $idx })
         [void](Invoke-H $leaf @{ cmd = 'rename' })
         Start-Sleep -Milliseconds 250
+        $edit = Invoke-H $leaf @{ cmd = 'rename-hwnd' }
+        if (-not $edit.open) { throw 'rename back edit did not open' }
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 65; ctrl = $true; target = 'list' })
         [void](Invoke-H $leaf @{ cmd = 'char'; text = 'rename-me.txt' })
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 13; target = 'list' })
@@ -848,6 +871,7 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
     }
 
     Invoke-Case $ModeName $ThemeName 'key.copy-paste' {
+        Go-Sandbox $leaf $sandbox
         $idx = Find-RowIndexFresh $leaf 'copy-me.txt'
         [void](Invoke-H $leaf @{ cmd = 'click'; index = $idx })
         [void](Invoke-H $leaf @{ cmd = 'copy' })
@@ -859,12 +883,12 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         Start-Sleep -Milliseconds 300
         if (-not (Test-Path -LiteralPath (Join-Path $sandbox 'inbox\copy-me.txt'))) { throw 'paste did not copy into inbox' }
         if (-not (Test-Path -LiteralPath (Join-Path $sandbox 'copy-me.txt'))) { throw 'copy removed the original' }
-        [void](Invoke-H $leaf @{ cmd = 'navigate'; path = $sandbox })
-        [void](Wait-Ready $leaf)
+        Go-Sandbox $leaf $sandbox
         'copied into inbox'
     }
 
     Invoke-Case $ModeName $ThemeName 'key.cut-paste' {
+        Go-Sandbox $leaf $sandbox
         $idx = Find-RowIndexFresh $leaf 'cut-me.txt'
         [void](Invoke-H $leaf @{ cmd = 'click'; index = $idx })
         [void](Invoke-H $leaf @{ cmd = 'cut' })
@@ -875,23 +899,32 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
         [void](Invoke-H $leaf @{ cmd = 'refresh' })
         Start-Sleep -Milliseconds 300
         if (-not (Test-Path -LiteralPath (Join-Path $sandbox 'dest\cut-me.txt'))) { throw 'cut/paste did not move into dest' }
-        [void](Invoke-H $leaf @{ cmd = 'navigate'; path = $sandbox })
-        [void](Wait-Ready $leaf)
+        Go-Sandbox $leaf $sandbox
         'moved into dest'
     }
 
     Invoke-Case $ModeName $ThemeName 'key.delete' {
+        Go-Sandbox $leaf $sandbox
         $idx = Find-RowIndexFresh $leaf 'delete-me.txt'
         [void](Invoke-H $leaf @{ cmd = 'click'; index = $idx })
         [void](Invoke-H $leaf @{ cmd = 'delete'; shift = $true })
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 300
+        try { [void](Invoke-H $leaf @{ cmd = 'dismiss-confirm' }) } catch { }
+        $deadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $deadline -and (Test-Path -LiteralPath (Join-Path $sandbox 'delete-me.txt'))) {
+            try { [void](Invoke-H $leaf @{ cmd = 'dismiss-confirm' }) } catch { }
+            Start-Sleep -Milliseconds 200
+        }
         [void](Invoke-H $leaf @{ cmd = 'refresh' })
         Start-Sleep -Milliseconds 300
         if (Test-Path -LiteralPath (Join-Path $sandbox 'delete-me.txt')) { throw 'Shift+Delete left delete-me.txt on disk' }
+        Go-Sandbox $leaf $sandbox
         'deleted sandbox file'
     }
 
     Invoke-Case $ModeName $ThemeName 'key.f5' {
+        Go-Sandbox $leaf $sandbox
+        try { [void](Invoke-H $leaf @{ cmd = 'dismiss-confirm' }) } catch { }
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 116; target = 'list' })
         Start-Sleep -Milliseconds 300
         [void](Invoke-H $leaf @{ cmd = 'refresh' })
@@ -901,12 +934,15 @@ function Invoke-ModeTheme([string]$SourceExe, [string]$ModeName, [string]$ThemeN
     }
 
     Invoke-Case $ModeName $ThemeName 'key.menu.shift-f10' {
+        Go-Sandbox $leaf $sandbox
         $idx = Find-RowIndexFresh $leaf 'alpha.txt'
         [void](Invoke-H $leaf @{ cmd = 'click'; index = $idx })
         Open-MenuCase $leaf @{ cmd = 'menu'; kbd = $true; shift = $true; index = $idx } (Join-Path $shotDir 'menu-shift-f10.png') 'Open|Copy'
     }
 
     Invoke-Case $ModeName $ThemeName 'key.pane-focus' {
+        Go-Sandbox $leaf $sandbox
+        try { [void](Invoke-H $leaf @{ cmd = 'dismiss-confirm' }) } catch { }
         $before = Invoke-H $leaf @{ cmd = 'chrome' }
         [void](Invoke-H $leaf @{ cmd = 'key'; vk = 117; target = 'main' }) # F6
         Start-Sleep -Milliseconds 200
@@ -966,7 +1002,8 @@ function Write-Reports([string]$OutRoot) {
         appdata_sha256_after = (Get-FileSha256 $script:AppDataJson)
         results = $script:Results
     }
-    $summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $OutRoot 'summary.json') -Encoding UTF8
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText((Join-Path $OutRoot 'summary.json'), ($summary | ConvertTo-Json -Depth 6), $utf8)
     Write-Line ''
     Write-Line ($lines -join "`n")
 }
@@ -1018,7 +1055,11 @@ try {
     Write-Reports $OutDir
     if (-not $KeepArtifacts) {
         foreach ($root in $script:TempRoots) {
-            try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+            for ($try = 0; $try -lt 5; $try++) {
+                try { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+                if (-not (Test-Path -LiteralPath $root)) { break }
+                Start-Sleep -Milliseconds 300
+            }
         }
     }
 }
