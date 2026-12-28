@@ -34,6 +34,7 @@ mod watch;
 mod archive;
 mod diskusage;
 mod harness;
+mod harness_shell;
 
 use imports::*;
 

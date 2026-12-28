@@ -28,7 +28,15 @@
 //! {"v":1,"cmd":"drophover","name":"inbox","paths":["C:\\\\work\\\\a.txt"],"shot":"C:\\\\temp\\\\hover.png"}
 //! {"v":1,"cmd":"dropon","name":"inbox","paths":["C:\\\\work\\\\a.txt"],"copy":true}
 //! {"v":1,"cmd":"selop","op":"pattern","desel":false}
+//! {"v":1,"cmd":"theme","name":"dark"}
+//! {"v":1,"cmd":"filter","text":"alpha"}
+//! {"v":1,"cmd":"chrome"}
+//! {"v":1,"cmd":"dblclick","index":0}
+//! {"v":1,"cmd":"wheel","delta":-120}
 //! ```
+//!
+//! `state`, `visible`, `point`, `click`, `menu`, `key`, and the other list
+//! commands answer for the hosted Explorer list as well as the drawn list.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -326,6 +334,8 @@ fn handle_line(line: &str) -> String {
         "key" => handle_key(&value),
         "char" => handle_char(&value),
         "click" => handle_click(&value),
+        "dblclick" => handle_dblclick(&value),
+        "wheel" => handle_wheel(&value),
         "menu" => handle_menu(&value),
         "band" => handle_band(&value),
         "select-all" => handle_select_all(),
@@ -349,7 +359,7 @@ fn handle_line(line: &str) -> String {
         }
         "new-folder" => handle_new_item(true),
         "new-file" => handle_new_item(false),
-        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" => call_ui(line),
+        "folder" | "selection" | "focus" | "visible" | "info" | "ready" | "navigate" | "scroll" | "select" | "shot" | "view" | "state" | "group" | "toggle-group" | "open" | "up" | "rename" | "ime" | "dragstart" | "drophover" | "dropat" | "dropend" | "dropon" | "status" | "preview" | "peek" | "pick" | "column" | "sort" | "mark" | "native" | "stars" | "selop" | "pane-tab" | "win-tab" | "session" | "locate" | "nav-up" | "nav-back" | "nav-forward" | "reconnect" | "jump-folders" | "dialog-menu" | "uia" | "theme" | "filter" | "chrome" | "refresh" => call_ui(line),
         "" => fail("missing command"),
         other => fail(&format!("unknown command: {other}")),
     };
@@ -451,7 +461,8 @@ fn handle_key(value: &Value) -> String {
         Err(message) => return fail(&message),
     };
     if target == "list" {
-        if let Some(edit) = crate::pane::native::rename_hwnd() {
+        let edit = unsafe { crate::harness_shell::shown_rename_edit() };
+        if !edit.0.is_null() {
             hwnd = edit;
         }
     }
@@ -500,7 +511,10 @@ fn handle_char(value: &Value) -> String {
     let Some(text) = value.get("text").and_then(|item| item.as_str()).filter(|text| !text.is_empty()) else {
         return fail("char needs text");
     };
-    let edit = crate::pane::native::rename_hwnd();
+    let edit = {
+        let hwnd = unsafe { crate::harness_shell::shown_rename_edit() };
+        if hwnd.0.is_null() { None } else { Some(hwnd) }
+    };
     let hwnd = if let Some(edit) = edit { edit } else { match list_from_info() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -673,6 +687,12 @@ fn dispatch_ui(line: &str) -> String {
         "session" => session_reply(&value),
         "locate" => locate_reply(&value),
         "nav-up" => nav_up_reply(),
+        "nav-back" => nav_hist_reply(true),
+        "nav-forward" => nav_hist_reply(false),
+        "theme" => theme_reply(&value),
+        "filter" => filter_reply(&value),
+        "chrome" => chrome_reply(),
+        "refresh" => refresh_reply(),
         "reconnect" => reconnect_reply(&value),
         "jump-folders" => jump_folders_reply(),
         "dialog-menu" => dialog_menu_reply(&value),
@@ -709,25 +729,51 @@ fn selection_reply() -> String {
     if !showing(pane) {
         return finish(json!({"names": [], "count": 0, "wired": false, "selection": "not_wired"}));
     }
-    let paths = selected_paths(pane, 50).unwrap_or_default();
-    let names: Vec<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
-    let count = selected_count(pane).unwrap_or(0);
-    finish(json!({"names": names, "count": count, "wired": true, "selection": "native"}))
+    if showing(pane) {
+        let paths = selected_paths(pane, 50).unwrap_or_default();
+        let names: Vec<&str> = paths.iter().map(|(path, _)| path.as_str()).collect();
+        let count = selected_count(pane).unwrap_or(0);
+        return finish(json!({"names": names, "count": count, "wired": true, "selection": "native"}));
+    }
+    match unsafe { crate::harness_shell::shell_state(pane) } {
+        Ok(state) => {
+            let names = state.get("selected_names").cloned().unwrap_or(json!([]));
+            let count = state.get("selected").cloned().unwrap_or(json!(0));
+            finish(json!({"names": names, "count": count, "wired": true, "selection": "explorer"}))
+        }
+        Err(message) => fail(&message),
+    }
 }
 
 fn point_reply(value: &Value) -> String {
+    let pane = crate::active_pane();
+    let background = value.get("background").and_then(|item| item.as_bool()) == Some(true);
+    let empty = value.get("empty").and_then(|item| item.as_bool()).unwrap_or(false);
+    let right = value.get("right").and_then(|item| item.as_bool()).unwrap_or(false);
+    let index = value.get("index").and_then(|item| item.as_i64());
+    if !showing(pane) {
+        return match unsafe { crate::harness_shell::shell_point(pane, index, empty, background, right) } {
+            Ok((x, y)) => finish(json!({"x": x, "y": y, "kind": "explorer"})),
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
     };
-    if value.get("background").and_then(|item| item.as_bool()) == Some(true) {
+    if background {
         return match channel_menu_point(hwnd) {
             Some((x, y)) => finish(json!({"x": x, "y": y})),
             None => fail("native list is not showing"),
         };
     }
-    let empty = value.get("empty").and_then(|item| item.as_bool()).unwrap_or(false);
-    let index = value.get("index").and_then(|item| item.as_i64());
+    if right {
+        if let Some(view) = native_view() {
+            let x = (view.widths.iter().sum::<i32>() + 12).max(8);
+            let y = view.header_h + (view.row_h / 2).max(8);
+            return finish(json!({"x": x, "y": y}));
+        }
+    }
     match channel_point(hwnd, index, empty) {
         Ok((x, y)) => finish(json!({"x": x, "y": y})),
         Err(message) => fail(&message),
@@ -986,20 +1032,59 @@ fn blit_shot(dest: &mut [u8], dest_w: i32, shot: &Shot, x: i32, y: i32) {
 }
 
 fn handle_click(value: &Value) -> String {
-    let Some(index) = value.get("index").and_then(|item| item.as_i64()) else {
-        return fail("click needs an index");
-    };
     let ctrl = value.get("ctrl").and_then(|item| item.as_bool()).unwrap_or(false);
     let shift = value.get("shift").and_then(|item| item.as_bool()).unwrap_or(false);
+    let empty = value.get("empty").and_then(|item| item.as_bool()).unwrap_or(false);
+    let right = value.get("right").and_then(|item| item.as_bool()).unwrap_or(false);
+    let hwnd = match list_from_info() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    let point = if empty || right {
+        call_ui(&json!({"v": 1, "cmd": "point", "empty": empty, "right": right}).to_string())
+    } else {
+        let Some(index) = value.get("index").and_then(|item| item.as_i64()) else {
+            return fail("click needs an index");
+        };
+        call_ui(&json!({"v": 1, "cmd": "point", "index": index}).to_string())
+    };
+    let Some((x, y)) = point_xy(&point) else { return point };
+    if !post_click(hwnd, x, y, ctrl, shift) {
+        return fail("the click could not be posted");
+    }
+    settle_state()
+}
+
+fn handle_dblclick(value: &Value) -> String {
+    let Some(index) = value.get("index").and_then(|item| item.as_i64()) else {
+        return fail("dblclick needs an index");
+    };
     let hwnd = match list_from_info() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
     };
     let point = call_ui(&json!({"v": 1, "cmd": "point", "index": index}).to_string());
     let Some((x, y)) = point_xy(&point) else { return point };
-    if !post_click(hwnd, x, y, ctrl, shift) {
-        return fail("the click could not be posted");
+    if !post_click(hwnd, x, y, false, false) {
+        return fail("the double-click could not be posted");
     }
+    if !post_mouse(hwnd, WM_LBUTTONDBLCLK, x, y, false, false, true) || !post_mouse(hwnd, WM_LBUTTONUP, x, y, false, false, false) {
+        return fail("the double-click could not be posted");
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    settle_state()
+}
+
+fn handle_wheel(value: &Value) -> String {
+    let delta = value.get("delta").and_then(|item| item.as_i64()).unwrap_or(-120) as i32;
+    let hwnd = match list_from_info() {
+        Ok(hwnd) => hwnd,
+        Err(message) => return fail(&message),
+    };
+    if !unsafe { crate::harness_shell::post_wheel(hwnd, delta) } {
+        return fail("the wheel could not be posted");
+    }
+    std::thread::sleep(Duration::from_millis(80));
     settle_state()
 }
 
@@ -1077,7 +1162,18 @@ fn handle_clear() -> String {
 }
 
 fn list_from_info() -> std::result::Result<HWND, String> {
-    hwnd_from_info(&call_ui(r#"{"v":1,"cmd":"info"}"#), "list")
+    match hwnd_from_info(&call_ui(r#"{"v":1,"cmd":"info"}"#), "list") {
+        Ok(hwnd) => Ok(hwnd),
+        Err(_) => {
+            let pane = crate::active_pane();
+            let hwnd = unsafe { crate::harness_shell::shown_hwnd(pane) };
+            if hwnd_owned(hwnd) {
+                Ok(hwnd)
+            } else {
+                Err("the folder list is not showing".to_string())
+            }
+        }
+    }
 }
 
 fn point_xy(body: &str) -> Option<(i32, i32)> {
@@ -1121,7 +1217,14 @@ fn settle_state() -> String {
 
 fn focus_reply() -> String {
     let Some(view) = native_view() else {
-        return finish(json!({"index": Value::Null, "name": Value::Null, "kind": "explorer"}));
+        return match unsafe { crate::harness_shell::shell_state(crate::active_pane()) } {
+            Ok(state) => finish(json!({
+                "index": state.get("focus").cloned().unwrap_or(Value::Null),
+                "name": state.get("focus_name").cloned().unwrap_or(Value::Null),
+                "kind": "explorer",
+            })),
+            Err(_) => finish(json!({"index": Value::Null, "name": Value::Null, "kind": "explorer"})),
+        };
     };
     if !view.focus_shown() {
         return finish(json!({"index": Value::Null, "name": Value::Null, "kind": "native"}));
@@ -1152,7 +1255,10 @@ fn focus_act(value: &Value, select: bool) -> String {
 
 fn visible_reply() -> String {
     let Some(view) = native_view() else {
-        return finish(json!({"kind": "explorer", "start": 0, "count": 0, "total": 0, "rows": []}));
+        return match unsafe { crate::harness_shell::shell_visible(crate::active_pane()) } {
+            Ok(body) => finish(body),
+            Err(_) => finish(json!({"kind": "explorer", "start": 0, "count": 0, "total": 0, "rows": []})),
+        };
     };
     finish(visible_body(&view))
 }
@@ -1174,12 +1280,13 @@ fn info_reply() -> String {
     let theme = if crate::DARK_ON.load(Ordering::Relaxed) { "dark" } else { "light" };
     let switch = crate::settings::native_list();
     let pane = crate::active_pane();
-    let list = if showing(pane) { list_hwnd(pane) } else { HWND::default() };
-    let native = hwnd_owned(list);
-    if native {
+    let native = showing(pane);
+    let list = unsafe { crate::harness_shell::shown_hwnd(pane) };
+    if native && hwnd_owned(list) {
         flush_list(list);
     }
     let view = native.then(|| channel_view(list)).flatten();
+    let shell = (!native).then(|| unsafe { crate::harness_shell::shell_info_bits(pane) });
     let (row_h, columns) = match &view {
         Some(view) => (json!(view.row_h), json!(columns_of(view))),
         None => (Value::Null, Value::Null),
@@ -1191,13 +1298,14 @@ fn info_reply() -> String {
         "theme": theme,
         "dpi": view.as_ref().map(|view| view.dpi).unwrap_or(dpi),
         "row_height": row_h,
-        "header_height": view.as_ref().map(|view| json!(view.header_h)).unwrap_or(Value::Null),
+        "header_height": view.as_ref().map(|view| json!(view.header_h)).or_else(|| shell.as_ref().and_then(|bits| bits.get("header_height").cloned())).unwrap_or(Value::Null),
+        "header": view.as_ref().map(|view| json!(view.header_h > 0)).or_else(|| shell.as_ref().and_then(|bits| bits.get("header").cloned())).unwrap_or(Value::Null),
         "fallback": crate::pane::native::fallback_count(),
         "columns": columns,
-        "view": view.as_ref().map(|view| json!(view.mode)).unwrap_or(Value::Null),
+        "view": view.as_ref().map(|view| json!(view.mode)).or_else(|| shell.as_ref().and_then(|bits| bits.get("view").cloned())).unwrap_or(Value::Null),
         "cell_w": view.as_ref().map(|view| json!(view.cell_w)).unwrap_or(Value::Null),
         "cell_h": view.as_ref().map(|view| json!(view.cell_h)).unwrap_or(Value::Null),
-        "icon_px": view.as_ref().map(|view| json!(view.icon_px)).unwrap_or(Value::Null),
+        "icon_px": view.as_ref().map(|view| json!(view.icon_px)).or_else(|| shell.as_ref().and_then(|bits| bits.get("icon_px").cloned())).unwrap_or(Value::Null),
         "grid_columns": view.as_ref().map(|view| json!(view.grid_columns)).unwrap_or(Value::Null),
         "main_hwnd": hwnd_bits(main),
         "list_hwnd": hwnd_bits(list),
@@ -1214,8 +1322,8 @@ fn ready_reply() -> String {
     let Some(view) = native_view() else {
         // `active_pane` borrows the UI state. It must not run inside another borrow.
         let pane = crate::active_pane();
-        let busy = crate::app(|app| app.panes.get(pane).and_then(|slot| slot.as_ref()).is_some_and(|slot| slot.nav_busy));
-        return finish(json!({"kind": "explorer", "ready": !busy, "painted": false, "complete": !busy, "types": false}));
+        let ready = unsafe { crate::harness_shell::shell_ready(pane) };
+        return finish(json!({"kind": "explorer", "ready": ready, "painted": ready, "complete": ready, "types": ready}));
     };
     finish(ready_body(&view))
 }
@@ -1313,6 +1421,44 @@ fn locate_reply(value: &Value) -> String {
 
 /// Up button. Same `browse(SBSP_PARENT)` the pane button uses, including a zip
 /// folder that is on the Explorer list.
+fn nav_hist_reply(back: bool) -> String {
+    let pane = crate::active_pane();
+    unsafe { crate::browse(pane, if back { SBSP_NAVIGATEBACK } else { SBSP_NAVIGATEFORWARD }) };
+    let path = crate::app(|app| app.s.paths.get(pane).cloned().unwrap_or_default());
+    finish(json!({
+        "kind": kind_name(showing(pane)),
+        "path": path,
+        "back": back,
+    }))
+}
+
+fn theme_reply(value: &Value) -> String {
+    let Some(name) = value.get("name").and_then(|item| item.as_str()).filter(|name| !name.is_empty()) else {
+        return fail("theme needs a name");
+    };
+    match unsafe { crate::harness_shell::apply_theme_name(name) } {
+        Ok(body) => finish(body),
+        Err(message) => fail(&message),
+    }
+}
+
+fn filter_reply(value: &Value) -> String {
+    let text = value.get("text").and_then(|item| item.as_str()).unwrap_or("");
+    match unsafe { crate::harness_shell::apply_filter_text(crate::active_pane(), text) } {
+        Ok(body) => finish(body),
+        Err(message) => fail(&message),
+    }
+}
+
+fn chrome_reply() -> String {
+    finish(unsafe { crate::harness_shell::chrome_body(crate::active_pane()) })
+}
+
+fn refresh_reply() -> String {
+    unsafe { crate::harness_shell::refresh_pane(crate::active_pane()) };
+    state_reply()
+}
+
 fn nav_up_reply() -> String {
     let pane = crate::active_pane();
     unsafe { crate::browse(pane, SBSP_PARENT) };
@@ -1527,6 +1673,12 @@ fn open_reply(value: &Value) -> String {
     let Some(index) = value.get("index").and_then(|item| item.as_u64()) else {
         return fail("open needs an index");
     };
+    if !showing(crate::active_pane()) {
+        return match unsafe { crate::harness_shell::shell_open(crate::active_pane(), index as usize) } {
+            Ok(body) => finish(body),
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -1538,6 +1690,9 @@ fn open_reply(value: &Value) -> String {
 }
 
 fn up_reply() -> String {
+    if !showing(crate::active_pane()) {
+        return nav_up_reply();
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -1551,7 +1706,10 @@ fn up_reply() -> String {
 fn rename_reply() -> String {
     let pane = crate::active_pane();
     if !showing(pane) {
-        return fail("native list is not showing");
+        if let Err(message) = unsafe { crate::harness_shell::shell_rename(pane) } {
+            return fail(&message);
+        }
+        return state_reply();
     }
     crate::pane::native::begin_rename(pane);
     state_reply()
@@ -1861,6 +2019,13 @@ fn ime_reply(value: &Value) -> String {
 }
 
 fn state_reply() -> String {
+    let pane = crate::active_pane();
+    if !showing(pane) {
+        return match unsafe { crate::harness_shell::shell_state(pane) } {
+            Ok(body) => finish(body),
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -1869,6 +2034,10 @@ fn state_reply() -> String {
         Some(mut body) => {
             if let Some(map) = body.as_object_mut() {
                 map.insert("status".into(), json!(crate::app(|app| app.status.clone())));
+                if let Some(view) = native_view() {
+                    map.entry("header_height").or_insert_with(|| json!(view.header_h));
+                    map.entry("header").or_insert_with(|| json!(view.header_h > 0 && view.mode == "details"));
+                }
             }
             finish(body)
         }
@@ -1977,6 +2146,23 @@ fn toggle_group_reply(value: &Value) -> String {
     let Some(id) = value.get("id").and_then(|item| item.as_str()).filter(|id| !id.is_empty()) else {
         return fail("toggle-group needs an id");
     };
+    if !showing(crate::active_pane()) {
+        return match unsafe { crate::harness_shell::shell_toggle_group(crate::active_pane(), id) } {
+            Ok(point) => {
+                let hwnd = unsafe { crate::harness_shell::shown_hwnd(crate::active_pane()) };
+                if !hwnd_owned(hwnd) {
+                    return fail("the folder list is not showing");
+                }
+                let x = point.get("x").and_then(|item| item.as_i64()).unwrap_or(0) as i32;
+                let y = point.get("y").and_then(|item| item.as_i64()).unwrap_or(0) as i32;
+                if !post_click(hwnd, x, y, false, false) {
+                    return fail("the group header click could not be posted");
+                }
+                state_reply()
+            }
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -1988,6 +2174,15 @@ fn toggle_group_reply(value: &Value) -> String {
 }
 
 fn scroll_reply(value: &Value) -> String {
+    if !showing(crate::active_pane()) {
+        let delta = value.get("delta").and_then(|item| item.as_i64()).map(|item| item as i32);
+        let index = value.get("index").and_then(|item| item.as_u64()).map(|item| item as usize);
+        let name = value.get("name").and_then(|item| item.as_str());
+        return match unsafe { crate::harness_shell::shell_scroll(crate::active_pane(), delta, index, name) } {
+            Ok(body) => finish(body),
+            Err(message) => fail(&message),
+        };
+    }
     let hwnd = match list_target() {
         Ok(hwnd) => hwnd,
         Err(message) => return fail(&message),
@@ -2213,10 +2408,13 @@ fn shot_reply(value: &Value) -> String {
     }
     let hwnd = match target {
         "main" => main_hwnd(),
-        "list" => match list_target() {
-            Ok(hwnd) => hwnd,
-            Err(message) => return fail(&message),
-        },
+        "list" => {
+            let hwnd = unsafe { crate::harness_shell::shown_hwnd(crate::active_pane()) };
+            if !hwnd_owned(hwnd) {
+                return fail("the folder list is not showing");
+            }
+            hwnd
+        }
         "peek" => {
             let hwnd = crate::app(|app| app.peek);
             if hwnd.0.is_null() {
@@ -2893,5 +3091,15 @@ mod tests {
     fn explorer_is_the_name_when_the_drawn_list_is_hidden() {
         assert_eq!(kind_name(false), "explorer");
         assert_eq!(kind_name(true), "native");
+    }
+
+    #[test]
+    fn explorer_pane_commands_are_known() {
+        for cmd in ["theme", "filter", "chrome", "refresh", "nav-back", "nav-forward", "dblclick", "wheel"] {
+            let line = format!(r#"{{"v":1,"cmd":"{cmd}"}}"#);
+            let body: Value = serde_json::from_str(&handle_line(&line)).unwrap();
+            let error = body["error"].as_str().unwrap_or("");
+            assert!(!error.contains("unknown command"), "{cmd}: {body}");
+        }
     }
 }

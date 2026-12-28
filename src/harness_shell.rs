@@ -1,0 +1,621 @@
+//! Explorer-mode answers for the harness.
+//!
+//! The drawn list already reports selection, view, focus, and click points.
+//! The hosted Shell list uses the same command names, so one E2E matrix can
+//! run in both `native_list = false` and `native_list = true`.
+
+use serde_json::{json, Value};
+use windows::Win32::UI::Controls::{LIST_VIEW_GROUP_STATE_FLAGS, LVGROUP, LVGROUP_MASK};
+
+use crate::imports::*;
+use crate::pane::native::grid;
+
+const LVM_GETHEADER: u32 = 0x101F;
+const LVM_GETITEMRECT: u32 = 0x100E;
+const LVM_ENSUREVISIBLE: u32 = 0x1013;
+const LVM_GETTOPINDEX: u32 = 0x1027;
+const LVM_GETCOLUMNWIDTH: u32 = 0x101D;
+const LVM_GETGROUPCOUNT: u32 = 0x1098;
+const LVM_GETGROUPINFOBYINDEX: u32 = 0x1099;
+const LVM_GETGROUPRECT: u32 = 0x1062;
+const LVM_GETEDITCONTROL: u32 = 0x1018;
+const LVIR_BOUNDS: i32 = 0;
+const LVIR_SELECTBOUNDS: i32 = 3;
+const LVGGR_HEADER: i32 = 1;
+const LVGS_COLLAPSED: u32 = 0x0000_0001;
+const LVGF_HEADER: u32 = 0x0000_0001;
+const LVGF_STATE: u32 = 0x0000_0004;
+const LVGF_GROUPID: u32 = 0x0000_0010;
+
+/// Shell view mode name used by `view`, `info`, and `state`.
+pub(crate) fn view_name(mode: i32, icon: i32) -> &'static str {
+    grid::from_shell(mode, icon).map(|mode| mode.name()).unwrap_or("details")
+}
+
+/// Sort column id the harness already accepts: name, date, type, size.
+pub(crate) fn sort_id(key: PROPERTYKEY) -> &'static str {
+    if same_key(key, crate::folderview::PKEY_DateModified) {
+        "date"
+    } else if same_key(key, crate::folderview::PKEY_Size) {
+        "size"
+    } else if same_key(key, crate::folderview::PKEY_ItemTypeText) {
+        "type"
+    } else {
+        "name"
+    }
+}
+
+/// Group key from `guid/pid=dir`, or `none` when grouping is off.
+pub(crate) fn group_name(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return "none".to_string();
+    }
+    let pid = text.rsplit('/').next().and_then(|rest| rest.split('=').next()).and_then(|pid| pid.parse::<u32>().ok());
+    match pid {
+        Some(14) => "date".to_string(),
+        Some(12) => "size".to_string(),
+        Some(4) => "type".to_string(),
+        Some(10) | None => {
+            if text.eq_ignore_ascii_case("none") {
+                "none".to_string()
+            } else {
+                "name".to_string()
+            }
+        }
+        Some(_) => "name".to_string(),
+    }
+}
+
+/// Empty-space click. Details prefers the strip to the right of the last column.
+pub(crate) fn empty_point(client_w: i32, client_h: i32, header_h: i32, columns_right: i32, details: bool) -> (i32, i32) {
+    let y = (header_h + 12).clamp(4, (client_h - 4).max(4));
+    if details && columns_right > 0 && columns_right + 16 < client_w {
+        return ((columns_right + 12).min(client_w - 4), y);
+    }
+    ((client_w - 8).max(4), (client_h - 8).max(header_h + 4))
+}
+
+fn same_key(a: PROPERTYKEY, b: PROPERTYKEY) -> bool {
+    a.pid == b.pid && a.fmtid == b.fmtid
+}
+
+/// File-list window of the pane on screen: drawn list, or the hosted Shell list.
+pub(crate) unsafe fn shown_hwnd(pane: usize) -> HWND {
+    if crate::pane::native::showing(pane) {
+        return crate::pane::native::list_hwnd(pane);
+    }
+    let Some(fv) = crate::view_of::<IFolderView2>(pane) else {
+        return HWND::default();
+    };
+    crate::view_list(&fv)
+}
+
+pub(crate) unsafe fn shell_view_hwnd(pane: usize) -> HWND {
+    crate::view_of::<IShellView>(pane).and_then(|sv| sv.GetWindow().ok()).unwrap_or_default()
+}
+
+/// In-place rename edit of whichever list is showing.
+pub(crate) unsafe fn shown_rename_edit() -> HWND {
+    let pane = crate::active_pane();
+    if crate::pane::native::showing(pane) {
+        return crate::pane::native::rename_hwnd().unwrap_or_default();
+    }
+    let view = shell_view_hwnd(pane);
+    if view.0.is_null() {
+        return HWND::default();
+    }
+    let list = shown_hwnd(pane);
+    if crate::is_sys_list(list) {
+        let edit = HWND(SendMessageW(list, LVM_GETEDITCONTROL, None, None).0 as _);
+        if !edit.0.is_null() && IsWindowVisible(edit).as_bool() {
+            return edit;
+        }
+    }
+    find_visible_edit(view, 0)
+}
+
+unsafe fn find_visible_edit(parent: HWND, depth: u8) -> HWND {
+    if parent.0.is_null() || depth > 6 {
+        return HWND::default();
+    }
+    let mut after = None;
+    loop {
+        let Ok(child) = FindWindowExW(Some(parent), after, PCWSTR::null(), PCWSTR::null()) else {
+            break;
+        };
+        if child.0.is_null() {
+            break;
+        }
+        if IsWindowVisible(child).as_bool() && class_name(child) == "Edit" {
+            return child;
+        }
+        let nested = find_visible_edit(child, depth + 1);
+        if !nested.0.is_null() {
+            return nested;
+        }
+        after = Some(child);
+    }
+    HWND::default()
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+pub(crate) unsafe fn shell_ready(pane: usize) -> bool {
+    let busy = crate::app(|app| app.panes.get(pane).and_then(|slot| slot.as_ref()).is_some_and(|slot| slot.nav_busy));
+    !busy && crate::view_of::<IFolderView2>(pane).is_some() && !shown_hwnd(pane).0.is_null()
+}
+
+pub(crate) unsafe fn shell_info_bits(pane: usize) -> Value {
+    let Some(fv) = crate::view_of::<IFolderView2>(pane) else {
+        return json!({});
+    };
+    let (mut mode, mut icon) = (FOLDERVIEWMODE(0), 0);
+    let _ = fv.GetViewModeAndIconSize(&mut mode, &mut icon);
+    let list = crate::view_list(&fv);
+    let header = header_hwnd(list);
+    let header_h = header_height(header);
+    json!({
+        "view": view_name(mode.0, icon),
+        "icon_px": icon,
+        "header": !header.0.is_null() && header_h > 0,
+        "header_height": header_h,
+        "list_class": class_name(list),
+    })
+}
+
+pub(crate) unsafe fn shell_visible(pane: usize) -> std::result::Result<Value, String> {
+    let state = shell_state(pane)?;
+    Ok(json!({
+        "kind": "explorer",
+        "path": state.get("path").cloned().unwrap_or(Value::Null),
+        "view": state.get("view").cloned().unwrap_or(Value::Null),
+        "start": state.get("top").cloned().unwrap_or(json!(0)),
+        "count": state.get("rows").and_then(|rows| rows.as_array()).map(|rows| rows.len()).unwrap_or(0),
+        "total": state.get("total").cloned().unwrap_or(json!(0)),
+        "rows": state.get("rows").cloned().unwrap_or(json!([])),
+    }))
+}
+
+pub(crate) unsafe fn shell_state(pane: usize) -> std::result::Result<Value, String> {
+    let rows = crate::rows_at(pane).ok_or_else(|| "the folder view is not ready".to_string())?;
+    let fv = crate::view_of::<IFolderView2>(pane).ok_or_else(|| "the folder view is not ready".to_string())?;
+    let total = rows.count_all().unwrap_or(0).max(0);
+    let selected = rows.count_selected().unwrap_or(0).max(0);
+    let focus = rows.focused().unwrap_or(-1);
+    let path = crate::app(|app| app.s.paths.get(pane).cloned().unwrap_or_default());
+    let (mut mode, mut icon) = (FOLDERVIEWMODE(0), 0);
+    let _ = fv.GetViewModeAndIconSize(&mut mode, &mut icon);
+    let view = view_name(mode.0, icon);
+    let list = crate::view_list(&fv);
+    let header = header_hwnd(list);
+    let header_h = header_height(header);
+    let (client_w, client_h) = client_size(list);
+    let columns_right = columns_right(list);
+    let top = first_visible(&fv, list);
+    let mut names = Vec::new();
+    let mut items = Vec::new();
+    let cap = total.min(80);
+    for index in 0..cap {
+        if let Ok((item_path, name)) = rows.label_at(index) {
+            let folder = std::path::Path::new(&item_path).is_dir();
+            items.push(json!({"kind": "item", "index": index, "name": name, "folder": folder, "path": item_path}));
+        }
+    }
+    if let Ok(array) = rows.selected_items() {
+        let n = array.GetCount().unwrap_or(0);
+        for i in 0..n.min(50) {
+            if let Ok(item) = array.GetItemAt(i) {
+                if let Ok(raw) = item.GetDisplayName(SIGDN_NORMALDISPLAY) {
+                    names.push(crate::pwstr(raw));
+                }
+            }
+        }
+    }
+    let focus_name = if focus >= 0 { rows.label_at(focus).ok().map(|(_, name)| name) } else { None };
+    let (sort, sort_dir) = sort_now(&fv);
+    let group = group_now(&fv);
+    let groups = shell_groups(list);
+    let rename = rename_body();
+    let filter = crate::pane_ctl(pane, crate::ID_FILTER).map(|hwnd| crate::text_of(hwnd)).unwrap_or_default();
+    let address = crate::pane_ctl(pane, crate::ID_EDIT).map(|hwnd| crate::text_of(hwnd)).unwrap_or_default();
+    Ok(json!({
+        "path": path,
+        "focus": if focus >= 0 { json!(focus) } else { Value::Null },
+        "focus_name": focus_name,
+        "top": top,
+        "total": total,
+        "selected": selected,
+        "selected_names": names,
+        "rows": items,
+        "view": view,
+        "sort": sort,
+        "sort_dir": sort_dir,
+        "group": group,
+        "groups": groups,
+        "header": !header.0.is_null() && header_h > 0 && view == "details",
+        "header_height": header_h,
+        "columns_right": columns_right,
+        "client_w": client_w,
+        "client_h": client_h,
+        "scroll_pos": top,
+        "rename": rename,
+        "filter": filter,
+        "address": address,
+        "native": false,
+        "kind": "explorer",
+        "menu": crate::context_menu_state(),
+        "status": crate::app(|app| app.status.clone()),
+    }))
+}
+
+pub(crate) unsafe fn shell_point(pane: usize, index: Option<i64>, empty: bool, background: bool, right_strip: bool) -> std::result::Result<(i32, i32), String> {
+    let fv = crate::view_of::<IFolderView2>(pane).ok_or_else(|| "the folder view is not ready".to_string())?;
+    let list = crate::view_list(&fv);
+    if list.0.is_null() {
+        return Err("the folder list is not showing".to_string());
+    }
+    let (client_w, client_h) = client_size(list);
+    let header_h = header_height(header_hwnd(list));
+    let (mut mode, mut icon) = (FOLDERVIEWMODE(0), 0);
+    let _ = fv.GetViewModeAndIconSize(&mut mode, &mut icon);
+    let details = view_name(mode.0, icon) == "details";
+    if empty || background || right_strip {
+        let mut point = empty_point(client_w, client_h, header_h, columns_right(list), details || right_strip);
+        if background {
+            point.1 = (client_h - 10).max(header_h + 8);
+        }
+        return Ok(point);
+    }
+    let Some(index) = index else {
+        return Err("click needs an index".to_string());
+    };
+    if index < 0 {
+        return Err("click index is out of range".to_string());
+    }
+    item_point(&fv, list, index as i32)
+}
+
+pub(crate) unsafe fn shell_open(pane: usize, index: usize) -> std::result::Result<Value, String> {
+    let rows = crate::rows_at(pane).ok_or_else(|| "the folder view is not ready".to_string())?;
+    let total = rows.count_all().unwrap_or(0);
+    if index as i32 >= total {
+        return Err(format!("row {index} is outside 0..{total}"));
+    }
+    let (path, _) = rows.label_at(index as i32).map_err(|_| "the row has no path".to_string())?;
+    let folder = std::path::Path::new(&path).is_dir();
+    if folder {
+        let _ = crate::navigate(pane, &path);
+    } else {
+        let flags = (SVSI_SELECT.0 | SVSI_FOCUSED.0 | SVSI_ENSUREVISIBLE.0 | SVSI_DESELECTOTHERS.0) as u32;
+        let _ = rows.select_index(index as i32, flags);
+    }
+    let here = crate::app(|app| app.s.paths.get(pane).cloned().unwrap_or_default());
+    Ok(json!({"path": here, "opened": path, "folder": folder, "kind": "explorer"}))
+}
+
+pub(crate) unsafe fn shell_rename(pane: usize) -> std::result::Result<(), String> {
+    let rows = crate::rows_at(pane).ok_or_else(|| "the folder view is not ready".to_string())?;
+    rows.rename_focused().map_err(|_| "rename could not start".to_string())
+}
+
+pub(crate) unsafe fn shell_scroll(pane: usize, delta: Option<i32>, index: Option<usize>, name: Option<&str>) -> std::result::Result<Value, String> {
+    let fv = crate::view_of::<IFolderView2>(pane).ok_or_else(|| "the folder view is not ready".to_string())?;
+    let list = crate::view_list(&fv);
+    if let Some(delta) = delta {
+        wheel_list(list, if delta < 0 { -120 } else { 120 }, delta.unsigned_abs().max(1) as i32);
+    } else {
+        let rows = crate::rows_at(pane).ok_or_else(|| "the folder view is not ready".to_string())?;
+        let target = if let Some(index) = index {
+            index as i32
+        } else if let Some(name) = name {
+            find_name(&rows, name).ok_or_else(|| format!("no row named {name}"))?
+        } else {
+            return Err("scroll takes one of delta, index, or name".to_string());
+        };
+        let flags = (SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32;
+        let _ = rows.select_index(target, flags);
+        if crate::is_sys_list(list) {
+            let _ = SendMessageW(list, LVM_ENSUREVISIBLE, Some(WPARAM(target as usize)), Some(LPARAM(0)));
+        }
+    }
+    let top = first_visible(&fv, list);
+    let focus = crate::rows_at(pane).and_then(|rows| rows.focused().ok()).unwrap_or(-1);
+    let total = crate::rows_at(pane).and_then(|rows| rows.count_all().ok()).unwrap_or(0);
+    Ok(json!({"top": top, "focus": focus, "total": total, "kind": "explorer"}))
+}
+
+pub(crate) unsafe fn shell_toggle_group(pane: usize, id: &str) -> std::result::Result<Value, String> {
+    let fv = crate::view_of::<IFolderView2>(pane).ok_or_else(|| "the folder view is not ready".to_string())?;
+    let list = crate::view_list(&fv);
+    if !crate::is_sys_list(list) {
+        return Err("group headers need the Explorer list view".to_string());
+    }
+    let groups = shell_groups(list);
+    let found = groups.iter().find(|group| {
+        group.get("id").and_then(|item| item.as_str()) == Some(id) || group.get("name").and_then(|item| item.as_str()) == Some(id)
+    });
+    let Some(group) = found.or_else(|| groups.first()) else {
+        return Err(format!("no group {id}"));
+    };
+    let gid = group.get("gid").and_then(|item| item.as_i64()).unwrap_or(0) as i32;
+    let mut rc = RECT { top: LVGGR_HEADER, ..Default::default() };
+    if SendMessageW(list, LVM_GETGROUPRECT, Some(WPARAM(gid as usize)), Some(LPARAM(&mut rc as *mut _ as isize))).0 == 0 {
+        return Err("the group header has no rect".to_string());
+    }
+    let x = (rc.right - 12).max(rc.left + 4);
+    let y = (rc.top + rc.bottom) / 2;
+    Ok(json!({"x": x, "y": y, "id": group.get("id").cloned().unwrap_or(json!(id)), "kind": "explorer"}))
+}
+
+pub(crate) unsafe fn chrome_body(pane: usize) -> Value {
+    let path = crate::app(|app| app.s.paths.get(pane).cloned().unwrap_or_default());
+    let address = crate::pane_ctl(pane, crate::ID_EDIT).map(|hwnd| crate::text_of(hwnd)).unwrap_or_default();
+    let filter = crate::pane_ctl(pane, crate::ID_FILTER).map(|hwnd| crate::text_of(hwnd)).unwrap_or_default();
+    let focus = GetFocus();
+    json!({
+        "path": path,
+        "address": address,
+        "filter": filter,
+        "focus_hwnd": if focus.0.is_null() { 0 } else { focus.0 as isize as i64 },
+        "focus_class": if focus.0.is_null() { String::new() } else { class_name(focus) },
+        "kind": crate::harness::kind_name(crate::pane::native::showing(pane)),
+        "theme": if crate::DARK_ON.load(Ordering::Relaxed) { "dark" } else { "light" },
+        "native_list": crate::settings::native_list(),
+    })
+}
+
+pub(crate) unsafe fn apply_theme_name(name: &str) -> std::result::Result<Value, String> {
+    let theme = match name.trim().to_ascii_lowercase().as_str() {
+        "light" => 1u8,
+        "dark" => 2u8,
+        "auto" => 0u8,
+        _ => return Err("theme must be light, dark, or auto".to_string()),
+    };
+    crate::app(|app| app.s.theme = theme);
+    crate::apply_theme();
+    Ok(json!({
+        "theme": if crate::DARK_ON.load(Ordering::Relaxed) { "dark" } else { "light" },
+        "setting": name,
+    }))
+}
+
+pub(crate) unsafe fn apply_filter_text(pane: usize, text: &str) -> std::result::Result<Value, String> {
+    let Some(edit) = crate::pane_ctl(pane, crate::ID_FILTER) else {
+        return Err("the filter box is not open".to_string());
+    };
+    SetWindowTextW(edit, &HSTRING::from(text)).map_err(|_| "the filter text could not be set".to_string())?;
+    crate::apply_filter(pane);
+    Ok(json!({"filter": text, "kind": crate::harness::kind_name(crate::pane::native::showing(pane))}))
+}
+
+pub(crate) unsafe fn refresh_pane(pane: usize) {
+    if crate::pane::native::showing(pane) {
+        crate::pane::native::reload(pane);
+        return;
+    }
+    if let Some(sv) = crate::view_of::<IShellView>(pane) {
+        let _ = sv.Refresh();
+    }
+}
+
+unsafe fn item_point(fv: &IFolderView2, list: HWND, index: i32) -> std::result::Result<(i32, i32), String> {
+    let total = fv.ItemCount(SVGIO_ALLVIEW).unwrap_or(0);
+    if index < 0 || index >= total {
+        return Err(format!("row {index} is outside 0..{total}"));
+    }
+    if crate::is_sys_list(list) {
+        let _ = SendMessageW(list, LVM_ENSUREVISIBLE, Some(WPARAM(index as usize)), Some(LPARAM(0)));
+        let mut rc = RECT { left: LVIR_SELECTBOUNDS, ..Default::default() };
+        if SendMessageW(list, LVM_GETITEMRECT, Some(WPARAM(index as usize)), Some(LPARAM(&mut rc as *mut _ as isize))).0 == 0 {
+            rc.left = LVIR_BOUNDS;
+            if SendMessageW(list, LVM_GETITEMRECT, Some(WPARAM(index as usize)), Some(LPARAM(&mut rc as *mut _ as isize))).0 == 0 {
+                return Err("the row has no cell".to_string());
+            }
+        }
+        return Ok(((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2));
+    }
+    let pidl = fv.Item(index).map_err(|_| "the row has no item".to_string())?;
+    let mut pt = fv.cast::<IFolderView>().and_then(|view| view.GetItemPosition(pidl)).unwrap_or_default();
+    CoTaskMemFree(Some(pidl as _));
+    let view = fv.cast::<IShellView>().and_then(|sv| sv.GetWindow()).unwrap_or_default();
+    if !view.0.is_null() {
+        let _ = ClientToScreen(view, &mut pt);
+        let _ = ScreenToClient(list, &mut pt);
+    }
+    Ok((pt.x + 8, pt.y + 8))
+}
+
+unsafe fn first_visible(fv: &IFolderView2, list: HWND) -> i32 {
+    if crate::is_sys_list(list) {
+        return SendMessageW(list, LVM_GETTOPINDEX, None, None).0 as i32;
+    }
+    fv.GetVisibleItem(0, true).unwrap_or(0)
+}
+
+unsafe fn header_hwnd(list: HWND) -> HWND {
+    if !crate::is_sys_list(list) {
+        return HWND::default();
+    }
+    HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as _)
+}
+
+unsafe fn header_height(header: HWND) -> i32 {
+    if header.0.is_null() || !IsWindowVisible(header).as_bool() {
+        return 0;
+    }
+    let mut rc = RECT::default();
+    if GetClientRect(header, &mut rc).is_err() {
+        return 0;
+    }
+    (rc.bottom - rc.top).max(0)
+}
+
+unsafe fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut rc = RECT::default();
+    if hwnd.0.is_null() || GetClientRect(hwnd, &mut rc).is_err() {
+        return (0, 0);
+    }
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+unsafe fn columns_right(list: HWND) -> i32 {
+    if !crate::is_sys_list(list) {
+        return 0;
+    }
+    let header = header_hwnd(list);
+    if header.0.is_null() {
+        return 0;
+    }
+    let n = SendMessageW(header, crate::HDM_GETITEMCOUNT, None, None).0.max(0) as i32;
+    let mut right = 0;
+    for index in 0..n {
+        right += SendMessageW(list, LVM_GETCOLUMNWIDTH, Some(WPARAM(index as usize)), None).0 as i32;
+    }
+    right
+}
+
+unsafe fn sort_now(fv: &IFolderView2) -> (&'static str, &'static str) {
+    let n = fv.GetSortColumnCount().unwrap_or(0).max(0) as usize;
+    if n == 0 {
+        return ("name", "asc");
+    }
+    let mut cols = vec![SORTCOLUMN::default(); n];
+    if fv.GetSortColumns(&mut cols).is_err() {
+        return ("name", "asc");
+    }
+    let dir = if cols[0].direction.0 < 0 { "desc" } else { "asc" };
+    (sort_id(cols[0].propkey), dir)
+}
+
+unsafe fn group_now(fv: &IFolderView2) -> String {
+    let mut key = PROPERTYKEY::default();
+    let mut asc = BOOL(0);
+    if fv.GetGroupBy(&mut key, Some(&mut asc)).is_err() {
+        return "none".to_string();
+    }
+    if key.pid == 0 {
+        return "none".to_string();
+    }
+    sort_id(key).to_string()
+}
+
+unsafe fn shell_groups(list: HWND) -> Vec<Value> {
+    if !crate::is_sys_list(list) {
+        return Vec::new();
+    }
+    let n = SendMessageW(list, LVM_GETGROUPCOUNT, None, None).0.max(0) as i32;
+    let mut out = Vec::new();
+    for index in 0..n {
+        let mut header = [0u16; 128];
+        let mut info = LVGROUP {
+            cbSize: std::mem::size_of::<LVGROUP>() as u32,
+            mask: LVGROUP_MASK(LVGF_HEADER | LVGF_STATE | LVGF_GROUPID),
+            stateMask: LIST_VIEW_GROUP_STATE_FLAGS(LVGS_COLLAPSED),
+            pszHeader: PWSTR(header.as_mut_ptr()),
+            cchHeader: header.len() as i32,
+            ..Default::default()
+        };
+        if SendMessageW(list, LVM_GETGROUPINFOBYINDEX, Some(WPARAM(index as usize)), Some(LPARAM(&mut info as *mut _ as isize))).0 == -1 {
+            continue;
+        }
+        let name = String::from_utf16_lossy(&header[..header.iter().position(|&c| c == 0).unwrap_or(0)]);
+        let collapsed = info.state.0 & LVGS_COLLAPSED != 0;
+        out.push(json!({
+            "id": info.iGroupId.to_string(),
+            "gid": info.iGroupId,
+            "name": name,
+            "collapsed": collapsed,
+        }));
+    }
+    out
+}
+
+unsafe fn rename_body() -> Value {
+    let edit = shown_rename_edit();
+    if edit.0.is_null() {
+        return json!({"open": false, "text": ""});
+    }
+    json!({"open": true, "text": crate::text_of(edit), "hwnd": edit.0 as isize as i64})
+}
+
+unsafe fn find_name(rows: &crate::FolderRows, name: &str) -> Option<i32> {
+    let total = rows.count_all().ok()?;
+    for index in 0..total {
+        if let Ok((_, label)) = rows.label_at(index) {
+            if label.eq_ignore_ascii_case(name) {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn wheel_list(list: HWND, notch: i32, times: i32) {
+    if list.0.is_null() {
+        return;
+    }
+    let mut pt = POINT { x: 8, y: 24 };
+    let _ = ClientToScreen(list, &mut pt);
+    let lp = ((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32);
+    for _ in 0..times.max(1) {
+        let wp = ((notch as u16 as u32) << 16) as usize;
+        let _ = PostMessageW(Some(list), WM_MOUSEWHEEL, WPARAM(wp), LPARAM(lp as isize));
+    }
+}
+
+pub(crate) unsafe fn post_wheel(list: HWND, delta: i32) -> bool {
+    if list.0.is_null() {
+        return false;
+    }
+    let mut pt = POINT { x: 12, y: 36 };
+    let _ = ClientToScreen(list, &mut pt);
+    let lp = ((pt.y as u16 as u32) << 16) | (pt.x as u16 as u32);
+    let wp = ((delta as u16 as u32) << 16) as usize;
+    PostMessageW(Some(list), WM_MOUSEWHEEL, WPARAM(wp), LPARAM(lp as isize)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{empty_point, group_name, sort_id, view_name};
+    use crate::folderview::{PKEY_DateModified, PKEY_ItemNameDisplay, PKEY_Size};
+
+    #[test]
+    fn shell_view_names_match_the_harness_modes() {
+        assert_eq!(view_name(4, 16), "details");
+        assert_eq!(view_name(3, 16), "list");
+        assert_eq!(view_name(6, 48), "tiles");
+        assert_eq!(view_name(1, 48), "medium");
+        assert_eq!(view_name(1, 96), "large");
+        assert_eq!(view_name(5, 256), "extra");
+    }
+
+    #[test]
+    fn sort_ids_follow_the_shell_property_keys() {
+        assert_eq!(sort_id(PKEY_ItemNameDisplay), "name");
+        assert_eq!(sort_id(PKEY_DateModified), "date");
+        assert_eq!(sort_id(PKEY_Size), "size");
+    }
+
+    #[test]
+    fn group_text_maps_to_the_view_menu_keys() {
+        assert_eq!(group_name(""), "none");
+        assert_eq!(group_name("none"), "none");
+        assert_eq!(group_name("{B725F130-47EF-101A-A5F1-02608C9EEBAC}/10=1"), "name");
+        assert_eq!(group_name("{B725F130-47EF-101A-A5F1-02608C9EEBAC}/14=1"), "date");
+        assert_eq!(group_name("{B725F130-47EF-101A-A5F1-02608C9EEBAC}/12=-1"), "size");
+    }
+
+    #[test]
+    fn details_empty_click_prefers_the_strip_past_the_last_column() {
+        let (x, y) = empty_point(800, 600, 24, 530, true);
+        assert!(x > 530, "x={x}");
+        assert!(y > 24, "y={y}");
+        let (x, _) = empty_point(400, 600, 0, 0, false);
+        assert!(x >= 390, "x={x}");
+    }
+}
