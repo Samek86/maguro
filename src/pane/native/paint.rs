@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::layout::{
-    col_index, detail_margin_px, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, row_selected, shown_left, shown_width, sort_chevron, sort_chevron_stroke, text_smooth, ListColors, TextSmooth,
+    col_index, detail_columns_right, detail_margin_px, detail_row_fill, empty_text_band, explorer_font_px, header_label_rect, row_selected, shown_left, shown_width, sort_chevron, sort_chevron_stroke, text_smooth, ListColors, TextSmooth,
     PxRect, RowLook,
 };
 use crate::{px, LIST_FONT_BODY, LIST_FONT_GROUP, LIST_FONT_META, LIST_SEL_RADIUS_DIP};
@@ -836,13 +836,14 @@ impl Renderer {
 
     /// Details selection and hover. Light: keyboard focus plus an active frame
     /// is the blue fill and 1 px border; otherwise the grey fill with no border.
-    /// A run of selected rows is one block, so the shared edge has no stroke.
+    /// Each selected row is its own plate, with a background gap to the next.
     /// Dark is always the focused fill, on the same 14 DIP plate as light.
-    fn row_back(&self, frame: &Frame, look: RowLook, focus_live: bool, join_above: bool, join_below: bool, top: i32) {
-        // Both themes: 14 DIP of background, then the plate, out to the client right.
+    fn row_back(&self, frame: &Frame, look: RowLook, focus_live: bool, _join_above: bool, _join_below: bool, top: i32) {
+        // Both themes: 14 DIP of background, then the plate, out to the last column.
         // The icon and the labels are drawn later, at their existing x.
         let inset = detail_margin_px(false, frame.dpi);
-        let row = detail_row_fill(frame.client_w, top, frame.row_h, inset);
+        let right = detail_columns_right(&frame.widths, &frame.shown, frame.scroll_x);
+        let row = detail_row_fill(right, top, frame.row_h, inset, frame.dpi);
         debug_assert_eq!(row.radius, 0);
         let rect = d2rect(row.left as f32, row.top as f32, row.right as f32, row.bottom as f32);
         if rect.bottom <= rect.top || rect.right <= rect.left {
@@ -852,7 +853,9 @@ impl Renderer {
             self.fill_sharp(rect, look);
             return;
         }
-        self.selection_plate(rect, look, focus_live, join_above, join_below, frame.dpi);
+        // Consecutive selected rows no longer share an edge, so each plate
+        // keeps its own border on every side.
+        self.selection_plate(rect, look, focus_live, false, false, frame.dpi);
     }
 
     fn name_brush(&self, row: &RowPaint) -> ID2D1SolidColorBrush {

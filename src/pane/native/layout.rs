@@ -336,6 +336,11 @@ pub(crate) fn empty_text_band(dpi: i32, header_h: i32) -> (i32, i32) {
 /// Icon and label positions are not part of this inset.
 pub(crate) const DETAIL_MARGIN_DIP: i32 = 14;
 
+/// Background gap between consecutive details selection boxes, about 2–3 px.
+/// Each row insets half of this from the top and the rest from the bottom, so
+/// adjacent selected rows stay separate plates instead of one solid block.
+pub(crate) const DETAIL_ROW_GAP_DIP: i32 = 2;
+
 /// Paint inset of a details selection or hover. Both themes use [`DETAIL_MARGIN_DIP`].
 /// The pointer uses [`detail_hit_margin_px`], the same 14 DIP strip.
 pub(crate) fn detail_margin_px(_dark: bool, dpi: i32) -> i32 {
@@ -360,10 +365,34 @@ pub(crate) fn detail_margin_hit(hit: Hit, x: i32, margin: i32) -> Hit {
     }
 }
 
+/// Client x of the last visible details column's right edge.
+/// Sum of the shown column widths, minus horizontal scroll.
+pub(crate) fn detail_columns_right(widths: &[i32; 4], shown: &[Column], scroll_x: i32) -> i32 {
+    shown_width(widths, shown).saturating_sub(scroll_x)
+}
+
+/// Vertical inset of a details selection or hover plate. Half the gap on top,
+/// the rest on the bottom, so consecutive rows keep a background strip.
+pub(crate) fn detail_row_v_inset(dpi: i32) -> (i32, i32) {
+    let gap = px(dpi, DETAIL_ROW_GAP_DIP).max(2);
+    let top = gap / 2;
+    (top, gap.saturating_sub(top))
+}
+
+/// A details row outside `[margin, columns_right)` is empty space. The column
+/// header, a divider, and a group band stay what they were. `margin` is
+/// [`detail_hit_margin_px`]. `columns_right` is [`detail_columns_right`].
+pub(crate) fn detail_bounds_hit(hit: Hit, x: i32, margin: i32, columns_right: i32) -> Hit {
+    match detail_margin_hit(hit, x, margin) {
+        Hit::Row(_) if x >= columns_right => Hit::None,
+        other => other,
+    }
+}
+
 /// Sharp details-row box. `inset` is the left strip, 14 DIP in both themes.
-/// Full remaining width, the whole pitch, no corner radius, so adjacent
-/// selected rows share an edge. The painter rounds the light selection's
-/// outer corners on top of this box.
+/// `columns_right` is the last visible column's right edge. The plate is
+/// inset vertically so consecutive selected rows keep a background gap.
+/// The painter rounds the light selection's corners on top of this box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RowFill {
     pub left: i32,
@@ -373,10 +402,13 @@ pub(crate) struct RowFill {
     pub radius: i32,
 }
 
-pub(crate) fn detail_row_fill(client_w: i32, top: i32, row_h: i32, inset: i32) -> RowFill {
-    let right = client_w.max(0);
+pub(crate) fn detail_row_fill(columns_right: i32, top: i32, row_h: i32, inset: i32, dpi: i32) -> RowFill {
+    let right = columns_right.max(0);
     let left = inset.max(0).min(right);
-    RowFill { left, top, right, bottom: top.saturating_add(row_h), radius: 0 }
+    let (v_top, v_bot) = detail_row_v_inset(dpi);
+    let box_top = top.saturating_add(v_top);
+    let box_bot = top.saturating_add(row_h).saturating_sub(v_bot).max(box_top);
+    RowFill { left, top: box_top, right, bottom: box_bot, radius: 0 }
 }
 
 pub(crate) fn metrics(dpi: i32) -> Metrics {
@@ -690,7 +722,12 @@ pub(crate) fn hit_shown(x: i32, y: i32, scroll_x: i32, top: usize, m: &Metrics, 
         return Hit::None;
     }
     let row = top.saturating_add(((y - m.header_h) / m.row_h) as usize);
-    if row < count { Hit::Row(row) } else { Hit::None }
+    if row >= count {
+        return Hit::None;
+    }
+    // Left strip and the whitespace past the last column are empty background,
+    // so a press there can clear, open the folder menu, or start a marquee.
+    detail_bounds_hit(Hit::Row(row), x, detail_hit_margin_px(m.dpi), detail_columns_right(widths, shown, scroll_x))
 }
 
 fn header_shown(content_x: i32, m: &Metrics, widths: &[i32; 4], shown: &[Column]) -> Hit {
@@ -1152,14 +1189,14 @@ mod tests {
             assert!(font + 4 <= row, "dpi {dpi} font {font} row {row}");
         }
         let header = metrics(96).header_h;
-        let first = detail_row_fill(400, header, 21, 0);
-        let next = detail_row_fill(400, header + 21, 21, 0);
+        let first = detail_row_fill(400, header, 21, 0, 96);
+        let next = detail_row_fill(400, header + 21, 21, 0, 96);
         assert_eq!(first.radius, 0);
         assert_eq!(next.radius, 0);
         assert_eq!(first.left, 0);
         assert_eq!(first.right, 400);
-        assert_eq!(first.bottom, next.top, "adjacent rows share an edge");
-        assert_eq!(next.bottom - next.top, 21);
+        assert!(first.bottom < next.top, "consecutive rows keep a background gap");
+        assert!(next.bottom - next.top >= 16, "the 16 px icon still fits in the plate");
     }
 
     #[test]
@@ -1205,12 +1242,12 @@ mod tests {
         assert_eq!(hit_test(280 + 160 + 70, 4, 0, 0, &m, &w, 100), Hit::Header(Column::Type));
         assert_eq!(hit_test(280 + 160 + 140 + 20, 4, 0, 0, &m, &w, 100), Hit::Header(Column::Size));
         let body = m.header_h + 3;
-        assert_eq!(hit_test(10, body, 0, 0, &m, &w, 100), Hit::Row(0));
-        assert_eq!(hit_test(10, body + m.row_h, 0, 40, &m, &w, 100), Hit::Row(41));
-        assert_eq!(hit_test(10, body, 200, 0, &m, &w, 100), Hit::Row(0));
+        assert_eq!(hit_test(20, body, 0, 0, &m, &w, 100), Hit::Row(0));
+        assert_eq!(hit_test(20, body + m.row_h, 0, 40, &m, &w, 100), Hit::Row(41));
+        assert_eq!(hit_test(20, body, 200, 0, &m, &w, 100), Hit::Row(0));
         assert_eq!(hit_test(10, 4, 200, 0, &m, &w, 100), Hit::Header(Column::Name));
         assert_eq!(hit_test(100, 4, 200, 0, &m, &w, 100), Hit::Header(Column::DateModified));
-        assert_eq!(hit_test(10, body, 0, 0, &m, &w, 0), Hit::None);
+        assert_eq!(hit_test(20, body, 0, 0, &m, &w, 0), Hit::None);
 
         let m144 = metrics(144);
         let w144 = default_widths(144);
@@ -1227,7 +1264,83 @@ mod tests {
         assert_eq!(content_width(&w), shown_width(&w, &COLUMNS));
         assert_eq!(col_left(&w, 2), shown_left(&w, &COLUMNS, 2));
         assert_eq!(col_left(&w, 0), 0);
-        assert_eq!(hit_test(8, m144.header_h + 2, 0, 7, &m144, &w144, 20), Hit::Row(7));
+        assert_eq!(hit_test(30, m144.header_h + 2, 0, 7, &m144, &w144, 20), Hit::Row(7));
+    }
+
+    #[test]
+    fn details_hit_test_treats_the_left_strip_and_the_right_of_the_last_column_as_empty() {
+        let m = metrics(96);
+        let w = default_widths(96);
+        let body = m.header_h + 3;
+        let right = detail_columns_right(&w, &COLUMNS, 0);
+        assert_eq!(right, content_width(&w));
+        assert_eq!(DETAIL_MARGIN_DIP, 14);
+        // Left strip.
+        assert_eq!(hit_test(0, body, 0, 0, &m, &w, 10), Hit::None);
+        assert_eq!(hit_test(13, body, 0, 0, &m, &w, 10), Hit::None);
+        assert_eq!(hit_test(14, body, 0, 0, &m, &w, 10), Hit::Row(0));
+        // Inside the columns.
+        assert_eq!(hit_test(right - 1, body, 0, 0, &m, &w, 10), Hit::Row(0));
+        // Empty whitespace past the last column.
+        assert_eq!(hit_test(right, body, 0, 0, &m, &w, 10), Hit::None);
+        assert_eq!(hit_test(right + 40, body, 0, 0, &m, &w, 10), Hit::None);
+        // Horizontal scroll moves the last column left; the empty area follows it.
+        let scrolled = 200;
+        let right_scrolled = detail_columns_right(&w, &COLUMNS, scrolled);
+        assert_eq!(right_scrolled, right - scrolled);
+        assert_eq!(hit_test(13, body, scrolled, 0, &m, &w, 10), Hit::None);
+        assert_eq!(hit_test(14, body, scrolled, 0, &m, &w, 10), Hit::Row(0));
+        assert_eq!(hit_test(right_scrolled - 1, body, scrolled, 0, &m, &w, 10), Hit::Row(0));
+        assert_eq!(hit_test(right_scrolled, body, scrolled, 0, &m, &w, 10), Hit::None);
+        assert_eq!(hit_test(right_scrolled + 8, body, scrolled, 0, &m, &w, 10), Hit::None);
+        // Header hits stay on the columns; the strip does not apply there.
+        assert_eq!(hit_test(8, 4, 0, 0, &m, &w, 10), Hit::Header(Column::Name));
+
+        let m144 = metrics(144);
+        let w144 = default_widths(144);
+        let body144 = m144.header_h + 2;
+        let margin144 = detail_hit_margin_px(144);
+        let right144 = detail_columns_right(&w144, &COLUMNS, 0);
+        assert_eq!(hit_test(margin144 - 1, body144, 0, 0, &m144, &w144, 10), Hit::None);
+        assert_eq!(hit_test(margin144, body144, 0, 0, &m144, &w144, 10), Hit::Row(0));
+        assert_eq!(hit_test(right144, body144, 0, 0, &m144, &w144, 10), Hit::None);
+        let scrolled144 = 120;
+        let right144s = detail_columns_right(&w144, &COLUMNS, scrolled144);
+        assert_eq!(hit_test(right144s - 1, body144, scrolled144, 0, &m144, &w144, 10), Hit::Row(0));
+        assert_eq!(hit_test(right144s, body144, scrolled144, 0, &m144, &w144, 10), Hit::None);
+        // Grouped details apply the same bounds after a y-only row hit.
+        assert_eq!(detail_bounds_hit(Hit::Row(3), right + 1, 14, right), Hit::None);
+        assert_eq!(detail_bounds_hit(Hit::Row(3), 20, 14, right), Hit::Row(3));
+        assert_eq!(detail_bounds_hit(Hit::Group(1), right + 1, 14, right), Hit::Group(1));
+    }
+
+    #[test]
+    fn details_selection_box_stops_at_the_last_column_and_leaves_a_gap() {
+        for dpi in [96, 120, 144, 192] {
+            let m = metrics(dpi);
+            let w = default_widths(dpi);
+            let inset = detail_margin_px(false, dpi);
+            let right = detail_columns_right(&w, &COLUMNS, 0);
+            let first = detail_row_fill(right, m.header_h, m.row_h, inset, dpi);
+            let second = detail_row_fill(right, m.header_h + m.row_h, m.row_h, inset, dpi);
+            let dark = detail_row_fill(right, m.header_h, m.row_h, detail_margin_px(true, dpi), dpi);
+            assert_eq!(first.left, inset, "dpi {dpi}");
+            assert_eq!(first.right, right, "dpi {dpi}");
+            assert_eq!((dark.left, dark.right, dark.top, dark.bottom), (first.left, first.right, first.top, first.bottom), "dpi {dpi}");
+            assert!(first.bottom < second.top, "dpi {dpi}: box(i).bottom < box(i+1).top");
+            let gap = second.top - first.bottom;
+            assert!(gap >= 2, "dpi {dpi}: gap {gap}");
+            let icon = m.icon;
+            let plate_h = first.bottom - first.top;
+            assert!(plate_h >= icon, "dpi {dpi}: plate {plate_h} icon {icon}");
+            let icon_top = row_icon_top(m.header_h, m.row_h, icon);
+            assert!(icon_top >= first.top && icon_top + icon <= first.bottom, "dpi {dpi}: icon stays inside the plate");
+            // Horizontal scroll keeps the same plate width, shifted with the columns.
+            let scrolled = detail_columns_right(&w, &COLUMNS, px(dpi, 40));
+            let moved = detail_row_fill(scrolled, m.header_h, m.row_h, inset, dpi);
+            assert_eq!(moved.right, scrolled, "dpi {dpi}");
+            assert_eq!(moved.left, inset, "dpi {dpi}");
+        }
     }
 
     #[test]
@@ -1247,16 +1360,17 @@ mod tests {
         assert_eq!(detail_margin_px(true, 96), detail_margin_px(false, 96));
         assert_eq!(detail_margin_px(true, 144), detail_margin_px(false, 144));
 
-        let light = detail_row_fill(400, 28, 21, detail_margin_px(false, 96));
-        assert_eq!((light.left, light.right, light.top, light.bottom, light.radius), (14, 400, 28, 49, 0));
-        let dark = detail_row_fill(400, 28, 21, detail_margin_px(true, 96));
-        assert_eq!((dark.left, dark.right, dark.top, dark.bottom, dark.radius), (14, 400, 28, 49, 0));
-        assert_eq!((dark.left, dark.right), (light.left, light.right));
-        let wide = detail_row_fill(400, 28, 21, detail_margin_px(false, 144));
+        let light = detail_row_fill(400, 28, 21, detail_margin_px(false, 96), 96);
+        assert_eq!((light.left, light.right, light.radius), (14, 400, 0));
+        assert!(light.top > 28 && light.bottom < 49, "the plate is inset inside the 21 px pitch");
+        let dark = detail_row_fill(400, 28, 21, detail_margin_px(true, 96), 96);
+        assert_eq!((dark.left, dark.right, dark.top, dark.bottom, dark.radius), (light.left, light.right, light.top, light.bottom, 0));
+        let wide = detail_row_fill(400, 28, 32, detail_margin_px(false, 144), 144);
         assert_eq!(wide.left, 21);
-        let wide_dark = detail_row_fill(400, 28, 21, detail_margin_px(true, 144));
+        let wide_dark = detail_row_fill(400, 28, 32, detail_margin_px(true, 144), 144);
         assert_eq!(wide_dark.left, 21);
         assert_eq!(wide_dark.right, wide.right);
+        assert_eq!((wide_dark.top, wide_dark.bottom), (wide.top, wide.bottom));
 
         // The name icon stays at pad + half pad. At 96 DPI that is 18, still inside the plate.
         for dpi in [96, 120, 144] {

@@ -474,9 +474,11 @@ fn range_ids(order: &[u32], anchor: u32, click: u32) -> Option<Vec<u32>> {
 /// View indexes whose cells meet `band`. `top` is the first visible view index.
 ///
 /// `row_left` is the details pointer strip, 14 DIP in both themes. Icon views
-/// pass 0. A band that stays left of that edge does not meet the row. One that
-/// crosses it does, including a drag that started in the strip. Both themes
-/// paint the selection from this same edge.
+/// pass 0. `width` is the row's right edge: the last visible column in details,
+/// or the client width in icon views. A band that stays left of `row_left` or
+/// right of `width` does not meet the row. One that crosses either edge does,
+/// including a drag that started in the empty space. Both themes paint the
+/// selection from `row_left` out to `width`.
 pub(crate) fn details_hits(top: usize, count: usize, header: i32, row_h: i32, width: i32, row_left: i32, band: Rect) -> Vec<usize> {
     if row_h <= 0 || count == 0 || width <= 0 {
         return Vec::new();
@@ -534,6 +536,7 @@ pub(crate) fn visual_hits(top: usize, visual_len: usize, header: i32, row_h: i32
 
 /// Variable-height visual rows. `span` is that row's client top and height.
 /// A row is hit when `band` overlaps `[y, y + h)` and `[row_left, width)`.
+/// `width` is the last visible column's right edge in grouped details.
 /// `place` drops headers. Group headers are taller than item rows, so a band
 /// that only covers a header must not take the item underneath it.
 pub(crate) fn visual_hits_var(top: usize, visual_len: usize, width: i32, row_left: i32, band: Rect, mut span: impl FnMut(usize) -> (i32, i32), mut place: impl FnMut(usize) -> Option<usize>) -> Vec<usize> {
@@ -876,6 +879,58 @@ mod tests {
         assert_eq!(details_hits(0, 3, 28, 21, 400, margin, Rect::norm(0, 28, 20, 49)), vec![0]);
         assert_eq!(details_hits(0, 3, 28, 21, 400, margin, Rect::norm(6, 28, 13, 80)), Vec::<usize>::new(), "a band that stays in the strip misses in both themes");
         assert_eq!(details_hits(0, 3, 28, 21, 400, 0, Rect::norm(0, 28, 10, 49)), vec![0], "icon views pass 0 and hit from the client edge");
+    }
+
+    #[test]
+    fn a_marquee_from_the_right_of_the_last_column_selects_the_rows_it_crosses() {
+        let margin = super::super::layout::detail_hit_margin_px(96);
+        let widths = super::super::layout::default_widths(96);
+        let columns_right = super::super::layout::detail_columns_right(&widths, &super::super::layout::COLUMNS, 0);
+        assert_eq!(columns_right, 280 + 160 + 140 + 90);
+        // A band that stays in the empty space past the last column misses every row.
+        assert_eq!(
+            details_hits(0, 5, 28, 21, columns_right, margin, Rect::norm(columns_right, 28, columns_right + 80, 28 + 21 * 3)),
+            Vec::<usize>::new()
+        );
+        // Start right of the last column and drag left into the columns: every
+        // row whose [left..columns_right, top..bottom] meets the band is selected.
+        assert_eq!(
+            details_hits(0, 5, 28, 21, columns_right, margin, Rect::norm(columns_right + 40, 30, 200, 28 + 21 * 2 + 4)),
+            vec![0, 1, 2]
+        );
+        // Same gesture after a horizontal scroll: the empty area starts earlier.
+        let scrolled = 120;
+        let right_scrolled = super::super::layout::detail_columns_right(&widths, &super::super::layout::COLUMNS, scrolled);
+        assert_eq!(right_scrolled, columns_right - scrolled);
+        assert_eq!(
+            details_hits(0, 4, 28, 21, right_scrolled, margin, Rect::norm(right_scrolled + 20, 28, 80, 28 + 21)),
+            vec![0]
+        );
+        assert_eq!(
+            details_hits(0, 4, 28, 21, right_scrolled, margin, Rect::norm(right_scrolled, 28, right_scrolled + 50, 70)),
+            Vec::<usize>::new()
+        );
+        // Grouped details use the same right edge.
+        fn spans(visual: usize) -> (i32, i32) {
+            match visual {
+                0 => (28, 32),
+                1 => (60, 21),
+                2 => (81, 21),
+                _ => (0, 0),
+            }
+        }
+        fn place(visual: usize) -> Option<usize> {
+            match visual {
+                1 => Some(0),
+                2 => Some(1),
+                _ => None,
+            }
+        }
+        assert_eq!(
+            visual_hits_var(0, 3, columns_right, margin, Rect::norm(columns_right + 10, 62, 100, 100), spans, place),
+            vec![0, 1]
+        );
+        assert!(visual_hits_var(0, 3, columns_right, margin, Rect::norm(columns_right, 60, columns_right + 40, 102), spans, place).is_empty());
     }
 
     #[test]
