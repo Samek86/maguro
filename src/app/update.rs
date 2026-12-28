@@ -1188,6 +1188,10 @@ mod tests {
         assert!(!is_newer("v0.1", "0.1.0"));
         assert!(!is_newer("v0.0.9", "0.1.0"));
         assert!(!is_newer("garbage", "0.1.0"));
+        // GitHub Latest is tagged v0.3.8; the running exe reports CARGO_PKG_VERSION 0.3.8.
+        assert!(!is_newer("v0.3.8", "0.3.8"));
+        assert!(!is_newer("v0.3.8", "v0.3.8"));
+        assert!(is_newer("v0.3.8", "0.3.7"));
     }
 
     #[test]
@@ -1478,6 +1482,14 @@ mod tests {
         assert_eq!(same, CheckHit::Current);
         assert_eq!(manual_stage(&same), 6);
         assert_eq!(startup_stage(&same), None);
+
+        // A 0.3.8 build against GitHub Latest tag v0.3.8 is current: no update prompt, no loop.
+        let same_038 = classify_check(&exe_json("v0.3.8"), "0.3.8");
+        assert_eq!(same_038, CheckHit::Current);
+        assert_eq!(manual_stage(&same_038), 6);
+        assert_eq!(startup_stage(&same_038), None);
+        let from_037 = classify_check(&exe_json("v0.3.8"), "0.3.7");
+        assert!(matches!(from_037, CheckHit::Newer(Release::Exe { .. })), "{from_037:?}");
 
         let older = classify_check(&exe_json("v0.0.9"), "0.1.0");
         assert_eq!(older, CheckHit::Current);
